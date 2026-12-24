@@ -1,34 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <radialGradient id="bg" cx="50%" cy="42%" r="65%">
-      <stop offset="0%" stop-color="#18271c" />
-      <stop offset="100%" stop-color="#090c0b" />
-    </radialGradient>
-    <linearGradient id="bladeDark" x1="0%" y1="100%" x2="20%" y2="0%">
-      <stop offset="0%" stop-color="#1e3c19" />
-      <stop offset="100%" stop-color="#4b8f40" />
-    </linearGradient>
-    <linearGradient id="bladeMid" x1="0%" y1="100%" x2="10%" y2="0%">
-      <stop offset="0%" stop-color="#2c5924" />
-      <stop offset="60%" stop-color="#66b858" />
-      <stop offset="100%" stop-color="#82d474" />
-    </linearGradient>
-    <linearGradient id="bladeLight" x1="0%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#3c7330" />
-      <stop offset="55%" stop-color="#76c968" />
-      <stop offset="100%" stop-color="#a8e89a" />
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="108" fill="url(#bg)" />
-  <rect x="28" y="28" width="456" height="456" rx="84" fill="none" stroke="#2d3e34" stroke-width="6" opacity="0.65" />
-  <!-- Subtle tile grid accent -->
-  <line x1="256" y1="64" x2="256" y2="448" stroke="#66b858" stroke-width="2" stroke-dasharray="10 12" opacity="0.18" />
-  <line x1="64" y1="256" x2="448" y2="256" stroke="#66b858" stroke-width="2" stroke-dasharray="10 12" opacity="0.18" />
-  <!-- Procedural grass tuft emblem -->
-  <path d="M192 406 C174 316 146 236 106 168 C162 212 204 292 224 406 Z" fill="url(#bladeDark)" />
-  <path d="M320 406 C338 318 368 242 408 178 C354 222 310 296 290 406 Z" fill="url(#bladeDark)" />
-  <path d="M214 406 C198 296 190 202 174 114 C220 182 240 282 248 406 Z" fill="url(#bladeMid)" />
-  <path d="M298 406 C312 302 326 208 352 126 C302 188 276 286 266 406 Z" fill="url(#bladeMid)" />
-  <path d="M236 406 C244 282 252 176 268 88 C282 178 282 284 276 406 Z" fill="url(#bladeLight)" />
-  <ellipse cx="256" cy="408" rx="112" ry="14" fill="#0d190e" opacity="0.9" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" shape-rendering="crispEdges">
+  <!-- Dark studio backdrop -->
+  <rect width="512" height="512" fill="#0d1110" />
+  <!-- Crisp multi-size pixel art texture mosaic (8x8 base grid = 64px cells, inset 48px -> 52px cells) -->
+  <!-- Row 0-1: Large 3x2 moss block + 2x2 warm ochre + 3x1 slate -->
+  <rect x="48" y="48" width="156" height="104" fill="#5da851" />
+  <rect x="48" y="48" width="52" height="52" fill="#7fd16f" />
+  <rect x="204" y="48" width="104" height="104" fill="#d9944a" />
+  <rect x="256" y="48" width="52" height="52" fill="#eab36a" />
+  <rect x="308" y="48" width="156" height="52" fill="#567385" />
+  <rect x="412" y="48" width="52" height="52" fill="#779ab0" />
+
+  <!-- Row 1-2 right: 2x2 deep teal + 1x2 dark slate -->
+  <rect x="308" y="100" width="104" height="104" fill="#2d7a78" />
+  <rect x="360" y="100" width="52" height="52" fill="#46a39e" />
+  <rect x="412" y="100" width="52" height="104" fill="#3a4c57" />
+
+  <!-- Row 2-3 left: 2x2 terracotta clay + 1x1 sand + 2x1 forest -->
+  <rect x="48" y="152" width="104" height="104" fill="#b85b3f" />
+  <rect x="48" y="204" width="52" height="52" fill="#94432c" />
+  <rect x="152" y="152" width="52" height="52" fill="#e0c377" />
+  <rect x="204" y="152" width="104" height="52" fill="#386632" />
+
+  <!-- Center hero 2x2 bright sage / emerald square + accents -->
+  <rect x="152" y="204" width="156" height="156" fill="#478540" />
+  <rect x="204" y="204" width="104" height="104" fill="#66b858" />
+  <rect x="204" y="204" width="52" height="52" fill="#93e084" />
+
+  <!-- Row 3-4 right: 3x2 stone & lavender-slate mosaic -->
+  <rect x="308" y="204" width="104" height="104" fill="#7c8791" />
+  <rect x="412" y="204" width="52" height="52" fill="#a2aeb8" />
+  <rect x="412" y="256" width="52" height="104" fill="#545e66" />
+  <rect x="308" y="308" width="104" height="52" fill="#c97b4b" />
+
+  <!-- Row 4-5 left: 2x2 deep cobalt / water + 1x1 amber -->
+  <rect x="48" y="256" width="104" height="104" fill="#355f80" />
+  <rect x="100" y="256" width="52" height="52" fill="#4e84ad" />
+  <rect x="48" y="360" width="52" height="104" fill="#233b4d" />
+  <rect x="100" y="360" width="104" height="104" fill="#c79e4a" />
+  <rect x="100" y="360" width="52" height="52" fill="#e6c06c" />
+
+  <!-- Bottom right: 2x2 rich earth + 3x2 granite + bright pixel sparks -->
+  <rect x="204" y="360" width="104" height="104" fill="#7a4c32" />
+  <rect x="256" y="412" width="52" height="52" fill="#593520" />
+  <rect x="308" y="360" width="104" height="104" fill="#486b5c" />
+  <rect x="360" y="360" width="52" height="52" fill="#6aa189" />
+  <rect x="412" y="360" width="52" height="104" fill="#d96b4e" />
+  <rect x="412" y="412" width="52" height="52" fill="#eb926c" />
+
+  <!-- Subtle crisp dark pixel mortar lines around outer mosaic -->
+  <rect x="48" y="48" width="416" height="416" fill="none" stroke="#0d1110" stroke-width="6" />
 </svg>

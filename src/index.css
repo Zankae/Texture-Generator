@@ -12,6 +12,8 @@
     color: #e3ebe5;
     overflow: hidden;
     overscroll-behavior: none;
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
     -webkit-tap-highlight-color: transparent;
   }
 }

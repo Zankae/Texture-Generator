@@ -1,0 +1,305 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Minus, Plus, Scan } from 'lucide-react';
+
+interface ZoomableCanvasViewportProps {
+  textureResolution: number;
+  topLeftSlot?: React.ReactNode;
+  bottomSlot?: React.ReactNode;
+  children: React.ReactNode;
+}
+
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 8;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
+  textureResolution,
+  topLeftSlot,
+  bottomSlot,
+  children,
+}) => {
+  const viewportRef = useRef<HTMLElement | null>(null);
+
+  // Measure the viewport so the displayed square canvas frame has an explicit pixel size
+  // completely independent of internal canvas.width / canvas.height (384px preview vs 4096px bake).
+  const [fitSide, setFitSide] = useState<number>(320);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+
+  const cameraRef = useRef({ zoom: 1, panX: 0, panY: 0 });
+  cameraRef.current = { zoom, panX: pan.x, panY: pan.y };
+
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{
+    dist: number;
+    zoom: number;
+    panX: number;
+    panY: number;
+    midX: number;
+    midY: number;
+  } | null>(null);
+  const dragStartRef = useRef<{
+    x: number;
+    y: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+
+    const updateSize = () => {
+      const rect = vp.getBoundingClientRect();
+      const pad = rect.width < 520 ? 16 : 32;
+      const side = Math.max(120, Math.floor(Math.min(rect.width - pad, rect.height - pad)));
+      setFitSide(side);
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, []);
+
+  const zoomAtPoint = useCallback((nextZoomRaw: number, clientX: number, clientY: number) => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const rect = vp.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+
+    const { zoom: curZoom, panX, panY } = cameraRef.current;
+    const nextZoom = clamp(nextZoomRaw, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(nextZoom - curZoom) < 0.0005) return;
+
+    const px = clientX - cx;
+    const py = clientY - cy;
+    const ratio = nextZoom / curZoom;
+    const nextPanX = px - (px - panX) * ratio;
+    const nextPanY = py - (py - panY) * ratio;
+
+    setZoom(nextZoom);
+    setPan(nextZoom <= 1.01 && nextZoom >= 0.99 ? { x: 0, y: 0 } : { x: nextPanX, y: nextPanY });
+  }, []);
+
+  const resetFit = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  const zoomPixel1to1 = useCallback(() => {
+    if (fitSide <= 0) return;
+    const target = clamp(textureResolution / fitSide, MIN_ZOOM, MAX_ZOOM);
+    setZoom(target);
+    setPan({ x: 0, y: 0 });
+  }, [fitSide, textureResolution]);
+
+  const stepZoom = useCallback(
+    (factor: number) => {
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const rect = vp.getBoundingClientRect();
+      zoomAtPoint(
+        cameraRef.current.zoom * factor,
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2
+      );
+    },
+    [zoomAtPoint]
+  );
+
+  // Wheel & trackpad pinch zoom directly on the image viewport
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const sensitivity = e.ctrlKey ? 0.01 : 0.0018;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      zoomAtPoint(cameraRef.current.zoom * factor, e.clientX, e.clientY);
+    };
+
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [zoomAtPoint]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if ((e.target as HTMLElement).closest('button, label, input')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      pinchStartRef.current = {
+        dist: Math.hypot(dx, dy) || 1,
+        zoom: cameraRef.current.zoom,
+        panX: cameraRef.current.panX,
+        panY: cameraRef.current.panY,
+        midX: (pts[0].x + pts[1].x) / 2,
+        midY: (pts[0].y + pts[1].y) / 2,
+      };
+      dragStartRef.current = null;
+      setIsDragging(true);
+    } else if (pointersRef.current.size === 1) {
+      dragStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        panX: cameraRef.current.panX,
+        panY: cameraRef.current.panY,
+      };
+      pinchStartRef.current = null;
+      setIsDragging(true);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (!pointersRef.current.has(e.pointerId)) return;
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const rect = vp.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+
+      const pts = Array.from(pointersRef.current.values());
+      const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const curMidX = (pts[0].x + pts[1].x) / 2;
+      const curMidY = (pts[0].y + pts[1].y) / 2;
+
+      const start = pinchStartRef.current;
+      const nextZoom = clamp(start.zoom * (curDist / start.dist), MIN_ZOOM, MAX_ZOOM);
+      const ratio = nextZoom / start.zoom;
+
+      const px = start.midX - cx;
+      const py = start.midY - cy;
+      const nextPanX = px - (px - start.panX) * ratio + (curMidX - start.midX);
+      const nextPanY = py - (py - start.panY) * ratio + (curMidY - start.midY);
+
+      setZoom(nextZoom);
+      setPan({ x: nextPanX, y: nextPanY });
+    } else if (pointersRef.current.size === 1 && dragStartRef.current) {
+      const start = dragStartRef.current;
+      setPan({
+        x: start.panX + (e.clientX - start.x),
+        y: start.panY + (e.clientY - start.y),
+      });
+    }
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size === 1) {
+      const remaining = Array.from(pointersRef.current.values())[0];
+      dragStartRef.current = {
+        x: remaining.x,
+        y: remaining.y,
+        panX: cameraRef.current.panX,
+        panY: cameraRef.current.panY,
+      };
+      pinchStartRef.current = null;
+    } else if (pointersRef.current.size === 0) {
+      dragStartRef.current = null;
+      pinchStartRef.current = null;
+      setIsDragging(false);
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    if ((e.target as HTMLElement).closest('button, label, input')) return;
+    if (Math.abs(cameraRef.current.zoom - 1) > 0.15) {
+      resetFit();
+    } else {
+      zoomAtPoint(2.5, e.clientX, e.clientY);
+    }
+  };
+
+  return (
+    <main
+      ref={viewportRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUpOrCancel}
+      onPointerCancel={handlePointerUpOrCancel}
+      onDoubleClick={handleDoubleClick}
+      className={[
+        'relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden select-none touch-none',
+        isDragging ? 'cursor-grabbing' : 'cursor-grab',
+      ].join(' ')}
+      style={{
+        background: 'radial-gradient(circle at center, #111814 0%, #080b0a 100%)',
+      }}
+    >
+      {topLeftSlot}
+
+      {/* Minimal Floating Image Zoom HUD */}
+      <div className="absolute top-2.5 right-2.5 z-15 flex items-center">
+        <div
+          className="inline-flex items-center gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 p-0.5 backdrop-blur-md"
+          role="group"
+          aria-label="Image Zoom"
+        >
+          <button
+            type="button"
+            onClick={() => stepZoom(1 / 1.35)}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
+            aria-label="Zoom out"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={resetFit}
+            className="min-w-[42px] rounded-[5px] px-1 py-1 text-center font-mono text-[11px] tabular-nums text-[#e3ebe5] transition hover:bg-white/[0.05] cursor-pointer"
+            title="Reset zoom to fit"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            onClick={() => stepZoom(1.35)}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
+            aria-label="Zoom in"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          <div className="mx-0.5 h-3.5 w-px bg-[#1f2b24]" />
+          <button
+            type="button"
+            onClick={zoomPixel1to1}
+            className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-1 text-[11px] font-medium text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#82d474] cursor-pointer"
+            title="Actual pixels (1:1)"
+          >
+            <Scan className="h-3 w-3" />
+            <span>1:1</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Deterministic Square Stage: locked display size regardless of 384px preview or 4096px bake */}
+      <div
+        className="relative shrink-0 will-change-transform"
+        style={{
+          width: `${fitSide}px`,
+          height: `${fitSide}px`,
+          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+          transformOrigin: 'center center',
+        }}
+      >
+        {children}
+      </div>
+
+      {bottomSlot}
+    </main>
+  );
+};

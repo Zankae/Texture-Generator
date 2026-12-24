@@ -18,10 +18,10 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png'],
         manifest: {
           id: basePath,
-          name: 'Texture Generator — Meadow Studio',
-          short_name: 'MeadowStudio',
+          name: 'Texture Generator',
+          short_name: 'TextureGen',
           description:
-            'Procedural grass texture generator PWA with 36 botanical parameters, exact seamless tiling, 4K PNG export, and offline support.',
+            'Procedural texture generator PWA with seamless tiling, terrain heightmaps, 4K PNG export, and offline support.',
           theme_color: '#090c0b',
           background_color: '#090c0b',
           display: 'standalone',
@@ -49,6 +49,9 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**'],
         },
