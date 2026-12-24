@@ -1,5 +1,7 @@
 export type ParamKey =
   // Ground & Terrain Height
+  | 'largeTerrainRelief'
+  | 'largeTerrainScale'
   | 'terrainRelief'
   | 'terrainScale'
   | 'terrainMicroBump'
@@ -88,6 +90,7 @@ export interface SliderSection {
 }
 
 export type TextureResolution = 1024 | 2048 | 3072 | 4096;
+export type TileGridSize = 1 | 2 | 3 | 4;
 
 export const RESOLUTIONS: { value: TextureResolution; label: string }[] = [
   { value: 1024, label: '1K' },
@@ -102,9 +105,11 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     title: 'Ground & Terrain',
     defaultOpen: true,
     sliders: [
-      { key: 'terrainRelief', label: 'Terrain Bumps', min: 0, max: 100, step: 1, def: 30, scope: 'terrain', fmt: (v) => `${v}%` },
-      { key: 'terrainScale', label: 'Bump Scale', min: 0.5, max: 4.0, step: 0.1, def: 1.4, scope: 'terrain', fmt: (v) => `${v.toFixed(1)}×` },
-      { key: 'terrainMicroBump', label: 'Micro Roughness', min: 0, max: 100, step: 1, def: 35, scope: 'terrain', fmt: (v) => `${v}%` },
+      { key: 'largeTerrainRelief', label: 'Large Bumps', min: 0, max: 100, step: 1, def: 30, scope: 'terrain', fmt: (v) => `${v}%` },
+      { key: 'largeTerrainScale', label: 'Large Scale', min: 0.5, max: 3.0, step: 0.1, def: 1.5, scope: 'terrain', fmt: (v) => `${v.toFixed(1)}×` },
+      { key: 'terrainRelief', label: 'Small Bumps', min: 0, max: 100, step: 1, def: 25, scope: 'terrain', fmt: (v) => `${v}%` },
+      { key: 'terrainScale', label: 'Small Scale', min: 0.5, max: 3.0, step: 0.1, def: 1.2, scope: 'terrain', fmt: (v) => `${v.toFixed(1)}×` },
+      { key: 'terrainMicroBump', label: 'Micro Roughness', min: 0, max: 100, step: 1, def: 30, scope: 'terrain', fmt: (v) => `${v}%` },
       { key: 'terrainShadow', label: 'Terrain Shadows', min: 0, max: 100, step: 1, def: 55, scope: 'all-lit', fmt: (v) => `${v}%` },
       { key: 'heightGrassInfluence', label: 'Height → Grass', min: 0, max: 100, step: 1, def: 65, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'soilBrightness', label: 'Soil Brightness', min: 0, max: 100, step: 1, def: 26, scope: 'ground', fmt: (v) => `${v}%` },

@@ -1,4 +1,4 @@
-# Texture Generator (v4)
+# Texture Generator (v6)
 
 GPU-accelerated procedural texture generator Progressive Web App built for **PC Desktop**, **iPad Pro**, and **Android Phone**.
 

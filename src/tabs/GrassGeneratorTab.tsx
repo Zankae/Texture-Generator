@@ -17,6 +17,7 @@ import {
   type LayerDirtyScope,
   type ParamKey,
   type TextureResolution,
+  type TileGridSize,
 } from '../engine/schema';
 import {
   WebGLGrassEngine,
@@ -92,7 +93,7 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
 export interface GrassToolbarState {
   resolution: TextureResolution;
   tile: boolean;
-  preview2x2: boolean;
+  tileGrid: TileGridSize;
   showSeams: boolean;
   seedInput: string;
   isGenerating: boolean;
@@ -100,7 +101,7 @@ export interface GrassToolbarState {
   onToggleSidebar: () => void;
   onSelectResolution: (res: TextureResolution) => void;
   onToggleTile: () => void;
-  onTogglePreview2x2: () => void;
+  onCycleTileGrid: () => void;
   onToggleSeams: (v: boolean) => void;
   onChangeSeedInput: (v: string) => void;
   onCommitSeed: () => void;
@@ -130,7 +131,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     () => initialSaved.current?.resolution ?? 1024
   );
   const [tile, setTile] = useState<boolean>(() => initialSaved.current?.tile ?? false);
-  const [preview2x2, setPreview2x2] = useState(false);
+  const [tileGrid, setTileGrid] = useState<TileGridSize>(1);
   const [showSeams, setShowSeams] = useState(true);
   const [seed, setSeed] = useState<number>(() => initialSaved.current?.seed ?? 719341);
   const [seedInput, setSeedInput] = useState<string>(() =>
@@ -163,10 +164,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     resolution,
     seed,
     tile,
-    preview2x2,
+    tileGrid,
     showSeams,
   });
-  latestRef.current = { params, resolution, seed, tile, preview2x2, showSeams };
+  latestRef.current = { params, resolution, seed, tile, tileGrid, showSeams };
 
   useEffect(() => {
     try {
@@ -221,7 +222,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
       let showedProgress = false;
       const view = {
-        preview2x2: latestRef.current.preview2x2,
+        tileGrid: latestRef.current.tileGrid,
         showSeams: latestRef.current.showSeams,
       };
 
@@ -410,13 +411,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Instant <0.5ms GPU composite update when toggling 2×2 preview or seam lines
+  // Instant <0.5ms GPU composite update when cycling 1×1 / 2×2 / 3×3 / 4×4 grid or seam lines
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || engine.getCurrentWorkResolution() === 0) return;
     const st = latestRef.current;
-    engine.compositeToCanvas(st.params, st.seed, st.tile, { preview2x2, showSeams });
-  }, [preview2x2, showSeams]);
+    engine.compositeToCanvas(st.params, st.seed, st.tile, { tileGrid, showSeams });
+  }, [tileGrid, showSeams]);
 
   const handleChangeParam = useCallback(
     (key: ParamKey, value: number) => {
@@ -526,14 +527,15 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       params,
       seed,
       tile,
-      { preview2x2, showSeams },
+      { tileGrid, showSeams },
       (canvas) => captureCanvasThumbnail(canvas, 128)
     );
-  }, [params, seed, tile, preview2x2, showSeams]);
+  }, [params, seed, tile, tileGrid, showSeams]);
 
   const handleSelectResolution = useCallback(
     (nextRes: TextureResolution) => {
       if (nextRes === resolution) return;
+      latestRef.current.resolution = nextRes;
       setResolution(nextRes);
       runFullGenerate({ params, resolution: nextRes, seed, tile });
     },
@@ -542,6 +544,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleToggleTile = useCallback(() => {
     const nextTile = !tile;
+    latestRef.current.tile = nextTile;
     setTile(nextTile);
     runFullGenerate({ params, resolution, seed, tile: nextTile });
   }, [tile, params, resolution, seed, runFullGenerate]);
@@ -549,6 +552,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const handleCommitSeed = useCallback(() => {
     const parsed = parseInt(seedInput, 10);
     const valid = Number.isFinite(parsed) && parsed > 0 ? parsed : 719341;
+    latestRef.current.seed = valid;
     setSeed(valid);
     setSeedInput(String(valid));
     runFullGenerate({ params, resolution, seed: valid, tile });
@@ -556,6 +560,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleNewSeed = useCallback(() => {
     const nextSeed = Math.floor(Math.random() * 900000) + 100000;
+    latestRef.current.seed = nextSeed;
     setSeed(nextSeed);
     setSeedInput(String(nextSeed));
     runFullGenerate({ params, resolution, seed: nextSeed, tile });
@@ -576,7 +581,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const tileTag = tile ? '_tile' : '';
       const filename = `grass_${resolution}${tileTag}_seed${seed}.png`;
       const blob = await engine.exportPNGBlob(params, seed, tile, {
-        preview2x2: latestRef.current.preview2x2,
+        tileGrid: latestRef.current.tileGrid,
         showSeams: latestRef.current.showSeams,
       });
       if (!blob) return;
@@ -606,10 +611,18 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     }
   }, [params, resolution, seed, tile, runFullGenerate]);
 
+  const handleCycleTileGrid = useCallback(() => {
+    setTileGrid((cur) => {
+      const next: TileGridSize = cur === 1 ? 2 : cur === 2 ? 3 : cur === 3 ? 4 : 1;
+      latestRef.current.tileGrid = next;
+      return next;
+    });
+  }, []);
+
   const toolbarState: GrassToolbarState = {
     resolution,
     tile,
-    preview2x2,
+    tileGrid,
     showSeams,
     seedInput,
     isGenerating,
@@ -617,7 +630,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onToggleSidebar: () => setSidebarOpen((v) => !v),
     onSelectResolution: handleSelectResolution,
     onToggleTile: handleToggleTile,
-    onTogglePreview2x2: () => setPreview2x2((v) => !v),
+    onCycleTileGrid: handleCycleTileGrid,
     onToggleSeams: setShowSeams,
     onChangeSeedInput: setSeedInput,
     onCommitSeed: handleCommitSeed,
@@ -752,15 +765,15 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
 
         <button
           type="button"
-          onClick={t.onTogglePreview2x2}
-          className={`${btnBase} ${t.preview2x2 ? btnActive : ''}`}
-          title="2×2 tile preview"
+          onClick={t.onCycleTileGrid}
+          className={`${btnBase} ${t.tileGrid > 1 ? btnActive : ''}`}
+          title="Cycle tile preview grid (1×1 → 2×2 → 3×3 → 4×4)"
         >
           <Grid2X2 className="h-3.5 w-3.5" />
-          <span>2×2</span>
+          <span className="font-mono tabular-nums">{t.tileGrid}×{t.tileGrid}</span>
         </button>
 
-        {t.preview2x2 && (
+        {t.tileGrid > 1 && (
           <label className="inline-flex cursor-pointer select-none items-center gap-1 px-1 text-[11px] text-[#8a9b90]">
             <input
               type="checkbox"
@@ -866,14 +879,15 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
 
         <button
           type="button"
-          onClick={t.onTogglePreview2x2}
-          className={`${btnBase} ${t.preview2x2 ? btnActive : ''}`}
+          onClick={t.onCycleTileGrid}
+          className={`${btnBase} ${t.tileGrid > 1 ? btnActive : ''}`}
+          title="Cycle tile preview grid (1×1 → 2×2 → 3×3 → 4×4)"
         >
           <Grid2X2 className="h-3.5 w-3.5" />
-          <span>2×2</span>
+          <span className="font-mono tabular-nums">{t.tileGrid}×{t.tileGrid}</span>
         </button>
 
-        {t.preview2x2 && (
+        {t.tileGrid > 1 && (
           <label className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1.5 text-xs text-[#8a9b90]">
             <input
               type="checkbox"

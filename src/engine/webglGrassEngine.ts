@@ -1,4 +1,9 @@
-import type { GrassParams, LayerDirtyScope, TextureResolution } from './schema';
+import type {
+  GrassParams,
+  LayerDirtyScope,
+  TextureResolution,
+  TileGridSize,
+} from './schema';
 
 export interface RenderProgress {
   label: string;
@@ -12,7 +17,7 @@ export interface RenderHandle {
 }
 
 export interface RenderViewOptions {
-  preview2x2: boolean;
+  tileGrid: TileGridSize;
   showSeams: boolean;
 }
 
@@ -115,7 +120,9 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 1: TERRAIN HEIGHTMAP + SURFACE NORMALS + BARE SOIL MASK (512×512)
+// PASS 1: TERRAIN HEIGHTMAP + BALANCED NORMALS + BARE SOIL MASK (512×512)
+// Two distinct smooth bump layers (Large level changes + Small organic bumps)
+// with crossfaded integer periods for 100% seamlessness and zero folding!
 // =========================================================================
 const TERRAIN_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -124,42 +131,115 @@ out vec4 outColor;
 
 uniform uint uSeed;
 uniform bool uTile;
-uniform float uRelief;
-uniform float uScale;
+uniform float uLargeRelief;
+uniform float uLargeScale;
+uniform float uSmallRelief;
+uniform float uSmallScale;
 uniform float uMicro;
 
 ${GLSL_NOISE_LIB}
 
-float evalHeight(vec2 uv) {
-  if (uRelief < 0.001 && uMicro < 0.001) return 0.5;
-  float baseFreq = max(2.0, round(3.0 * uScale));
-  float medFreq = max(4.0, round(8.0 * uScale));
-  float microFreq = max(10.0, round(22.0 * uScale));
+// Smoothly crossfades adjacent integer periods so fractional Scale sliders transition
+// fluidly while staying 100% mathematically seamless when uTile=true
+float smoothPeriodicNoise(vec2 uv, float freq, int octaves, float persistence, bool periodic, uint seed) {
+  float f0 = max(1.0, floor(freq));
+  float f1 = f0 + 1.0;
+  float t = clamp(freq - f0, 0.0, 1.0);
+  float blend = t * t * (3.0 - 2.0 * t);
 
-  float macroH = fbm2(uv, baseFreq, 3, uTile, uSeed + 503u);
-  float medRaw = fbm2(uv + vec2(0.31, 0.67), medFreq, 2, uTile, uSeed + 503u);
-  float mound = 1.0 - abs(medRaw * 2.0 - 1.0);
-  float microH = uMicro > 0.001 ? fbm2(uv + vec2(0.13, 0.53), microFreq, 2, uTile, uSeed + 503u) : 0.5;
+  float v0 = 0.0;
+  float v1 = 0.0;
+  float amp = 1.0;
+  float norm = 0.0;
+  int i0 = int(f0);
+  int i1 = int(f1);
 
-  float combined = 0.5
-    + (macroH - 0.5) * uRelief * 0.85
-    + (mound - 0.5) * uRelief * 0.42
-    + (microH - 0.5) * uMicro * 0.28;
-  return clamp(combined, 0.0, 1.0);
+  for (int o = 0; o < 3; o++) {
+    if (o >= octaves) break;
+    v0 += amp * periodicGradNoise(uv * float(i0), periodic ? i0 : 0, seed + uint(o) * 97u);
+    if (blend > 0.001) {
+      v1 += amp * periodicGradNoise(uv * float(i1), periodic ? i1 : 0, seed + uint(o) * 97u);
+    }
+    norm += amp;
+    amp *= persistence;
+    i0 *= 2;
+    i1 *= 2;
+  }
+
+  float mixed = mix(v0, v1, blend) / max(0.0001, norm);
+  return clamp(mixed * 1.35, -1.0, 1.0);
+}
+
+// Returns vec3(largeH, smallH, microH) each cleanly centered around 0.0 in [-1, +1]
+vec3 evalTerrainLayers(vec2 uv, float largeFreq, float smallFreq) {
+  float largeH = 0.0;
+  if (uLargeRelief > 0.001) {
+    // Broad, smooth level changes (low persistence so it rolls gently rather than waving)
+    largeH = smoothPeriodicNoise(uv, largeFreq, 2, 0.25, uTile, uSeed + 503u);
+  }
+
+  float smallH = 0.0;
+  if (uSmallRelief > 0.001) {
+    // Fine-tuned smaller organic bumps & ground undulations (no ridged folding, safe below Nyquist)
+    smallH = smoothPeriodicNoise(uv + vec2(0.31, 0.67), smallFreq, 2, 0.38, uTile, uSeed + 911u);
+  }
+
+  float microH = 0.0;
+  if (uMicro > 0.001) {
+    // Tactile micro surface roughness at fixed safe non-aliasing frequency
+    microH = smoothPeriodicNoise(uv + vec2(0.13, 0.53), 22.0, 2, 0.42, uTile, uSeed + 1423u);
+  }
+
+  return vec3(largeH, smallH, microH);
 }
 
 void main() {
-  float h = evalHeight(vUv);
-  float eps = 1.0 / 512.0;
+  // Higher Scale = bigger physical bumps (lower frequency per tile), clamped well below Nyquist
+  float largeFreq = clamp(3.0 / max(0.4, uLargeScale), 1.0, 5.0);
+  float smallFreq = clamp(9.0 / max(0.4, uSmallScale), 3.0, 15.0);
 
+  vec3 c = evalTerrainLayers(vUv, largeFreq, smallFreq);
+
+  float h = clamp(
+    0.5
+      + c.x * uLargeRelief * 0.34
+      + c.y * uSmallRelief * 0.20
+      + c.z * uMicro * 0.08,
+    0.0,
+    1.0
+  );
+
+  float eps = 1.0 / 512.0;
   vec2 uvL = uTile ? fract(vUv - vec2(eps, 0.0)) : clamp(vUv - vec2(eps, 0.0), 0.0, 1.0);
   vec2 uvR = uTile ? fract(vUv + vec2(eps, 0.0)) : clamp(vUv + vec2(eps, 0.0), 0.0, 1.0);
   vec2 uvD = uTile ? fract(vUv - vec2(0.0, eps)) : clamp(vUv - vec2(0.0, eps), 0.0, 1.0);
   vec2 uvU = uTile ? fract(vUv + vec2(0.0, eps)) : clamp(vUv + vec2(0.0, eps), 0.0, 1.0);
 
-  float strength = 5.5 + uRelief * 14.0 + uMicro * 5.0;
-  float dhdx = (evalHeight(uvR) - evalHeight(uvL)) * strength;
-  float dhdy = (evalHeight(uvU) - evalHeight(uvD)) * strength;
+  vec3 lL = evalTerrainLayers(uvL, largeFreq, smallFreq);
+  vec3 lR = evalTerrainLayers(uvR, largeFreq, smallFreq);
+  vec3 lD = evalTerrainLayers(uvD, largeFreq, smallFreq);
+  vec3 lU = evalTerrainLayers(uvU, largeFreq, smallFreq);
+
+  vec3 dx = (lR - lL) * 256.0; // true d(layer)/du
+  vec3 dy = (lU - lD) * 256.0; // true d(layer)/dv
+
+  // Frequency-balanced normal weights so sliding Scale never blows out or folds slopes
+  float wLarge = (uLargeRelief * 0.28) / (0.65 + largeFreq * 0.35);
+  float wSmall = (uSmallRelief * 0.24) / (0.55 + smallFreq * 0.38);
+  float wMicro = (uMicro * 0.14) / (0.55 + 22.0 * 0.38);
+
+  float dhdx = dx.x * wLarge + dx.y * wSmall + dx.z * wMicro;
+  float dhdy = dy.x * wLarge + dy.y * wSmall + dy.z * wMicro;
+
+  // Soft-saturate extreme slopes so normals stay smooth and never invert/fold
+  float slopeLen = length(vec2(dhdx, dhdy));
+  if (slopeLen > 0.0001) {
+    float softLen = (1.6 * slopeLen) / (1.6 + slopeLen);
+    float scaleBack = softLen / slopeLen;
+    dhdx *= scaleBack;
+    dhdy *= scaleBack;
+  }
+
   float invLen = inversesqrt(dhdx * dhdx + dhdy * dhdy + 1.0);
   float nx = -dhdx * invLen;
   float ny = -dhdy * invLen;
@@ -271,7 +351,6 @@ uniform uint uSeed;
 uniform uint uInstanceOffset;
 uniform uint uSliceIndex;
 uniform bool uTile;
-uniform vec2 uWrapOffset;
 uniform float uWrapMargin;
 
 // Slice uniforms
@@ -355,6 +434,18 @@ vec3 evalNeutralBladeColor(float t, float warmth, int variant, float shadeMul, b
   return clamp(c / 255.0, vec3(0.015), vec3(1.0));
 }
 
+vec2 getWrapOffset(uint idx) {
+  if (idx == 0u) return vec2( 0.0,  0.0);
+  if (idx == 1u) return vec2( 1.0,  0.0);
+  if (idx == 2u) return vec2(-1.0,  0.0);
+  if (idx == 3u) return vec2( 0.0,  1.0);
+  if (idx == 4u) return vec2( 0.0, -1.0);
+  if (idx == 5u) return vec2( 1.0,  1.0);
+  if (idx == 6u) return vec2(-1.0,  1.0);
+  if (idx == 7u) return vec2( 1.0, -1.0);
+  return vec2(-1.0, -1.0);
+}
+
 void main() {
   vColor = vec4(0.0);
   vAcross = 0.0;
@@ -370,7 +461,13 @@ void main() {
     return;
   }
 
-  uint bladeId = uint(gl_InstanceID) + uInstanceOffset;
+  // Interleave all 9 toroidal wrap copies at the EXACT same painter-order rank per blade
+  uint wrapCount = uTile ? 9u : 1u;
+  uint rawInst = uint(gl_InstanceID);
+  uint bladeId = (rawInst / wrapCount) + uInstanceOffset;
+  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  vec2 wrapOffset = getWrapOffset(wrapIdx);
+
   uint baseHash = pcgHash(bladeId * 1664525u + uSliceIndex * 1013904223u + uSeed * 747796405u);
 
   // Fast deterministic PRNG stream for this blade
@@ -409,7 +506,11 @@ void main() {
     float rAng = rAngA * PI2;
     float rDist = sqrt(rPosB) * uTuftRadMax;
     pos = tuftCenter + vec2(cos(rAng), sin(rAng)) * rDist;
-    if (uTile) pos = fract(pos);
+    if (uTile) {
+      pos = fract(pos);
+      if (pos.x >= 1.0) pos.x = 0.0;
+      if (pos.y >= 1.0) pos.y = 0.0;
+    }
 
     azimuth = rAng * uSplay + rAngB * PI2 * (1.0 - uSplay) + (hashToFloat(h6) - 0.5) * 1.4 * uChaos;
     localScale = 0.86 + hashToFloat(th2) * 0.28;
@@ -421,20 +522,20 @@ void main() {
     localTint = (hashToFloat(h6) - 0.5) * 0.45;
   }
 
-  // Early edge-wrap cull: skip 95%+ of blades in neighbor wrap passes!
-  if (uWrapOffset.x > 0.5 && pos.x > uWrapMargin) {
+  // Early edge-wrap cull: skip non-border wrap copies in 2 GPU cycles!
+  if (wrapOffset.x > 0.5 && pos.x > uWrapMargin) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  if (uWrapOffset.x < -0.5 && pos.x < 1.0 - uWrapMargin) {
+  if (wrapOffset.x < -0.5 && pos.x < 1.0 - uWrapMargin) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  if (uWrapOffset.y > 0.5 && pos.y > uWrapMargin) {
+  if (wrapOffset.y > 0.5 && pos.y > uWrapMargin) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  if (uWrapOffset.y < -0.5 && pos.y < 1.0 - uWrapMargin) {
+  if (wrapOffset.y < -0.5 && pos.y < 1.0 - uWrapMargin) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
@@ -446,10 +547,11 @@ void main() {
     return;
   }
 
-  // Organic swirl flow
+  // Organic swirl flow (shortest-arc seamless periodic angular blend)
   if (uFlowStr > 0.001) {
     float fAng = fbm2(pos, uFlowFreq, 2, uTile, uSeed + 503u) * PI2 * 2.0;
-    azimuth = mix(azimuth, fAng, uFlowStr);
+    float fDiff = atan(sin(fAng - azimuth), cos(fAng - azimuth));
+    azimuth += fDiff * uFlowStr;
   }
 
   // Wind lean
@@ -514,7 +616,7 @@ void main() {
 
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
   vec2 perp = vec2(-dir.y, dir.x);
-  vec2 root = pos + uWrapOffset;
+  vec2 root = pos + wrapOffset;
 
   float bend = projLen * curveAmt;
   float wave = projLen * sBendAmt;
@@ -651,7 +753,6 @@ precision highp float;
 uniform sampler2D uTerrain;
 uniform uint uSeed;
 uniform bool uTile;
-uniform vec2 uWrapOffset;
 uniform float uScaleFactor;
 uniform float uBareAmt;
 uniform vec3 uSunDir;
@@ -666,23 +767,40 @@ out float vIsFlower;
 
 ${GLSL_NOISE_LIB}
 
+vec2 getCloverWrapOffset(uint idx) {
+  if (idx == 0u) return vec2( 0.0,  0.0);
+  if (idx == 1u) return vec2( 1.0,  0.0);
+  if (idx == 2u) return vec2(-1.0,  0.0);
+  if (idx == 3u) return vec2( 0.0,  1.0);
+  if (idx == 4u) return vec2( 0.0, -1.0);
+  if (idx == 5u) return vec2( 1.0,  1.0);
+  if (idx == 6u) return vec2(-1.0,  1.0);
+  if (idx == 7u) return vec2( 1.0, -1.0);
+  return vec2(-1.0, -1.0);
+}
+
 void main() {
   vLocal = vec2(0.0);
   vAngle = 0.0;
   vColor = vec4(0.0);
   vIsFlower = 0.0;
 
-  uint cid = uint(gl_InstanceID);
+  uint wrapCount = uTile ? 9u : 1u;
+  uint rawInst = uint(gl_InstanceID);
+  uint cid = rawInst / wrapCount;
+  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  vec2 wrapOffset = getCloverWrapOffset(wrapIdx);
+
   uint baseH = pcgHash(cid * 2246822519u + (uSeed + 4127u) * 3266489917u);
 
   vec2 pos = vec2(hashToFloat(pcgHash(baseH + 1u)), hashToFloat(pcgHash(baseH + 2u)));
   float r = (2.2 + hashToFloat(pcgHash(baseH + 3u)) * 2.2) * uScaleFactor / 1024.0;
   float margin = r * 2.2;
 
-  if (uWrapOffset.x > 0.5 && pos.x > margin) { gl_Position = vec4(2.0); return; }
-  if (uWrapOffset.x < -0.5 && pos.x < 1.0 - margin) { gl_Position = vec4(2.0); return; }
-  if (uWrapOffset.y > 0.5 && pos.y > margin) { gl_Position = vec4(2.0); return; }
-  if (uWrapOffset.y < -0.5 && pos.y < 1.0 - margin) { gl_Position = vec4(2.0); return; }
+  if (wrapOffset.x > 0.5 && pos.x > margin) { gl_Position = vec4(2.0); return; }
+  if (wrapOffset.x < -0.5 && pos.x < 1.0 - margin) { gl_Position = vec4(2.0); return; }
+  if (wrapOffset.y > 0.5 && pos.y > margin) { gl_Position = vec4(2.0); return; }
+  if (wrapOffset.y < -0.5 && pos.y < 1.0 - margin) { gl_Position = vec4(2.0); return; }
 
   vec4 tData = texture(uTerrain, pos);
   if (uBareAmt > 0.001 && tData.a > 1.0 - uBareAmt * 0.86) {
@@ -726,7 +844,7 @@ void main() {
   else               corner = vec2(-1.45,  1.45);
 
   vLocal = corner;
-  vec2 p = pos + uWrapOffset + corner * r;
+  vec2 p = pos + wrapOffset + corner * r;
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `;
@@ -798,7 +916,7 @@ uniform float uMacroShade;
 uniform bool uTile;
 uniform uint uSeed;
 
-uniform bool uPreview2x2;
+uniform int uTileGrid;
 uniform bool uShowSeams;
 uniform float uCanvasSize;
 
@@ -839,7 +957,8 @@ vec3 gradeFoliage(vec3 rgb) {
 }
 
 void main() {
-  vec2 uv = uPreview2x2 ? fract(vUv * 2.0) : vUv;
+  float g = float(max(1, uTileGrid));
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
 
   vec3 col = texture(uGround, uv).rgb;
 
@@ -865,15 +984,17 @@ void main() {
     col *= 1.0 - uMacroShade * 0.50 * (1.0 - cloud);
   }
 
-  if (uPreview2x2 && uShowSeams) {
+  if (uTileGrid > 1 && uShowSeams) {
     vec2 px = vUv * uCanvasSize;
-    float halfPx = uCanvasSize * 0.5;
-    float dX = abs(px.x - halfPx);
-    float dY = abs(px.y - halfPx);
-    float lineW = max(1.2, uCanvasSize / 680.0);
-    float dashPeriod = max(12.0, uCanvasSize / 85.0);
-    bool onV = dX < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
-    bool onH = dY < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
+    float cellPx = uCanvasSize / g;
+    float lineW = max(1.1, uCanvasSize / 720.0);
+    float dashPeriod = max(10.0, uCanvasSize / 90.0);
+    float modX = mod(px.x + lineW, cellPx) - lineW;
+    float modY = mod(px.y + lineW, cellPx) - lineW;
+    bool innerX = px.x > cellPx * 0.5 && px.x < uCanvasSize - cellPx * 0.5;
+    bool innerY = px.y > cellPx * 0.5 && px.y < uCanvasSize - cellPx * 0.5;
+    bool onV = innerX && abs(modX) < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
+    bool onH = innerY && abs(modY) < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
     if (onV || onH) {
       col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
     }
@@ -956,19 +1077,8 @@ function deleteRenderTarget(gl: WebGL2RenderingContext, rt: RenderTarget | null)
 // =========================================================================
 // MAIN WEBGL2 MULTI-LAYER GRASS ENGINE
 // =========================================================================
-const WRAP_OFFSETS: readonly [number, number][] = [
-  [0, 0],
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
-  [1, 1],
-  [-1, 1],
-  [1, -1],
-  [-1, -1],
-];
-
 const BLADE_CHUNK_SIZE = 120000;
+const TILED_BLADE_CHUNK_SIZE = 24000;
 
 export class WebGLGrassEngine {
   private canvas: HTMLCanvasElement;
@@ -1107,6 +1217,12 @@ export class WebGLGrassEngine {
     return { sunLx, sunLy, sunLz, sunShX, sunShY, shadowScale };
   }
 
+  private getCombinedRelief(p: GrassParams): number {
+    const lg = p.largeTerrainRelief / 100;
+    const sm = p.terrainRelief / 100;
+    return Math.min(1, Math.max(lg, sm) + Math.min(lg, sm) * 0.35);
+  }
+
   // -----------------------------------------------------------------------
   // PASS 1: Terrain Heightmap (512×512, <0.5ms)
   // -----------------------------------------------------------------------
@@ -1121,8 +1237,10 @@ export class WebGLGrassEngine {
     gl.useProgram(this.terrainProg);
     gl.uniform1ui(this.getLoc(this.terrainProg, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(this.terrainProg, 'uTile'), tile ? 1 : 0);
-    gl.uniform1f(this.getLoc(this.terrainProg, 'uRelief'), p.terrainRelief / 100);
-    gl.uniform1f(this.getLoc(this.terrainProg, 'uScale'), p.terrainScale);
+    gl.uniform1f(this.getLoc(this.terrainProg, 'uLargeRelief'), p.largeTerrainRelief / 100);
+    gl.uniform1f(this.getLoc(this.terrainProg, 'uLargeScale'), p.largeTerrainScale);
+    gl.uniform1f(this.getLoc(this.terrainProg, 'uSmallRelief'), p.terrainRelief / 100);
+    gl.uniform1f(this.getLoc(this.terrainProg, 'uSmallScale'), p.terrainScale);
     gl.uniform1f(this.getLoc(this.terrainProg, 'uMicro'), p.terrainMicroBump / 100);
 
     gl.bindVertexArray(this.emptyVao);
@@ -1138,6 +1256,7 @@ export class WebGLGrassEngine {
     if (!this.groundRT || !this.terrainRT) return;
 
     const { sunLx, sunLy, sunLz } = this.computeSunVectors(p);
+    const combinedRelief = this.getCombinedRelief(p);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.groundRT.fbo);
     gl.viewport(0, 0, this.groundRT.size, this.groundRT.size);
@@ -1155,7 +1274,7 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilGrit'), p.soilGrit / 100);
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilMoisture'), p.soilMoisture / 100);
     gl.uniform1f(this.getLoc(this.groundProg, 'uBareAmt'), p.bareSoil / 100);
-    gl.uniform1f(this.getLoc(this.groundProg, 'uReliefAmt'), p.terrainRelief / 100);
+    gl.uniform1f(this.getLoc(this.groundProg, 'uReliefAmt'), combinedRelief);
     gl.uniform1f(this.getLoc(this.groundProg, 'uTerrainShadow'), p.terrainShadow / 100);
     gl.uniform3f(this.getLoc(this.groundProg, 'uSunDir'), sunLx, sunLy, sunLz);
 
@@ -1188,7 +1307,7 @@ export class WebGLGrassEngine {
     );
 
     const { sunLx, sunLy, sunLz } = this.computeSunVectors(p);
-    const reliefAmt = p.terrainRelief / 100;
+    const reliefAmt = this.getCombinedRelief(p);
     const heightCoupling =
       (p.heightGrassInfluence / 100) * Math.max(reliefAmt, p.terrainMicroBump / 200);
     const useTerrain = reliefAmt > 0.005 || p.terrainMicroBump > 0.5;
@@ -1210,20 +1329,15 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.cloverProg, 'uHeightCoupling'), heightCoupling);
     gl.uniform1i(this.getLoc(this.cloverProg, 'uUseTerrain'), useTerrain ? 1 : 0);
 
-    const locWrap = this.getLoc(this.cloverProg, 'uWrapOffset');
     gl.bindVertexArray(this.emptyVao);
-
-    const passCount = tile ? WRAP_OFFSETS.length : 1;
-    for (let w = 0; w < passCount; w++) {
-      gl.uniform2f(locWrap, WRAP_OFFSETS[w][0], WRAP_OFFSETS[w][1]);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cloverCount);
-    }
+    const wrapMultiplier = tile ? 9 : 1;
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cloverCount * wrapMultiplier);
 
     this.hasClover = true;
   }
 
   // -----------------------------------------------------------------------
-  // PASS 5: <0.5ms Compositor + Live Grading + Cloud Shade + 2×2 Preview
+  // PASS 5: <0.5ms Compositor + Live Grading + Cloud Shade + 1×1..4×4 Grid
   // -----------------------------------------------------------------------
   public compositeToCanvas(
     p: GrassParams,
@@ -1269,7 +1383,7 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.compositeProg, 'uMacroShade'), p.macroShade / 100);
     gl.uniform1i(this.getLoc(this.compositeProg, 'uTile'), tile ? 1 : 0);
     gl.uniform1ui(this.getLoc(this.compositeProg, 'uSeed'), seed >>> 0);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uPreview2x2'), view.preview2x2 ? 1 : 0);
+    gl.uniform1i(this.getLoc(this.compositeProg, 'uTileGrid'), view.tileGrid);
     gl.uniform1i(this.getLoc(this.compositeProg, 'uShowSeams'), view.showSeams ? 1 : 0);
     gl.uniform1f(this.getLoc(this.compositeProg, 'uCanvasSize'), targetSize);
 
@@ -1412,7 +1526,7 @@ export class WebGLGrassEngine {
     const tuftRadMax = (1 / tuftCells) * 0.58 * p.tuftSpread;
     const windRad = (-p.windDir * Math.PI) / 180; // Y-up flip
     const flowFreq = Math.max(1, Math.round(3 * p.flowScale));
-    const reliefAmt = p.terrainRelief / 100;
+    const reliefAmt = this.getCombinedRelief(p);
     const heightCoupling =
       (p.heightGrassInfluence / 100) * Math.max(reliefAmt, p.terrainMicroBump / 200);
     const useTerrain = reliefAmt > 0.005 || p.terrainMicroBump > 0.5;
@@ -1420,10 +1534,12 @@ export class WebGLGrassEngine {
     const lenBaseUV = (16.5 * p.bladeLength * p.grassScale) / 1024;
     const widthBaseUV = (1.05 * p.bladeWidth * p.grassScale) / 1024;
     const lenVar = p.lengthVar / 100;
-    const wrapMargin = Math.min(
-      0.45,
-      lenBaseUV * (1 + lenVar * 0.8) * (1.4 + shadowScale) + widthBaseUV * 3
-    );
+    // Exact worst-case UV reach including length variation, slice/tuft/terrain height multipliers,
+    // curvature, S-bend, and wind-flattened / low-sun cast shadows so blades never clip at tile edges
+    const maxLenUV = lenBaseUV * (1 + 0.65 * lenVar) * 1.12 * 1.15 * 1.18;
+    const maxCurveMul = 1.0 + (p.bladeCurvature / 100) * 0.85 + (p.bladeSBend / 100) * 0.55;
+    const maxShadowMul = p.shadowOpacity > 0 ? shadowScale * 1.55 : 0;
+    const wrapMargin = Math.min(1.0, maxLenUV * (maxCurveMul + maxShadowMul) + widthBaseUV * 4);
 
     const dryProb = p.dryStrawMix / 100;
     const emProb = dryProb + p.emeraldMix / 100;
@@ -1486,9 +1602,9 @@ export class WebGLGrassEngine {
     const locWMul = this.getLoc(this.grassProg, 'uWMul');
     const locShadowA = this.getLoc(this.grassProg, 'uShadowAlpha');
     const locUpper = this.getLoc(this.grassProg, 'uIsUpperLayer');
-    const locWrap = this.getLoc(this.grassProg, 'uWrapOffset');
 
-    const wrapCount = tile ? WRAP_OFFSETS.length : 1;
+    const wrapMultiplier = tile ? 9 : 1;
+    const chunkSize = tile ? TILED_BLADE_CHUNK_SIZE : BLADE_CHUNK_SIZE;
 
     // Small/medium renders (<= 300K blades at <= 2K): finish synchronously in ONE frame for true instant feel!
     const runSync = totalBlades <= 300000 && this.currentWorkRes <= 2048;
@@ -1507,13 +1623,10 @@ export class WebGLGrassEngine {
         gl.uniform1f(locShadowA, L.shadow);
         gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
 
-        for (let offset = 0; offset < L.count; offset += BLADE_CHUNK_SIZE) {
-          const batch = Math.min(BLADE_CHUNK_SIZE, L.count - offset);
+        for (let offset = 0; offset < L.count; offset += chunkSize) {
+          const batch = Math.min(chunkSize, L.count - offset);
           gl.uniform1ui(locOffset, offset >>> 0);
-          for (let w = 0; w < wrapCount; w++) {
-            gl.uniform2f(locWrap, WRAP_OFFSETS[w][0], WRAP_OFFSETS[w][1]);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, 33, batch);
-          }
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 33, batch * wrapMultiplier);
         }
       }
 
@@ -1533,7 +1646,7 @@ export class WebGLGrassEngine {
     let instanceOffset = 0;
     let renderedBlades = 0;
     // Budget fewer blades per frame at 4K so mobile GPUs never hit TDR watchdog
-    const bladesPerFrame = this.currentWorkRes >= 3072 ? 140000 : 240000;
+    const bladesPerFrame = this.currentWorkRes >= 3072 ? 120000 : 220000;
 
     const cancel = () => {
       cancelled = true;
@@ -1561,14 +1674,11 @@ export class WebGLGrassEngine {
         gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
 
         const remainingInSlice = L.count - instanceOffset;
-        const allowed = Math.min(BLADE_CHUNK_SIZE, bladesPerFrame - dispatchedThisFrame);
-        const batch = Math.min(remainingInSlice, Math.max(10000, allowed));
+        const allowed = Math.min(chunkSize, bladesPerFrame - dispatchedThisFrame);
+        const batch = Math.min(remainingInSlice, Math.max(8000, allowed));
 
         gl.uniform1ui(locOffset, instanceOffset >>> 0);
-        for (let w = 0; w < wrapCount; w++) {
-          gl.uniform2f(locWrap, WRAP_OFFSETS[w][0], WRAP_OFFSETS[w][1]);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 33, batch);
-        }
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 33, batch * wrapMultiplier);
 
         instanceOffset += batch;
         renderedBlades += batch;
@@ -1624,19 +1734,19 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions,
     fn: (canvas: HTMLCanvasElement) => T
   ): T {
-    if (currentView.preview2x2) {
-      this.compositeToCanvas(p, seed, tile, { preview2x2: false, showSeams: false }, this.currentWorkRes);
+    if (currentView.tileGrid > 1) {
+      this.compositeToCanvas(p, seed, tile, { tileGrid: 1, showSeams: false }, this.currentWorkRes);
       this.gl.finish();
     }
     const result = fn(this.canvas);
-    if (currentView.preview2x2) {
+    if (currentView.tileGrid > 1) {
       this.compositeToCanvas(p, seed, tile, currentView, this.currentWorkRes);
     }
     return result;
   }
 
   /**
-   * Export a clean single-tile PNG Blob asynchronously, restoring 2×2 view only after blob capture completes.
+   * Export a clean single-tile PNG Blob asynchronously, restoring multi-tile view only after blob capture completes.
    */
   public async exportPNGBlob(
     p: GrassParams,
@@ -1645,8 +1755,8 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions
   ): Promise<Blob | null> {
     if (this.disposed) return null;
-    if (currentView.preview2x2) {
-      this.compositeToCanvas(p, seed, tile, { preview2x2: false, showSeams: false }, this.currentWorkRes);
+    if (currentView.tileGrid > 1) {
+      this.compositeToCanvas(p, seed, tile, { tileGrid: 1, showSeams: false }, this.currentWorkRes);
       this.gl.finish();
     }
     const blob = await new Promise<Blob | null>((resolve) => {
@@ -1656,7 +1766,7 @@ export class WebGLGrassEngine {
         resolve(null);
       }
     });
-    if (!this.disposed && currentView.preview2x2) {
+    if (!this.disposed && currentView.tileGrid > 1) {
       this.compositeToCanvas(p, seed, tile, currentView, this.currentWorkRes);
     }
     return blob;
