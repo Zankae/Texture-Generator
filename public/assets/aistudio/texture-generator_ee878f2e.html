@@ -1,0 +1,1907 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Meadow Studio — Procedural Grass Engine</title>
+  <style>
+    /* =========================================================================
+       MEADOW STUDIO — 100% Pure CSS Dark Studio Theme
+       Zero external fonts, stylesheets, or assets.
+       ========================================================================= */
+    :root {
+      --bg-app: #090c0b;
+      --bg-panel: #0d1110;
+      --bg-surface: #131917;
+      --bg-elevated: #19221e;
+      --border: #1f2b24;
+      --border-strong: #2d3e34;
+      --text-main: #e3ebe5;
+      --text-muted: #8a9b90;
+      --text-dim: #5d6e63;
+      --accent: #66b858;
+      --accent-bright: #82d474;
+      --accent-dim: rgba(102, 184, 88, 0.14);
+      --accent-border: rgba(102, 184, 88, 0.42);
+      --danger: #d95c5c;
+      --warn: #d4a64a;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* App Shell */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100vh;
+    }
+
+    /* Top Action Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      z-index: 20;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px rgba(102, 184, 88, 0.7);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .status-pill .badge-tile {
+      color: var(--accent-bright);
+      font-weight: 600;
+      display: none;
+    }
+    .status-pill .badge-tile.visible { display: inline; }
+
+    .toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tb-sep {
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    button.btn {
+      background: var(--bg-surface);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    button.btn:hover {
+      background: var(--bg-elevated);
+      border-color: var(--border-strong);
+    }
+
+    button.btn:active { transform: translateY(0.5px); }
+
+    button.btn.seg {
+      border: none;
+      background: transparent;
+      padding: 4px 8px;
+      border-radius: 5px;
+      color: var(--text-muted);
+    }
+
+    button.btn.seg:hover { color: var(--text-main); background: rgba(255,255,255,0.04); }
+
+    button.btn.active, button.btn.seg.active {
+      background: var(--accent-dim);
+      color: var(--accent-bright);
+      border-color: var(--accent-border);
+    }
+
+    button.btn.primary {
+      background: var(--accent);
+      color: #081207;
+      border-color: var(--accent-bright);
+      font-weight: 600;
+    }
+    button.btn.primary:hover { background: var(--accent-bright); }
+
+    button.btn.danger {
+      background: rgba(217, 92, 92, 0.16);
+      color: #f08a8a;
+      border-color: rgba(217, 92, 92, 0.45);
+    }
+
+    .seed-box {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px 6px 2px 8px;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .seed-box input {
+      width: 68px;
+      background: transparent;
+      border: none;
+      color: var(--text-main);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      outline: none;
+      text-align: right;
+    }
+
+    .seam-check {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0 4px;
+      user-select: none;
+    }
+    .seam-check.visible { display: inline-flex; }
+    .seam-check input { accent-color: var(--accent); cursor: pointer; }
+
+    /* Main Workspace Split */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Left Studio Sidebar */
+    .sidebar {
+      width: 344px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      transition: margin-left 0.22s ease;
+    }
+
+    .sidebar.collapsed {
+      margin-left: -344px;
+    }
+
+    .sidebar-header {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .sidebar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .auto-render-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .auto-render-wrap input { accent-color: var(--accent); cursor: pointer; }
+
+    .auto-notice {
+      font-size: 10.5px;
+      color: var(--warn);
+      display: none;
+    }
+    .auto-notice.visible { display: block; }
+
+    .presets-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+
+    .preset-pill {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 6px;
+      padding: 5px 6px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .preset-pill:hover {
+      color: var(--text-main);
+      border-color: var(--border-strong);
+      background: var(--bg-elevated);
+    }
+
+    .preset-pill.active {
+      background: var(--accent-dim);
+      border-color: var(--accent-border);
+      color: var(--accent-bright);
+    }
+
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 10px 20px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border-strong) transparent;
+    }
+
+    .sidebar-scroll::-webkit-scrollbar { width: 6px; }
+    .sidebar-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+
+    /* Accordion Sections */
+    .accordion {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-surface);
+      margin-bottom: 8px;
+      overflow: hidden;
+    }
+
+    .accordion-head {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-main);
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.15s;
+    }
+
+    .accordion-head:hover { background: rgba(255,255,255,0.03); }
+
+    .accordion-head .chev {
+      font-size: 10px;
+      color: var(--text-muted);
+      transition: transform 0.18s ease;
+    }
+
+    .accordion.open .accordion-head .chev { transform: rotate(90deg); }
+
+    .accordion-body {
+      display: none;
+      padding: 4px 10px 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .accordion.open .accordion-body { display: block; }
+
+    /* Slider Rows */
+    .slider-row {
+      margin-top: 8px;
+    }
+
+    .slider-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 3px;
+      gap: 6px;
+    }
+
+    .slider-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+      transition: color 0.15s;
+    }
+
+    .slider-label:hover { color: var(--text-main); }
+
+    .slider-val {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent-bright);
+      min-width: 44px;
+      text-align: right;
+    }
+
+    input[type="range"].studio-range {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      background: #233028;
+      border-radius: 99px;
+      outline: none;
+      cursor: pointer;
+      display: block;
+    }
+
+    input[type="range"].studio-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 1.5px solid #0b140a;
+      cursor: pointer;
+      transition: transform 0.12s, background 0.12s;
+    }
+
+    input[type="range"].studio-range::-webkit-slider-thumb:hover {
+      background: var(--accent-bright);
+      transform: scale(1.18);
+    }
+
+    input[type="range"].studio-range::-moz-range-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 1.5px solid #0b140a;
+      cursor: pointer;
+    }
+
+    /* Center Canvas Viewport */
+    .viewport {
+      flex: 1;
+      position: relative;
+      background:
+        radial-gradient(circle at center, #111814 0%, #080b0a 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    .viewport.panning-ready { cursor: grab; }
+    .viewport.panning-active { cursor: grabbing; }
+
+    .canvas-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-origin: center center;
+      will-change: transform;
+    }
+
+    .canvas-stage.fit-mode {
+      width: min(calc(100% - 36px), calc(100vh - 110px));
+      height: min(calc(100% - 36px), calc(100vh - 110px));
+    }
+
+    .canvas-stage.fit-mode canvas {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    canvas.render-target {
+      display: block;
+      background: #0a1206;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 4px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72);
+    }
+
+    #preview2x2Canvas { display: none; }
+
+    /* Floating Viewport Controls */
+    .viewport-controls {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      z-index: 15;
+    }
+
+    .sidebar-toggle-fab {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      z-index: 15;
+    }
+
+    /* Bottom Progress Bar */
+    .progress-bar-float {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(13, 17, 16, 0.9);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      padding: 6px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--text-main);
+      z-index: 15;
+      transition: opacity 0.35s ease, transform 0.35s ease;
+      pointer-events: none;
+      white-space: nowrap;
+      max-width: calc(100% - 28px);
+    }
+
+    .progress-bar-float.hidden {
+      opacity: 0;
+      transform: translate(-50%, 8px);
+    }
+
+    .prog-track {
+      width: 110px;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 99px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .prog-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #4b8f40, #82d474);
+      border-radius: 99px;
+    }
+
+    .prog-mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--accent-bright);
+    }
+
+    @media (max-width: 860px) {
+      .sidebar {
+        position: absolute;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        z-index: 25;
+        box-shadow: 12px 0 40px rgba(0,0,0,0.7);
+      }
+      .status-pill { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP ACTION BAR -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-title">
+          <span class="brand-dot"></span>
+          Meadow Studio
+        </div>
+        <div class="status-pill" id="statusPill">
+          <span id="statRes">1024×1024</span>
+          <span>•</span>
+          <span id="statBlades">220,000 blades</span>
+          <span>•</span>
+          <span id="statTime">0.00s</span>
+          <span id="statTileBadge" class="badge-tile">• SEAMLESS</span>
+        </div>
+      </div>
+
+      <div class="toolbar-actions">
+        <!-- Resolution Selector -->
+        <div class="seg-group" role="group" aria-label="Texture Resolution">
+          <button class="btn seg active" data-res="1024" type="button">1K</button>
+          <button class="btn seg" data-res="2048" type="button">2K</button>
+          <button class="btn seg" data-res="3072" type="button">3K</button>
+          <button class="btn seg" data-res="4096" type="button">4K</button>
+        </div>
+
+        <div class="tb-sep"></div>
+
+        <!-- Seamless Tile & 2x2 Preview -->
+        <button id="btnTile" class="btn" type="button" title="Toggle exact toroidal seamless tiling">Tile: OFF</button>
+        <button id="btnPreview2x2" class="btn" type="button" title="Preview 2×2 tiled repeat">2×2 Preview</button>
+        <label id="seamCheckWrap" class="seam-check" title="Show dashed tile seam lines">
+          <input id="chkSeams" type="checkbox" checked>
+          Seams
+        </label>
+
+        <div class="tb-sep"></div>
+
+        <!-- Seed Controls -->
+        <div class="seed-box" title="Deterministic PRNG Seed">
+          <span>Seed</span>
+          <input id="inputSeed" type="number" value="719341" min="1" max="9999999">
+        </div>
+        <button id="btnNewSeed" class="btn" type="button">New Seed</button>
+
+        <div class="tb-sep"></div>
+
+        <!-- Render / Stop / Reset / Download -->
+        <button id="btnRender" class="btn primary" type="button">Render</button>
+        <button id="btnStop" class="btn danger" type="button" style="display:none;">Stop</button>
+        <button id="btnReset" class="btn" type="button" title="Reset all sliders to Plush Meadow defaults">Reset</button>
+        <button id="btnDownload" class="btn" type="button">Download PNG</button>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="workspace">
+      <!-- LEFT SLIDER STUDIO SIDEBAR -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-header">
+          <div class="sidebar-row">
+            <span style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);">Style Presets</span>
+            <label class="auto-render-wrap" title="Automatically re-render when dragging sliders">
+              <input id="chkAutoRender" type="checkbox" checked>
+              Auto-Render
+            </label>
+          </div>
+          <div id="autoNotice" class="auto-notice">Auto-Render paused for 3K/4K — click Render when ready.</div>
+          <div id="presetsGrid" class="presets-grid"></div>
+        </div>
+
+        <div id="sidebarScroll" class="sidebar-scroll">
+          <!-- Accordion sections injected dynamically from SLIDER_SCHEMA -->
+        </div>
+      </aside>
+
+      <!-- CENTER CANVAS VIEWPORT -->
+      <main id="viewport" class="viewport">
+        <button id="btnToggleSidebar" class="btn sidebar-toggle-fab" type="button" title="Toggle Controls Sidebar">☰ Controls</button>
+
+        <div class="viewport-controls">
+          <div class="seg-group" role="group" aria-label="Viewport Zoom">
+            <button id="btnZoomFit" class="btn seg active" type="button">Fit</button>
+            <button id="btnZoom100" class="btn seg" type="button">1:1 Pixel</button>
+          </div>
+        </div>
+
+        <div id="canvasStage" class="canvas-stage fit-mode">
+          <canvas id="meadowCanvas" class="render-target" width="1024" height="1024"></canvas>
+          <canvas id="preview2x2Canvas" class="render-target" width="1024" height="1024"></canvas>
+        </div>
+
+        <div id="progressFloat" class="progress-bar-float hidden">
+          <span id="progLabel">Rendering…</span>
+          <div class="prog-track"><div id="progFill" class="prog-fill"></div></div>
+          <span id="progPct" class="prog-mono">0%</span>
+          <span id="progBlades" class="prog-mono">0</span>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    /**
+     * =========================================================================
+     * MEADOW STUDIO — PROCEDURAL GRASS ENGINE
+     * 100% Pure Vanilla JavaScript + HTML5 Canvas 2D
+     * Zero external libraries, zero external fonts/images, zero base64 assets.
+     * =========================================================================
+     */
+    (function () {
+      'use strict';
+
+      // =======================================================================
+      // 1. SLIDER SCHEMA (36 Parameters across 5 Collapsible Sections)
+      // =======================================================================
+      const SLIDER_SECTIONS = [
+        {
+          id: 'amount',
+          title: '1. Amount & Distribution',
+          open: true,
+          sliders: [
+            { key: 'density',        label: 'Blade Density / Amount',   min: 20,  max: 250, step: 5,    def: 100, fmt: v => `${v}%` },
+            { key: 'depthSlices',    label: 'Depth Slices / Layers',    min: 4,   max: 16,  step: 1,    def: 10,  fmt: v => `${v}` },
+            { key: 'grassScale',     label: 'Grass Scale / Zoom',       min: 0.4, max: 2.2, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'tuftClustering', label: 'Tuft Clustering',          min: 0,   max: 100, step: 1,    def: 65,  fmt: v => `${v}%` },
+            { key: 'tuftSpread',     label: 'Tuft Spread / Radius',     min: 0.4, max: 2.2, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'bareSoil',       label: 'Bare Soil Patches',        min: 0,   max: 60,  step: 1,    def: 0,   fmt: v => `${v}%` }
+          ]
+        },
+        {
+          id: 'shape',
+          title: '2. Blade Shape & Geometry',
+          open: true,
+          sliders: [
+            { key: 'bladeLength',    label: 'Blade Length',             min: 0.3, max: 2.5, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'lengthVar',      label: 'Length Variation',         min: 0,   max: 100, step: 1,    def: 45,  fmt: v => `${v}%` },
+            { key: 'bladeWidth',     label: 'Blade Width / Thickness',  min: 0.4, max: 2.4, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'tipTaper',       label: 'Tip Taper Sharpness',      min: 0,   max: 100, step: 1,    def: 85,  fmt: v => `${v}%` },
+            { key: 'bladeCurvature', label: 'Blade Curvature / Arch',   min: 0,   max: 100, step: 1,    def: 35,  fmt: v => `${v}%` },
+            { key: 'bladeSBend',     label: 'Blade S-Bend / Wave',      min: 0,   max: 100, step: 1,    def: 12,  fmt: v => `${v}%` },
+            { key: 'uprightness',    label: 'Uprightness / 3D Tilt',    min: 0,   max: 100, step: 1,    def: 74,  fmt: v => `${v}%` }
+          ]
+        },
+        {
+          id: 'growth',
+          title: '3. Growth Style, Wind & Flow',
+          open: false,
+          sliders: [
+            { key: 'radialSplay',    label: 'Radial Tuft Splay',        min: 0,   max: 100, step: 1,    def: 80,  fmt: v => `${v}%` },
+            { key: 'windStrength',   label: 'Wind Strength / Lean',     min: 0,   max: 100, step: 1,    def: 0,   fmt: v => `${v}%` },
+            { key: 'windDir',        label: 'Wind Direction',           min: 0,   max: 360, step: 1,    def: 45,  fmt: v => `${v}°` },
+            { key: 'organicFlow',    label: 'Organic Flow / Swirl',     min: 0,   max: 100, step: 1,    def: 0,   fmt: v => `${v}%` },
+            { key: 'flowScale',      label: 'Flow Scale / Frequency',   min: 0.5, max: 3.0, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'dirChaos',       label: 'Directional Chaos',        min: 0,   max: 100, step: 1,    def: 70,  fmt: v => `${v}%` }
+          ]
+        },
+        {
+          id: 'color',
+          title: '4. Color & Botanical Mix',
+          open: false,
+          sliders: [
+            { key: 'hueShift',       label: 'Base Hue Shift',           min: -45, max: 45,  step: 1,    def: 0,   fmt: v => `${v > 0 ? '+' : ''}${v}°` },
+            { key: 'saturation',     label: 'Saturation',               min: 20,  max: 180, step: 1,    def: 100, fmt: v => `${v}%` },
+            { key: 'brightness',     label: 'Brightness',               min: 60,  max: 140, step: 1,    def: 100, fmt: v => `${v}%` },
+            { key: 'rootTipContrast',label: 'Root-to-Tip Contrast',     min: 0,   max: 100, step: 1,    def: 68,  fmt: v => `${v}%` },
+            { key: 'tipClamp',       label: 'Tip Highlight Brightness', min: 0,   max: 100, step: 1,    def: 35,  fmt: v => `${v}%` },
+            { key: 'colorVar',       label: 'Per-Blade Color Variation',min: 0,   max: 100, step: 1,    def: 50,  fmt: v => `${v}%` },
+            { key: 'dryStrawMix',    label: 'Dry / Straw Blade Mix',    min: 0,   max: 50,  step: 1,    def: 3,   fmt: v => `${v}%` },
+            { key: 'emeraldMix',     label: 'Deep Emerald Accent Mix',  min: 0,   max: 45,  step: 1,    def: 10,  fmt: v => `${v}%` },
+            { key: 'soilBrightness', label: 'Soil Underlayer Brightness',min: 0,  max: 100, step: 1,    def: 22,  fmt: v => `${v}%` },
+            { key: 'cloverFlecks',   label: 'Micro Clover / Flecks',    min: 0,   max: 100, step: 1,    def: 0,   fmt: v => `${v}%` }
+          ]
+        },
+        {
+          id: 'lighting',
+          title: '5. Lighting & Shadows',
+          open: false,
+          sliders: [
+            { key: 'sunAngle',       label: 'Sun Angle / Azimuth',      min: 0,   max: 360, step: 1,    def: 315, fmt: v => `${v}°` },
+            { key: 'sunElevation',   label: 'Sun Elevation',            min: 15,  max: 85,  step: 1,    def: 55,  fmt: v => `${v}°` },
+            { key: 'shadowOpacity',  label: 'Blade Cast Shadow Opacity',min: 0,   max: 100, step: 1,    def: 58,  fmt: v => `${v}%` },
+            { key: 'shadowLength',   label: 'Shadow Length Multiplier', min: 0.3, max: 2.5, step: 0.05, def: 1.0, fmt: v => `${v.toFixed(2)}×` },
+            { key: 'rootAO',         label: 'Root Ambient Occlusion',   min: 0,   max: 100, step: 1,    def: 62,  fmt: v => `${v}%` },
+            { key: 'tipSpecular',    label: 'Tip Specular Sheen',       min: 0,   max: 100, step: 1,    def: 8,   fmt: v => `${v}%` },
+            { key: 'macroShade',     label: 'Macro Terrain / Cloud Shade',min: 0, max: 100, step: 1,    def: 0,   fmt: v => `${v}%` }
+          ]
+        }
+      ];
+
+      // Build default params map
+      const DEFAULT_PARAMS = {};
+      const SLIDER_MAP = {};
+      for (const sec of SLIDER_SECTIONS) {
+        for (const s of sec.sliders) {
+          DEFAULT_PARAMS[s.key] = s.def;
+          SLIDER_MAP[s.key] = s;
+        }
+      }
+
+      // 6 Curated Style Presets
+      const PRESETS = [
+        {
+          id: 'plush',
+          name: 'Plush Meadow',
+          overrides: {}
+        },
+        {
+          id: 'putting',
+          name: 'Putting Green',
+          overrides: {
+            density: 155, grassScale: 0.72, tuftClustering: 30, bladeLength: 0.45,
+            lengthVar: 18, bladeWidth: 0.75, uprightness: 88, bladeCurvature: 14,
+            bladeSBend: 4, hueShift: 6, saturation: 112, brightness: 106,
+            rootTipContrast: 52, dryStrawMix: 0, emeraldMix: 14, shadowOpacity: 44
+          }
+        },
+        {
+          id: 'prairie',
+          name: 'Wild Prairie',
+          overrides: {
+            density: 115, grassScale: 1.25, tuftClustering: 78, tuftSpread: 1.3,
+            bladeLength: 1.75, lengthVar: 80, bladeWidth: 1.2, bladeCurvature: 62,
+            bladeSBend: 34, uprightness: 46, dirChaos: 85, hueShift: -10,
+            saturation: 92, dryStrawMix: 18, emeraldMix: 6, cloverFlecks: 18
+          }
+        },
+        {
+          id: 'moss',
+          name: 'Velvet Moss',
+          overrides: {
+            density: 180, grassScale: 0.65, tuftClustering: 50, bladeLength: 0.55,
+            lengthVar: 30, bladeWidth: 0.62, tipTaper: 95, bladeCurvature: 18,
+            uprightness: 94, hueShift: 12, saturation: 118, brightness: 94,
+            rootTipContrast: 76, dryStrawMix: 0, emeraldMix: 34, rootAO: 78
+          }
+        },
+        {
+          id: 'wind',
+          name: 'Wind-Swept',
+          overrides: {
+            density: 110, bladeLength: 1.45, lengthVar: 55, bladeCurvature: 52,
+            bladeSBend: 26, uprightness: 38, windStrength: 78, windDir: 35,
+            organicFlow: 28, flowScale: 1.2, dirChaos: 32, tipSpecular: 22
+          }
+        },
+        {
+          id: 'autumn',
+          name: 'Dry Autumn',
+          overrides: {
+            density: 92, bareSoil: 14, bladeLength: 1.15, lengthVar: 68,
+            bladeCurvature: 48, uprightness: 58, hueShift: -24, saturation: 82,
+            brightness: 102, dryStrawMix: 36, emeraldMix: 4, soilBrightness: 34
+          }
+        }
+      ];
+
+      // =======================================================================
+      // 2. APPLICATION STATE & DOM REFERENCES
+      // =======================================================================
+      const state = {
+        params: { ...DEFAULT_PARAMS },
+        activePreset: 'plush',
+        resolution: 1024,
+        tile: false,
+        preview2x2: false,
+        showSeams: true,
+        seed: 719341,
+        autoRender: true,
+        zoomMode: 'fit', // 'fit' | '100'
+        panX: 0,
+        panY: 0
+      };
+
+      const els = {
+        canvas: document.getElementById('meadowCanvas'),
+        preview2x2: document.getElementById('preview2x2Canvas'),
+        canvasStage: document.getElementById('canvasStage'),
+        viewport: document.getElementById('viewport'),
+        sidebar: document.getElementById('sidebar'),
+        sidebarScroll: document.getElementById('sidebarScroll'),
+        presetsGrid: document.getElementById('presetsGrid'),
+        btnTile: document.getElementById('btnTile'),
+        btnPreview2x2: document.getElementById('btnPreview2x2'),
+        seamCheckWrap: document.getElementById('seamCheckWrap'),
+        chkSeams: document.getElementById('chkSeams'),
+        inputSeed: document.getElementById('inputSeed'),
+        btnNewSeed: document.getElementById('btnNewSeed'),
+        btnRender: document.getElementById('btnRender'),
+        btnStop: document.getElementById('btnStop'),
+        btnReset: document.getElementById('btnReset'),
+        btnDownload: document.getElementById('btnDownload'),
+        chkAutoRender: document.getElementById('chkAutoRender'),
+        autoNotice: document.getElementById('autoNotice'),
+        btnToggleSidebar: document.getElementById('btnToggleSidebar'),
+        btnZoomFit: document.getElementById('btnZoomFit'),
+        btnZoom100: document.getElementById('btnZoom100'),
+        progressFloat: document.getElementById('progressFloat'),
+        progLabel: document.getElementById('progLabel'),
+        progFill: document.getElementById('progFill'),
+        progPct: document.getElementById('progPct'),
+        progBlades: document.getElementById('progBlades'),
+        statRes: document.getElementById('statRes'),
+        statBlades: document.getElementById('statBlades'),
+        statTime: document.getElementById('statTime'),
+        statTileBadge: document.getElementById('statTileBadge')
+      };
+
+      const ctx = els.canvas.getContext('2d', { alpha: false });
+      const ctx2x2 = els.preview2x2.getContext('2d', { alpha: false });
+      const soilCanvas = document.createElement('canvas');
+      const soilCtx = soilCanvas.getContext('2d', { alpha: false });
+
+      const sliderInputs = {};
+      const sliderValEls = {};
+
+      let activeJobId = 0;
+      let isRendering = false;
+      let debounceTimer = null;
+
+      // =======================================================================
+      // 3. DETERMINISTIC PRNG (Mulberry32) & PERIODIC 2D GRADIENT NOISE
+      // =======================================================================
+      function createPRNG(seed) {
+        let a = seed >>> 0;
+        return function () {
+          a |= 0;
+          a = (a + 0x6D2B79F5) | 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function createPeriodicNoise(seed) {
+        const rand = createPRNG(seed);
+        const perm = new Uint8Array(512);
+        const p = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) p[i] = i;
+        for (let i = 255; i > 0; i--) {
+          const j = (rand() * (i + 1)) | 0;
+          const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+        }
+        for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+
+        const gradX = [1, -1, 1, -1, 1, -1, 0, 0];
+        const gradY = [1, 1, -1, -1, 0, 0, 1, -1];
+
+        function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+        function lerp(a, b, t) { return a + (b - a) * t; }
+
+        /**
+         * 2D Gradient Noise. When period > 0, wraps lattice coordinates modulo period
+         * so noise2D(x + period, y, period) === noise2D(x, y, period) exactly.
+         */
+        function noise2D(x, y, period) {
+          let xi = Math.floor(x);
+          let yi = Math.floor(y);
+          const xf = x - xi;
+          const yf = y - yi;
+
+          let x0, x1, y0, y1;
+          if (period > 0) {
+            x0 = ((xi % period) + period) % period;
+            y0 = ((yi % period) + period) % period;
+            x1 = (x0 + 1) % period;
+            y1 = (y0 + 1) % period;
+          } else {
+            x0 = xi & 255;
+            y0 = yi & 255;
+            x1 = (x0 + 1) & 255;
+            y1 = (y0 + 1) & 255;
+          }
+
+          const u = fade(xf);
+          const v = fade(yf);
+
+          const aa = perm[(perm[x0 & 255] + (y0 & 255)) & 255] & 7;
+          const ab = perm[(perm[x0 & 255] + (y1 & 255)) & 255] & 7;
+          const ba = perm[(perm[x1 & 255] + (y0 & 255)) & 255] & 7;
+          const bb = perm[(perm[x1 & 255] + (y1 & 255)) & 255] & 7;
+
+          const n00 = gradX[aa] * xf + gradY[aa] * yf;
+          const n10 = gradX[ba] * (xf - 1) + gradY[ba] * yf;
+          const n01 = gradX[ab] * xf + gradY[ab] * (yf - 1);
+          const n11 = gradX[bb] * (xf - 1) + gradY[bb] * (yf - 1);
+
+          return lerp(lerp(n00, n10, u), lerp(n01, n11, u), v);
+        }
+
+        /**
+         * Periodic fBM on normalized coordinates u, v in [0, 1).
+         * baseFreq must be an integer for exact toroidal periodicity.
+         */
+        function fbm(u, v, baseFreq, octaves, periodic) {
+          let val = 0;
+          let amp = 0.5;
+          let freq = Math.max(1, Math.round(baseFreq));
+          let norm = 0;
+          for (let o = 0; o < octaves; o++) {
+            val += amp * noise2D(u * freq, v * freq, periodic ? freq : 0);
+            norm += amp;
+            amp *= 0.5;
+            freq *= 2;
+          }
+          return (val / norm) * 0.5 + 0.5; // normalized ~ [0, 1]
+        }
+
+        return { noise2D, fbm };
+      }
+
+      // =======================================================================
+      // 4. COLOR ENGINE (Calibrated Natural Meadow Palette + HSL Adjustments)
+      // =======================================================================
+      // Base natural meadow palette (uniform daylight, zero blown-out hotspots)
+      const BASE_PALETTE = [
+        { t: 0.00, r: 10,  g: 19,  b: 5  },
+        { t: 0.16, r: 22,  g: 37,  b: 10 },
+        { t: 0.32, r: 35,  g: 57,  b: 15 },
+        { t: 0.48, r: 51,  g: 80,  b: 21 },
+        { t: 0.64, r: 68,  g: 102, b: 28 },
+        { t: 0.78, r: 87,  g: 124, b: 37 },
+        { t: 0.90, r: 112, g: 147, b: 49 },
+        { t: 1.00, r: 142, g: 174, b: 70 }
+      ];
+
+      function rotateHueRGB(r, g, b, deg) {
+        if (deg === 0) return [r, g, b];
+        const rad = (deg * Math.PI) / 180;
+        const cosA = Math.cos(rad);
+        const sinA = Math.sin(rad);
+        const k = 1 / 3;
+        const sq = Math.sqrt(k);
+        const m00 = cosA + (1 - cosA) * k;
+        const m01 = k * (1 - cosA) - sq * sinA;
+        const m02 = k * (1 - cosA) + sq * sinA;
+        const m10 = k * (1 - cosA) + sq * sinA;
+        const m11 = cosA + k * (1 - cosA);
+        const m12 = k * (1 - cosA) - sq * sinA;
+        const m20 = k * (1 - cosA) - sq * sinA;
+        const m21 = k * (1 - cosA) + sq * sinA;
+        const m22 = cosA + k * (1 - cosA);
+        return [
+          r * m00 + g * m01 + b * m02,
+          r * m10 + g * m11 + b * m12,
+          r * m20 + g * m21 + b * m22
+        ];
+      }
+
+      function sampleBladeColor(t, warmth, variant, p, macroMul, isTipSpec) {
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+
+        // Sample base palette
+        let s0 = BASE_PALETTE[0], s1 = BASE_PALETTE[BASE_PALETTE.length - 1];
+        for (let i = 0; i < BASE_PALETTE.length - 1; i++) {
+          if (t >= BASE_PALETTE[i].t && t <= BASE_PALETTE[i + 1].t) {
+            s0 = BASE_PALETTE[i];
+            s1 = BASE_PALETTE[i + 1];
+            break;
+          }
+        }
+        const f = (t - s0.t) / (s1.t - s0.t || 1);
+        let r = s0.r + (s1.r - s0.r) * f;
+        let g = s0.g + (s1.g - s0.g) * f;
+        let b = s0.b + (s1.b - s0.b) * f;
+
+        // Per-blade organic hue warmth
+        const cv = p.colorVar / 100;
+        r += warmth * 15 * cv;
+        g += warmth * 8 * cv;
+        b -= warmth * 5 * cv;
+
+        // Botanical variants
+        if (variant === 1) {
+          // Deep emerald accent
+          r -= 14; g += 6; b += 11;
+        } else if (variant === 2) {
+          // Dry olive-straw
+          const dr = 122 + t * 44;
+          const dg = 116 + t * 36;
+          const db = 54 + t * 20;
+          r = r * 0.25 + dr * 0.75;
+          g = g * 0.25 + dg * 0.75;
+          b = b * 0.25 + db * 0.75;
+        }
+
+        // Hue shift
+        if (p.hueShift !== 0) {
+          const rot = rotateHueRGB(r, g, b, p.hueShift);
+          r = rot[0]; g = rot[1]; b = rot[2];
+        }
+
+        // Saturation
+        const sat = p.saturation / 100;
+        if (sat !== 1) {
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          r = lum + (r - lum) * sat;
+          g = lum + (g - lum) * sat;
+          b = lum + (b - lum) * sat;
+        }
+
+        // Brightness + Macro shade
+        const bri = (p.brightness / 100) * macroMul;
+        r *= bri; g *= bri; b *= bri;
+
+        // Subtle tip specular sheen
+        if (isTipSpec && p.tipSpecular > 0) {
+          const sp = (p.tipSpecular / 100) * 38;
+          r += sp * 0.92;
+          g += sp * 1.0;
+          b += sp * 0.65;
+        }
+
+        // Tip highlight ceiling clamp (prevents harsh blown-out hotspots)
+        const maxLum = 152 + (p.tipClamp / 100) * 86;
+        const curMax = Math.max(r, g, b);
+        if (curMax > maxLum) {
+          const k = maxLum / curMax;
+          r *= k; g *= k; b *= k;
+        }
+
+        r = r < 5 ? 5 : r > 245 ? 245 : r | 0;
+        g = g < 8 ? 8 : g > 248 ? 248 : g | 0;
+        b = b < 3 ? 3 : b > 235 ? 235 : b | 0;
+        return `rgb(${r},${g},${b})`;
+      }
+
+      // =======================================================================
+      // 5. OFFSCREEN SOIL / MOSS UNDERLAYER (Capped at 1024px for 4K speed)
+      // =======================================================================
+      function renderSoilUnderlayer(res, p, seed, tile, noise) {
+        const sRes = Math.min(res, 1024);
+        soilCanvas.width = sRes;
+        soilCanvas.height = sRes;
+        const img = soilCtx.createImageData(sRes, sRes);
+        const data = img.data;
+        const rand = createPRNG(seed + 101);
+
+        const soilBri = 0.35 + (p.soilBrightness / 100) * 1.65;
+        const bareAmt = p.bareSoil / 100;
+        const macroAmt = p.macroShade / 100;
+        const inv = 1 / sRes;
+
+        for (let y = 0; y < sRes; y++) {
+          const v = y * inv;
+          for (let x = 0; x < sRes; x++) {
+            const u = x * inv;
+            const idx = (y * sRes + x) * 4;
+
+            const grain = rand();
+            const g2 = grain * grain;
+            let r = (10 + g2 * 13) * soilBri;
+            let g = (17 + g2 * 16) * soilBri;
+            let b = (6 + g2 * 7) * soilBri;
+
+            // If bare soil patches are enabled, blend rich earthy brown soil
+            if (bareAmt > 0.001) {
+              const patch = noise.fbm(u, v, 5, 3, tile);
+              const thresh = 1.0 - bareAmt * 0.92;
+              if (patch > thresh) {
+                const m = Math.min(1, (patch - thresh) / 0.14);
+                const sr = (46 + grain * 26) * soilBri;
+                const sg = (35 + grain * 18) * soilBri;
+                const sb = (22 + grain * 12) * soilBri;
+                r = r + (sr - r) * m;
+                g = g + (sg - g) * m;
+                b = b + (sb - b) * m;
+              }
+            }
+
+            if (macroAmt > 0.001) {
+              const shade = noise.fbm(u + 0.37, v + 0.19, 3, 2, tile);
+              const mul = 1 - macroAmt * 0.45 * (1 - shade);
+              r *= mul; g *= mul; b *= mul;
+            }
+
+            data[idx]     = r > 255 ? 255 : r | 0;
+            data[idx + 1] = g > 255 ? 255 : g | 0;
+            data[idx + 2] = b > 255 ? 255 : b | 0;
+            data[idx + 3] = 255;
+          }
+        }
+
+        soilCtx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(soilCanvas, 0, 0, res, res);
+      }
+
+      // =======================================================================
+      // 6. PERIODIC MICRO-TUFT LATTICE GENERATOR
+      // =======================================================================
+      function buildMicroTufts(res, p, seed) {
+        const rand = createPRNG(seed + 307);
+        const cells = Math.max(8, Math.round(64 / p.grassScale));
+        const cellW = res / cells;
+        const count = cells * cells;
+
+        const tuftX = new Float32Array(count);
+        const tuftY = new Float32Array(count);
+        const tuftScale = new Float32Array(count);
+        const tuftTint = new Float32Array(count);
+
+        let idx = 0;
+        for (let gy = 0; gy < cells; gy++) {
+          for (let gx = 0; gx < cells; gx++) {
+            tuftX[idx] = (gx + 0.08 + rand() * 0.84) * cellW;
+            tuftY[idx] = (gy + 0.08 + rand() * 0.84) * cellW;
+            tuftScale[idx] = 0.86 + rand() * 0.28;
+            tuftTint[idx] = (rand() - 0.5) * 0.55;
+            idx++;
+          }
+        }
+        return { count, tuftX, tuftY, tuftScale, tuftTint, cellW };
+      }
+
+      // =======================================================================
+      // 7. 3D UPRIGHT BLADE + SHADOW + S-BEND + TOROIDAL WRAPPING
+      // =======================================================================
+      function drawBladeAt(
+        x, y,
+        cosA, sinA, perpX, perpY,
+        projLen, tipHeightZ, halfW,
+        curveAmt, sBendAmt, tipTaper,
+        colBase, colMid, colTip,
+        shadowAlpha, shadowLen, sunShX, sunShY
+      ) {
+        // 4 spine points: P0 (root), P1 (35%), P2 (70%), P3 (tip)
+        // Combines quadratic arch (curveAmt) and sinuous S-bend wave (sBendAmt)
+        const bend = projLen * curveAmt;
+        const wave = projLen * sBendAmt;
+
+        const p1x = x + cosA * (projLen * 0.35) + perpX * (bend * 0.24 + wave * 0.55);
+        const p1y = y + sinA * (projLen * 0.35) + perpY * (bend * 0.24 + wave * 0.55);
+
+        const p2x = x + cosA * (projLen * 0.70) + perpX * (bend * 0.62 - wave * 0.45);
+        const p2y = y + sinA * (projLen * 0.70) + perpY * (bend * 0.62 - wave * 0.45);
+
+        const p3x = x + cosA * projLen + perpX * (bend + wave * 0.15);
+        const p3y = y + sinA * projLen + perpY * (bend + wave * 0.15);
+
+        // 1) Authentic Individual Blade-on-Blade Cast Shadow
+        if (shadowAlpha > 0.005) {
+          const s0 = shadowLen * 0.08;
+          const s1 = shadowLen * 0.38;
+          const s2 = shadowLen * 0.72;
+          const s3 = shadowLen;
+
+          const sw = halfW * 1.12;
+          ctx.fillStyle = `rgba(5, 11, 3, ${shadowAlpha})`;
+          ctx.beginPath();
+          ctx.moveTo(x + sunShX * s0 + perpX * sw, y + sunShY * s0 + perpY * sw);
+          ctx.lineTo(p1x + sunShX * s1 + perpX * sw * 0.75, p1y + sunShY * s1 + perpY * sw * 0.75);
+          ctx.lineTo(p2x + sunShX * s2 + perpX * sw * 0.42, p2y + sunShY * s2 + perpY * sw * 0.42);
+          ctx.lineTo(p3x + sunShX * s3, p3y + sunShY * s3);
+          ctx.lineTo(p2x + sunShX * s2 - perpX * sw * 0.42, p2y + sunShY * s2 - perpY * sw * 0.42);
+          ctx.lineTo(p1x + sunShX * s1 - perpX * sw * 0.75, p1y + sunShY * s1 - perpY * sw * 0.75);
+          ctx.lineTo(x + sunShX * s0 - perpX * sw, y + sunShY * s0 - perpY * sw);
+          ctx.fill();
+        }
+
+        // Taper widths controlled by Tip Taper Sharpness
+        const w0 = halfW;
+        const w1 = halfW * (0.78 - tipTaper * 0.10);
+        const w2 = halfW * (0.56 - tipTaper * 0.24);
+        const w3 = halfW * (1 - tipTaper) * 0.42;
+
+        // Segment 1: Shaded Root Base
+        ctx.fillStyle = colBase;
+        ctx.beginPath();
+        ctx.moveTo(x + perpX * w0, y + perpY * w0);
+        ctx.lineTo(p1x + perpX * w1, p1y + perpY * w1);
+        ctx.lineTo(p1x - perpX * w1, p1y - perpY * w1);
+        ctx.lineTo(x - perpX * w0, y - perpY * w0);
+        ctx.fill();
+
+        // Segment 2: Rich Mid-Blade Body
+        ctx.fillStyle = colMid;
+        ctx.beginPath();
+        ctx.moveTo(p1x + perpX * w1, p1y + perpY * w1);
+        ctx.lineTo(p2x + perpX * w2, p2y + perpY * w2);
+        ctx.lineTo(p2x - perpX * w2, p2y - perpY * w2);
+        ctx.lineTo(p1x - perpX * w1, p1y - perpY * w1);
+        ctx.fill();
+
+        // Segment 3: Tapered Sunlit Tip
+        ctx.fillStyle = colTip;
+        ctx.beginPath();
+        ctx.moveTo(p2x + perpX * w2, p2y + perpY * w2);
+        if (w3 < 0.18) {
+          ctx.lineTo(p3x, p3y);
+        } else {
+          ctx.lineTo(p3x + perpX * w3, p3y + perpY * w3);
+          ctx.lineTo(p3x - perpX * w3, p3y - perpY * w3);
+        }
+        ctx.lineTo(p2x - perpX * w2, p2y - perpY * w2);
+        ctx.fill();
+      }
+
+      function drawCloverAt(x, y, r, angle, col) {
+        ctx.fillStyle = col;
+        for (let k = 0; k < 3; k++) {
+          const a = angle + k * 2.0944;
+          const lx = x + Math.cos(a) * r * 0.72;
+          const ly = y + Math.sin(a) * r * 0.72;
+          ctx.beginPath();
+          ctx.arc(lx, ly, r * 0.55, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // =======================================================================
+      // 8. 2×2 SEAMLESS PREVIEW RENDERER
+      // =======================================================================
+      function update2x2Preview() {
+        if (!state.preview2x2) return;
+        const pSize = Math.min(state.resolution, 1024);
+        if (els.preview2x2.width !== pSize) {
+          els.preview2x2.width = pSize;
+          els.preview2x2.height = pSize;
+        }
+        const half = pSize / 2;
+        ctx2x2.imageSmoothingEnabled = true;
+        ctx2x2.drawImage(els.canvas, 0, 0, half, half);
+        ctx2x2.drawImage(els.canvas, half, 0, half, half);
+        ctx2x2.drawImage(els.canvas, 0, half, half, half);
+        ctx2x2.drawImage(els.canvas, half, half, half, half);
+
+        if (state.showSeams) {
+          ctx2x2.save();
+          ctx2x2.strokeStyle = 'rgba(130, 212, 116, 0.55)';
+          ctx2x2.lineWidth = 1.5;
+          ctx2x2.setLineDash([6, 6]);
+          ctx2x2.beginPath();
+          ctx2x2.moveTo(half, 0); ctx2x2.lineTo(half, pSize);
+          ctx2x2.moveTo(0, half); ctx2x2.lineTo(pSize, half);
+          ctx2x2.stroke();
+          ctx2x2.restore();
+        }
+      }
+
+      // =======================================================================
+      // 9. CHUNKED NON-BLOCKING RENDER ENGINE
+      // =======================================================================
+      function startRender() {
+        const jobId = ++activeJobId;
+        isRendering = true;
+        els.btnStop.style.display = 'inline-flex';
+        els.progressFloat.classList.remove('hidden');
+        els.progLabel.textContent = 'Preparing soil bed…';
+        els.progFill.style.width = '1%';
+        els.progPct.textContent = '1%';
+        els.progBlades.textContent = '0';
+
+        const p = { ...state.params };
+        const res = state.resolution;
+        const seed = state.seed;
+        const tile = state.tile;
+
+        els.canvas.width = res;
+        els.canvas.height = res;
+        els.statRes.textContent = `${res}×${res}`;
+        els.statTileBadge.classList.toggle('visible', tile);
+
+        requestAnimationFrame(() => {
+          if (jobId !== activeJobId) return;
+
+          const tStart = performance.now();
+          const noise = createPeriodicNoise(seed + 503);
+
+          // 1) Offscreen soil/moss underlayer
+          renderSoilUnderlayer(res, p, seed, tile, noise);
+
+          // 2) Micro-tufts
+          const tufts = buildMicroTufts(res, p, seed);
+
+          // 3) Build depth slices (4–16)
+          const numSlices = Math.round(p.depthSlices);
+          const baseBladeTarget = Math.round(220000 * (p.density / 100));
+          const layers = [];
+          let totalWeight = 0;
+          for (let s = 0; s < numSlices; s++) {
+            const z = (s + 0.5) / numSlices; // 0..1
+            const w = 1.15 - z * 0.45; // slightly denser at lower layers
+            totalWeight += w;
+            layers.push({ z, w });
+          }
+
+          let totalBlades = 0;
+          const contrast = p.rootTipContrast / 100;
+          const aoFactor = p.rootAO / 100;
+          const shBaseAlpha = (p.shadowOpacity / 100) * 0.42;
+
+          for (let s = 0; s < numSlices; s++) {
+            const L = layers[s];
+            const z = L.z;
+            L.count = Math.max(100, Math.round(baseBladeTarget * (L.w / totalWeight)));
+            totalBlades += L.count;
+
+            // Vertical luminance ramp from root AO to sunlit upper tips
+            const layerBaseT = Math.max(0.02, z * (0.62 + (1 - aoFactor) * 0.25) - aoFactor * 0.14);
+            const span = 0.16 + contrast * 0.44;
+            L.tBase = Math.max(0.02, layerBaseT);
+            L.tMid  = Math.min(0.96, L.tBase + span * 0.52);
+            L.tTip  = Math.min(1.00, L.tBase + span);
+            L.lenMul = 0.78 + z * 0.32;
+            L.wMul   = 1.18 - z * 0.44;
+            L.shadow = s === 0 ? 0 : shBaseAlpha * (0.45 + Math.sin(z * Math.PI) * 0.55);
+          }
+
+          els.statBlades.textContent = `${totalBlades.toLocaleString()} blades`;
+
+          // Precompute constants for hot loop
+          const rand = createPRNG(seed + 9001);
+          const scaleFactor = (res / 1024) * p.grassScale;
+          const shadowRad = ((p.sunAngle + 180) * Math.PI) / 180;
+          const sunShX = Math.cos(shadowRad);
+          const sunShY = Math.sin(shadowRad);
+          const elevTan = Math.tan((p.sunElevation * Math.PI) / 180);
+          const shadowScale = (1 / Math.max(0.25, elevTan)) * p.shadowLength * 0.52;
+
+          const windRad = (p.windDir * Math.PI) / 180;
+          const windStr = p.windStrength / 100;
+          const flowStr = p.organicFlow / 100;
+          const flowFreq = Math.max(1, Math.round(3 * p.flowScale));
+          const chaos = p.dirChaos / 100;
+          const splay = p.radialSplay / 100;
+          const tuftProb = p.tuftClustering / 100;
+          const tuftRadMax = tufts.cellW * 0.58 * p.tuftSpread;
+          const bareAmt = p.bareSoil / 100;
+          const macroAmt = p.macroShade / 100;
+
+          const upright = p.uprightness / 100;
+          const lenBase = 16.5 * p.bladeLength * scaleFactor;
+          const lenVar = p.lengthVar / 100;
+          const widthBase = 1.05 * p.bladeWidth * scaleFactor;
+          const tipTaper = p.tipTaper / 100;
+          const curvBase = (p.bladeCurvature / 100) * 0.85;
+          const sBendBase = (p.bladeSBend / 100) * 0.55;
+
+          const dryProb = p.dryStrawMix / 100;
+          const emProb = dryProb + p.emeraldMix / 100;
+          const cloverProb = (p.cloverFlecks / 100) * 0.012;
+
+          // Safe toroidal wrap margin covering max blade reach + shadow
+          const wrapMargin = Math.min(res * 0.45, lenBase * (1 + lenVar * 0.8) * (1.4 + shadowScale) + widthBase * 3);
+          const PI2 = Math.PI * 2;
+          const invRes = 1 / res;
+
+          let layerIdx = 0;
+          let bladeInLayer = 0;
+          let renderedBlades = 0;
+
+          function renderSliceChunk() {
+            if (jobId !== activeJobId) return;
+
+            const frameStart = performance.now();
+            const TIME_BUDGET_MS = 14;
+
+            while (layerIdx < numSlices) {
+              const L = layers[layerIdx];
+              const isUpperLayer = L.z > 0.72;
+
+              while (bladeInLayer < L.count) {
+                // Batch 250 blades before checking time budget
+                const batchEnd = Math.min(bladeInLayer + 250, L.count);
+                for (let i = bladeInLayer; i < batchEnd; i++) {
+                  let x, y, azimuth, localScale, localTint;
+
+                  if (rand() < tuftProb) {
+                    const ti = (rand() * tufts.count) | 0;
+                    const cx = tufts.tuftX[ti];
+                    const cy = tufts.tuftY[ti];
+                    const rAng = rand() * PI2;
+                    const rDist = Math.sqrt(rand()) * tuftRadMax;
+                    x = cx + Math.cos(rAng) * rDist;
+                    y = cy + Math.sin(rAng) * rDist;
+                    if (tile) {
+                      x = ((x % res) + res) % res;
+                      y = ((y % res) + res) % res;
+                    }
+                    // Blend radial tuft splay with random azimuth
+                    azimuth = rAng * splay + (rand() * PI2) * (1 - splay) + (rand() - 0.5) * 1.4 * chaos;
+                    localScale = tufts.tuftScale[ti];
+                    localTint = tufts.tuftTint[ti];
+                  } else {
+                    x = rand() * res;
+                    y = rand() * res;
+                    azimuth = rand() * PI2;
+                    localScale = 0.88 + rand() * 0.24;
+                    localTint = (rand() - 0.5) * 0.45;
+                  }
+
+                  const u = x * invRes;
+                  const v = y * invRes;
+
+                  // Bare soil patch cutout
+                  if (bareAmt > 0.001) {
+                    const patch = noise.fbm(u, v, 5, 3, tile);
+                    if (patch > 1.0 - bareAmt * 0.86) continue;
+                  }
+
+                  // Optional organic flow field (0% by default = zero swirling)
+                  if (flowStr > 0.001) {
+                    const fAng = noise.fbm(u, v, flowFreq, 2, tile) * PI2 * 2.0;
+                    azimuth = azimuth * (1 - flowStr) + fAng * flowStr;
+                  }
+
+                  // Optional directional wind lean
+                  if (windStr > 0.001) {
+                    const diff = Math.atan2(Math.sin(windRad - azimuth), Math.cos(windRad - azimuth));
+                    azimuth += diff * windStr * (1 - chaos * 0.35);
+                  }
+
+                  // 3D upright inclination & foreshortening
+                  const isSteep = rand() < (0.18 + upright * 0.45);
+                  let inclDeg;
+                  if (isSteep) {
+                    inclDeg = 7 + rand() * (18 + (1 - upright) * 20);
+                  } else {
+                    inclDeg = 22 + rand() * (56 - upright * 26);
+                  }
+                  // Wind flattens blades slightly
+                  inclDeg = Math.min(82, inclDeg + windStr * 24);
+                  const inclRad = (inclDeg * Math.PI) / 180;
+
+                  const len3D = lenBase * (1 + (rand() - 0.5) * 1.3 * lenVar) * L.lenMul * localScale;
+                  const projLen = Math.max(1.2, len3D * Math.sin(inclRad));
+                  const tipHeightZ = len3D * Math.cos(inclRad);
+                  const halfW = widthBase * (0.68 + rand() * 0.64) * L.wMul;
+
+                  const curveAmt = (rand() - 0.5) * 2 * curvBase * (isSteep ? 0.45 : 1.0);
+                  const sBendAmt = (rand() - 0.5) * 2 * sBendBase;
+
+                  // Botanical variant
+                  const vr = rand();
+                  const variant = vr < dryProb ? 2 : (vr < emProb ? 1 : 0);
+                  const warmth = localTint + (rand() - 0.5) * 0.8;
+
+                  // Optional macro terrain / cloud shade (0% by default)
+                  let macroMul = 1.0;
+                  if (macroAmt > 0.001) {
+                    const mVal = noise.fbm(u + 0.37, v + 0.19, 3, 2, tile);
+                    macroMul = 1.0 - macroAmt * 0.52 * (1.0 - mVal);
+                  }
+
+                  const jit = (rand() - 0.5) * 0.08;
+                  const colBase = sampleBladeColor(L.tBase + jit * 0.5, warmth, variant, p, macroMul, false);
+                  const colMid  = sampleBladeColor(L.tMid  + jit,       warmth, variant, p, macroMul, false);
+                  const colTip  = sampleBladeColor(L.tTip  + jit + (isSteep ? 0.03 : 0), warmth + 0.08, variant, p, macroMul, isUpperLayer && rand() < 0.35);
+
+                  const cosA = Math.cos(azimuth);
+                  const sinA = Math.sin(azimuth);
+                  const perpX = -sinA;
+                  const perpY = cosA;
+                  const shLen = tipHeightZ * shadowScale;
+
+                  // Stamp blade (with exact toroidal wrapping if Tile is ON)
+                  if (!tile) {
+                    drawBladeAt(x, y, cosA, sinA, perpX, perpY, projLen, tipHeightZ, halfW, curveAmt, sBendAmt, tipTaper, colBase, colMid, colTip, L.shadow, shLen, sunShX, sunShY);
+                  } else {
+                    const nearL = x < wrapMargin;
+                    const nearR = x > res - wrapMargin;
+                    const nearT = y < wrapMargin;
+                    const nearB = y > res - wrapMargin;
+
+                    drawBladeAt(x, y, cosA, sinA, perpX, perpY, projLen, tipHeightZ, halfW, curveAmt, sBendAmt, tipTaper, colBase, colMid, colTip, L.shadow, shLen, sunShX, sunShY);
+
+                    if (nearL || nearR || nearT || nearB) {
+                      const dxs = [0];
+                      const dys = [0];
+                      if (nearL) dxs.push(res);
+                      if (nearR) dxs.push(-res);
+                      if (nearT) dys.push(res);
+                      if (nearB) dys.push(-res);
+                      for (let a = 0; a < dxs.length; a++) {
+                        for (let b = 0; b < dys.length; b++) {
+                          if (a === 0 && b === 0) continue;
+                          drawBladeAt(x + dxs[a], y + dys[b], cosA, sinA, perpX, perpY, projLen, tipHeightZ, halfW, curveAmt, sBendAmt, tipTaper, colBase, colMid, colTip, L.shadow, shLen, sunShX, sunShY);
+                        }
+                      }
+                    }
+                  }
+
+                  // Optional micro clover / meadow flecks in upper layers
+                  if (isUpperLayer && cloverProb > 0 && rand() < cloverProb) {
+                    const cr = (2.2 + rand() * 2.2) * scaleFactor;
+                    const cAng = rand() * PI2;
+                    const isFlower = rand() < 0.14;
+                    const cCol = isFlower ? 'rgba(232, 236, 206, 0.85)' : sampleBladeColor(0.76, -0.25, 1, p, macroMul, false);
+                    drawCloverAt(x, y, cr, cAng, cCol);
+                    if (tile && (x < cr * 3 || x > res - cr * 3 || y < cr * 3 || y > res - cr * 3)) {
+                      const dxs = x < cr * 3 ? [0, res] : (x > res - cr * 3 ? [0, -res] : [0]);
+                      const dys = y < cr * 3 ? [0, res] : (y > res - cr * 3 ? [0, -res] : [0]);
+                      for (let a = 0; a < dxs.length; a++) {
+                        for (let b = 0; b < dys.length; b++) {
+                          if (a === 0 && b === 0) continue;
+                          drawCloverAt(x + dxs[a], y + dys[b], cr, cAng, cCol);
+                        }
+                      }
+                    }
+                  }
+                }
+
+                renderedBlades += (batchEnd - bladeInLayer);
+                bladeInLayer = batchEnd;
+
+                if (performance.now() - frameStart >= TIME_BUDGET_MS) {
+                  break;
+                }
+              }
+
+              if (bladeInLayer >= L.count) {
+                layerIdx++;
+                bladeInLayer = 0;
+              } else {
+                break;
+              }
+            }
+
+            // Update live progress UI
+            const pct = Math.min(99, Math.round((renderedBlades / totalBlades) * 100));
+            els.progLabel.textContent = `Layer ${Math.min(layerIdx + 1, numSlices)}/${numSlices}`;
+            els.progFill.style.width = `${pct}%`;
+            els.progPct.textContent = `${pct}%`;
+            els.progBlades.textContent = renderedBlades.toLocaleString();
+
+            if (layerIdx < numSlices) {
+              requestAnimationFrame(renderSliceChunk);
+            } else {
+              // Finished!
+              isRendering = false;
+              els.btnStop.style.display = 'none';
+              const elapsed = ((performance.now() - tStart) / 1000).toFixed(2);
+              els.statTime.textContent = `${elapsed}s`;
+              els.progLabel.textContent = `Done (${elapsed}s)`;
+              els.progFill.style.width = '100%';
+              els.progPct.textContent = '100%';
+              els.progBlades.textContent = renderedBlades.toLocaleString();
+              update2x2Preview();
+
+              setTimeout(() => {
+                if (jobId === activeJobId && !isRendering) {
+                  els.progressFloat.classList.add('hidden');
+                }
+              }, 800);
+            }
+          }
+
+          requestAnimationFrame(renderSliceChunk);
+        });
+      }
+
+      function scheduleAutoRender() {
+        if (!state.autoRender) return;
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          startRender();
+        }, 220);
+      }
+
+      // =======================================================================
+      // 10. BUILD SIDEBAR UI (Presets + 5 Accordions + 36 Sliders)
+      // =======================================================================
+      function buildUI() {
+        // Presets
+        PRESETS.forEach((preset) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'preset-pill' + (preset.id === state.activePreset ? ' active' : '');
+          btn.textContent = preset.name;
+          btn.dataset.preset = preset.id;
+          btn.addEventListener('click', () => applyPreset(preset));
+          els.presetsGrid.appendChild(btn);
+        });
+
+        // Accordion Sections
+        SLIDER_SECTIONS.forEach((sec) => {
+          const acc = document.createElement('div');
+          acc.className = 'accordion' + (sec.open ? ' open' : '');
+
+          const head = document.createElement('button');
+          head.type = 'button';
+          head.className = 'accordion-head';
+          head.innerHTML = `<span>${sec.title}</span><span class="chev">▶</span>`;
+          head.addEventListener('click', () => acc.classList.toggle('open'));
+
+          const body = document.createElement('div');
+          body.className = 'accordion-body';
+
+          sec.sliders.forEach((s) => {
+            const row = document.createElement('div');
+            row.className = 'slider-row';
+
+            const meta = document.createElement('div');
+            meta.className = 'slider-meta';
+
+            const lbl = document.createElement('span');
+            lbl.className = 'slider-label';
+            lbl.textContent = s.label;
+            lbl.title = 'Double-click to reset to default';
+            lbl.addEventListener('dblclick', () => {
+              state.params[s.key] = s.def;
+              sliderInputs[s.key].value = s.def;
+              sliderValEls[s.key].textContent = s.fmt(s.def);
+              clearActivePreset();
+              scheduleAutoRender();
+            });
+
+            const valSpan = document.createElement('span');
+            valSpan.className = 'slider-val';
+            valSpan.textContent = s.fmt(state.params[s.key]);
+
+            const input = document.createElement('input');
+            input.type = 'range';
+            input.className = 'studio-range';
+            input.min = s.min;
+            input.max = s.max;
+            input.step = s.step;
+            input.value = state.params[s.key];
+
+            input.addEventListener('input', () => {
+              const v = parseFloat(input.value);
+              state.params[s.key] = v;
+              valSpan.textContent = s.fmt(v);
+              clearActivePreset();
+              scheduleAutoRender();
+            });
+
+            sliderInputs[s.key] = input;
+            sliderValEls[s.key] = valSpan;
+
+            meta.appendChild(lbl);
+            meta.appendChild(valSpan);
+            row.appendChild(meta);
+            row.appendChild(input);
+            body.appendChild(row);
+          });
+
+          acc.appendChild(head);
+          acc.appendChild(body);
+          els.sidebarScroll.appendChild(acc);
+        });
+      }
+
+      function syncSlidersFromState() {
+        for (const key in SLIDER_MAP) {
+          const s = SLIDER_MAP[key];
+          sliderInputs[key].value = state.params[key];
+          sliderValEls[key].textContent = s.fmt(state.params[key]);
+        }
+      }
+
+      function clearActivePreset() {
+        state.activePreset = null;
+        els.presetsGrid.querySelectorAll('.preset-pill').forEach(b => b.classList.remove('active'));
+      }
+
+      function applyPreset(preset) {
+        state.params = { ...DEFAULT_PARAMS, ...preset.overrides };
+        state.activePreset = preset.id;
+        els.presetsGrid.querySelectorAll('.preset-pill').forEach(b => {
+          b.classList.toggle('active', b.dataset.preset === preset.id);
+        });
+        syncSlidersFromState();
+        startRender();
+      }
+
+      // =======================================================================
+      // 11. VIEWPORT ZOOM (Fit vs 1:1 Pixel) & DRAG-TO-PAN
+      // =======================================================================
+      function updateViewportDisplay() {
+        if (state.preview2x2) {
+          els.canvas.style.display = 'none';
+          els.preview2x2.style.display = 'block';
+          update2x2Preview();
+        } else {
+          els.canvas.style.display = 'block';
+          els.preview2x2.style.display = 'none';
+        }
+
+        if (state.zoomMode === 'fit') {
+          els.canvasStage.classList.add('fit-mode');
+          els.viewport.classList.remove('panning-ready');
+          state.panX = 0;
+          state.panY = 0;
+          els.canvasStage.style.transform = 'translate(0px, 0px)';
+        } else {
+          els.canvasStage.classList.remove('fit-mode');
+          els.viewport.classList.add('panning-ready');
+          els.canvasStage.style.transform = `translate(${state.panX}px, ${state.panY}px)`;
+        }
+      }
+
+      let isDragging = false;
+      let dragStartX = 0, dragStartY = 0;
+      let panStartX = 0, panStartY = 0;
+
+      els.viewport.addEventListener('pointerdown', (e) => {
+        if (state.zoomMode !== '100') return;
+        if (e.target.closest('button')) return;
+        isDragging = true;
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        panStartX = state.panX;
+        panStartY = state.panY;
+        els.viewport.classList.add('panning-active');
+        els.viewport.setPointerCapture(e.pointerId);
+      });
+
+      els.viewport.addEventListener('pointermove', (e) => {
+        if (!isDragging) return;
+        state.panX = panStartX + (e.clientX - dragStartX);
+        state.panY = panStartY + (e.clientY - dragStartY);
+        els.canvasStage.style.transform = `translate(${state.panX}px, ${state.panY}px)`;
+      });
+
+      els.viewport.addEventListener('pointerup', () => {
+        isDragging = false;
+        els.viewport.classList.remove('panning-active');
+      });
+
+      // =======================================================================
+      // 12. TOOLBAR & CONTROL EVENT LISTENERS
+      // =======================================================================
+      // Resolution Buttons (1K, 2K, 3K, 4K)
+      document.querySelectorAll('[data-res]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const newRes = parseInt(btn.dataset.res, 10);
+          if (newRes === state.resolution) return;
+          state.resolution = newRes;
+          document.querySelectorAll('[data-res]').forEach(b => b.classList.toggle('active', b === btn));
+
+          // Smart Auto-Render: auto-pause at 3K/4K for snappy slider adjustments
+          if (newRes >= 3072 && state.autoRender) {
+            state.autoRender = false;
+            els.chkAutoRender.checked = false;
+            els.autoNotice.classList.add('visible');
+          } else if (newRes <= 1024) {
+            els.autoNotice.classList.remove('visible');
+          }
+
+          startRender();
+        });
+      });
+
+      // Tile Toggle
+      els.btnTile.addEventListener('click', () => {
+        state.tile = !state.tile;
+        els.btnTile.textContent = state.tile ? 'Tile: ON' : 'Tile: OFF';
+        els.btnTile.classList.toggle('active', state.tile);
+        startRender();
+      });
+
+      // 2x2 Preview Toggle
+      els.btnPreview2x2.addEventListener('click', () => {
+        state.preview2x2 = !state.preview2x2;
+        els.btnPreview2x2.classList.toggle('active', state.preview2x2);
+        els.seamCheckWrap.classList.toggle('visible', state.preview2x2);
+        updateViewportDisplay();
+      });
+
+      els.chkSeams.addEventListener('change', () => {
+        state.showSeams = els.chkSeams.checked;
+        update2x2Preview();
+      });
+
+      // Seed Controls
+      els.inputSeed.addEventListener('change', () => {
+        const v = parseInt(els.inputSeed.value, 10);
+        state.seed = Number.isFinite(v) && v > 0 ? v : 719341;
+        els.inputSeed.value = state.seed;
+        startRender();
+      });
+
+      els.btnNewSeed.addEventListener('click', () => {
+        state.seed = Math.floor(Math.random() * 900000) + 100000;
+        els.inputSeed.value = state.seed;
+        startRender();
+      });
+
+      // Render / Stop / Reset / Download
+      els.btnRender.addEventListener('click', () => startRender());
+
+      els.btnStop.addEventListener('click', () => {
+        activeJobId++;
+        isRendering = false;
+        els.btnStop.style.display = 'none';
+        els.progLabel.textContent = 'Stopped';
+      });
+
+      els.btnReset.addEventListener('click', () => {
+        applyPreset(PRESETS[0]);
+      });
+
+      els.btnDownload.addEventListener('click', () => {
+        const tileTag = state.tile ? '_tile' : '';
+        const link = document.createElement('a');
+        link.download = `grass_${state.resolution}${tileTag}_seed${state.seed}.png`;
+        link.href = els.canvas.toDataURL('image/png');
+        link.click();
+      });
+
+      els.chkAutoRender.addEventListener('change', () => {
+        state.autoRender = els.chkAutoRender.checked;
+        if (state.autoRender) els.autoNotice.classList.remove('visible');
+      });
+
+      // Sidebar & Zoom Toggles
+      els.btnToggleSidebar.addEventListener('click', () => {
+        els.sidebar.classList.toggle('collapsed');
+      });
+
+      els.btnZoomFit.addEventListener('click', () => {
+        state.zoomMode = 'fit';
+        els.btnZoomFit.classList.add('active');
+        els.btnZoom100.classList.remove('active');
+        updateViewportDisplay();
+      });
+
+      els.btnZoom100.addEventListener('click', () => {
+        state.zoomMode = '100';
+        els.btnZoom100.classList.add('active');
+        els.btnZoomFit.classList.remove('active');
+        updateViewportDisplay();
+      });
+
+      // Initialize
+      window.onload = function () {
+        buildUI();
+        updateViewportDisplay();
+        startRender();
+      };
+    })();
+  </script>
+</body>
+</html>

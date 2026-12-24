@@ -1,0 +1,6 @@
+{
+  "name": "Texture Generator — Meadow Studio",
+  "description": "Procedural grass texture generator PWA with 36 botanical parameters, exact seamless tiling, 4K PNG export, and full offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

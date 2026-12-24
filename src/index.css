@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    background-color: #090c0b;
+    color: #e3ebe5;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Custom studio range slider styling (desktop + coarse touch devices) */
+input[type="range"].studio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  background: #233028;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+  display: block;
+  touch-action: pan-y;
+}
+
+input[type="range"].studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #66b858;
+  border: 1.5px solid #0b140a;
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+input[type="range"].studio-range::-webkit-slider-thumb:hover {
+  background: #82d474;
+  transform: scale(1.16);
+}
+
+input[type="range"].studio-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #66b858;
+  border: 1.5px solid #0b140a;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  input[type="range"].studio-range {
+    height: 6px;
+  }
+  input[type="range"].studio-range::-webkit-slider-thumb {
+    width: 22px;
+    height: 22px;
+    border-width: 2px;
+  }
+  input[type="range"].studio-range::-moz-range-thumb {
+    width: 22px;
+    height: 22px;
+    border-width: 2px;
+  }
+}
+
+/* Subtle dark scrollbars */
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #2d3e34 transparent;
+}
+.studio-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.studio-scroll::-webkit-scrollbar-thumb {
+  background: #2d3e34;
+  border-radius: 9999px;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
