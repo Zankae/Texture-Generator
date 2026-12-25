@@ -5,7 +5,9 @@ import {
   ChevronRight,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
+  Square,
 } from 'lucide-react';
 import {
   DEFAULT_PARAMS,
@@ -16,25 +18,39 @@ import {
 } from '../engine/schema';
 import { getTimeOfDayPhase } from '../engine/timeOfDay';
 import type { UserPreset } from '../presets/presetStore';
-import { formatFrameIndex } from '../utils/animationExport';
+import {
+  ANIM_PLAYBACK_FPS_OPTIONS,
+  ANIM_PREVIEW_QUALITY_OPTIONS,
+  formatFrameIndex,
+  type AnimPreviewQuality,
+} from '../utils/animationExport';
 import { PresetDropdown } from './PresetDropdown';
 
 export interface SidebarAnimationControls {
   active: boolean;
   playing: boolean;
+  baking: boolean;
+  bakeProgress: { frame: number; totalFrames: number; pct: number } | null;
+  bakedReady: boolean;
+  bakeStale: boolean;
+  bakedResolution: number;
+  effectiveBakeRes: number;
   phase: number;
   frameCount: number;
-  previewFps: number | 'smooth';
+  playbackFps: number;
+  previewQuality: AnimPreviewQuality;
   onTogglePlay: () => void;
+  onBakeLoop: () => void;
+  onCancelBake: () => void;
   onScrubPhase: (phase: number) => void;
   onStepFrame: (delta: number) => void;
   onChangeFrameCount: (count: number) => void;
-  onChangePreviewFps: (fps: number | 'smooth') => void;
+  onChangePlaybackFps: (fps: number) => void;
+  onChangePreviewQuality: (quality: AnimPreviewQuality) => void;
   onResetPose: () => void;
 }
 
-const SIDEBAR_FRAME_OPTIONS = [8, 12, 16, 24] as const;
-const SIDEBAR_FPS_OPTIONS: readonly (number | 'smooth')[] = ['smooth', 12, 16, 24];
+const SIDEBAR_FRAME_OPTIONS = [8, 12, 16, 24, 32] as const;
 
 interface StudioSidebarProps {
   open: boolean;
@@ -178,10 +194,31 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
               >
                 <span className="flex items-center gap-2">
                   <span>{sec.title}</span>
-                  {isAnimSec && animationControls?.active && (
-                    <span className="font-mono text-[10px] font-medium text-[#82d474]">
-                      {animationControls.playing ? 'Playing' : 'Paused'}
-                    </span>
+                  {isAnimSec && animationControls && (
+                    animationControls.baking ? (
+                      <span className="font-mono text-[10px] font-medium tabular-nums text-[#d8b765]">
+                        Baking{' '}
+                        {animationControls.bakeProgress
+                          ? `${animationControls.bakeProgress.frame}/${animationControls.bakeProgress.totalFrames}`
+                          : '…'}
+                      </span>
+                    ) : animationControls.playing ? (
+                      <span className="font-mono text-[10px] font-medium text-[#82d474]">
+                        Playing
+                      </span>
+                    ) : animationControls.bakedReady && animationControls.bakeStale ? (
+                      <span className="font-mono text-[10px] font-medium text-[#d8b765]">
+                        Needs Re-bake
+                      </span>
+                    ) : animationControls.bakedReady ? (
+                      <span className="font-mono text-[10px] font-medium tabular-nums text-[#8a9b90]">
+                        Baked · {animationControls.bakedResolution}px
+                      </span>
+                    ) : animationControls.active ? (
+                      <span className="font-mono text-[10px] font-medium text-[#8a9b90]">
+                        Posed
+                      </span>
+                    ) : null
                   )}
                 </span>
                 <ChevronRight
@@ -194,37 +231,70 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
               {isOpen && (
                 <div className="touch-slider-gutter border-t border-[#1f2b24] pl-6 pr-2.5 pt-1 pb-3 lg:px-2.5">
-                  {/* Inline Animation Playback & Loop Controls */}
+                  {/* Inline Baked Animation Playback, Quality & Loop Controls */}
                   {isAnimSec && animationControls && (
                     <div className="mt-2 mb-3 border-b border-[#1f2b24] pb-3">
                       <div className="flex items-center justify-between gap-1.5">
-                        <button
-                          type="button"
-                          onClick={animationControls.onTogglePlay}
-                          className={[
-                            'inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 text-[11.5px] font-semibold transition whitespace-nowrap',
-                            animationControls.playing
-                              ? 'border-[#66b858]/55 bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/28'
-                              : 'border-[#82d474] bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
-                          ].join(' ')}
-                        >
-                          {animationControls.playing ? (
-                            <>
-                              <Pause className="h-3 w-3 fill-current" />
-                              <span>Pause Loop</span>
-                            </>
-                          ) : (
-                            <>
-                              <Play className="h-3 w-3 fill-current" />
-                              <span>Play Loop</span>
-                            </>
+                        {animationControls.baking ? (
+                          <button
+                            type="button"
+                            onClick={animationControls.onCancelBake}
+                            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] border border-[#e05d5d]/55 bg-[#e05d5d]/16 px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f08787] transition hover:bg-[#e05d5d]/24 whitespace-nowrap"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                            <span>Cancel Bake</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={animationControls.onTogglePlay}
+                            className={[
+                              'inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 text-[11.5px] font-semibold transition whitespace-nowrap',
+                              animationControls.playing
+                                ? 'border-[#66b858]/55 bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/28'
+                                : 'border-[#82d474] bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
+                            ].join(' ')}
+                          >
+                            {animationControls.playing ? (
+                              <>
+                                <Pause className="h-3 w-3 fill-current" />
+                                <span>Pause Loop</span>
+                              </>
+                            ) : animationControls.bakedReady && !animationControls.bakeStale ? (
+                              <>
+                                <Play className="h-3 w-3 fill-current" />
+                                <span>Play Loop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="h-3 w-3 fill-current" />
+                                <span>
+                                  {animationControls.bakeStale ? 'Re-bake & Play' : 'Bake & Play'}
+                                </span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {!animationControls.baking &&
+                          animationControls.bakedReady &&
+                          animationControls.bakeStale && (
+                            <button
+                              type="button"
+                              onClick={animationControls.onBakeLoop}
+                              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#d8b765]/45 bg-[#d8b765]/12 text-[#e6c97a] transition hover:bg-[#d8b765]/22"
+                              title="Re-bake loop with updated settings"
+                              aria-label="Re-bake loop"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                            </button>
                           )}
-                        </button>
 
                         <button
                           type="button"
+                          disabled={animationControls.baking}
                           onClick={() => animationControls.onStepFrame(-1)}
-                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5] disabled:cursor-not-allowed disabled:opacity-40"
                           title="Previous frame"
                           aria-label="Previous frame"
                         >
@@ -232,33 +302,58 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         </button>
                         <button
                           type="button"
+                          disabled={animationControls.baking}
                           onClick={() => animationControls.onStepFrame(1)}
-                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5] disabled:cursor-not-allowed disabled:opacity-40"
                           title="Next frame"
                           aria-label="Next frame"
                         >
                           <ChevronRight className="h-3.5 w-3.5" />
                         </button>
 
-                        {animationControls.active && (
-                          <button
-                            type="button"
-                            onClick={animationControls.onResetPose}
-                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#8a9b90] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
-                            title="Return to static neutral pose"
-                            aria-label="Reset animation pose"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                          </button>
-                        )}
+                        {!animationControls.baking &&
+                          (animationControls.active || animationControls.bakedReady) && (
+                            <button
+                              type="button"
+                              onClick={animationControls.onResetPose}
+                              className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#8a9b90] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                              title="Exit animation & return to full-res static pose"
+                              aria-label="Reset animation pose"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                            </button>
+                          )}
                       </div>
+
+                      {/* Baking Progress Bar */}
+                      {animationControls.baking && (
+                        <div className="mt-2.5">
+                          <div className="mb-1 flex items-center justify-between text-[10.5px]">
+                            <span className="text-[#c5d4c9]">
+                              Baking frame{' '}
+                              {animationControls.bakeProgress?.frame ?? 1} /{' '}
+                              {animationControls.bakeProgress?.totalFrames ??
+                                animationControls.frameCount}
+                            </span>
+                            <span className="font-mono tabular-nums text-[#82d474]">
+                              {animationControls.bakeProgress?.pct ?? 0}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#090d0b]">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474] transition-[width] duration-100"
+                              style={{ width: `${animationControls.bakeProgress?.pct ?? 2}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       {/* Loop Phase / Frame Scrubber */}
                       <div className="mt-2.5">
                         <div className="mb-1 flex items-center justify-between text-[11px]">
                           <span className="text-[#8a9b90]">Loop Frame</span>
                           <span className="font-mono tabular-nums text-[#82d474]">
-                            {animationControls.active
+                            {animationControls.active || animationControls.bakedReady
                               ? `${formatFrameIndex(curFrameIdx, animationControls.frameCount)} / ${animationControls.frameCount}`
                               : 'Static Pose'}
                           </span>
@@ -266,6 +361,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         <input
                           type="range"
                           className="studio-range"
+                          disabled={animationControls.baking}
                           min={0}
                           max={Math.max(1, animationControls.frameCount - 1)}
                           step={1}
@@ -280,10 +376,36 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         />
                       </div>
 
-                      {/* Preview Frame Count & Cadence */}
+                      {/* Preview Quality, Loop Frames & Locked Playback FPS */}
                       <div className="mt-2.5 flex flex-col gap-1.5">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] text-[#8a9b90]">Frames</span>
+                          <span className="text-[11px] text-[#8a9b90]">Preview Quality</span>
+                          <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
+                            {ANIM_PREVIEW_QUALITY_OPTIONS.map((opt) => {
+                              const active = animationControls.previewQuality === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={animationControls.baking}
+                                  title={opt.description}
+                                  onClick={() => animationControls.onChangePreviewQuality(opt.id)}
+                                  className={[
+                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40',
+                                    active
+                                      ? 'bg-[#66b858]/20 text-[#92e084]'
+                                      : 'text-[#8a9b90] hover:text-[#e3ebe5]',
+                                  ].join(' ')}
+                                >
+                                  {opt.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#8a9b90]">Loop Frames</span>
                           <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
                             {SIDEBAR_FRAME_OPTIONS.map((cnt) => {
                               const active = animationControls.frameCount === cnt;
@@ -291,9 +413,10 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                                 <button
                                   key={cnt}
                                   type="button"
+                                  disabled={animationControls.baking}
                                   onClick={() => animationControls.onChangeFrameCount(cnt)}
                                   className={[
-                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap',
+                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40',
                                     active
                                       ? 'bg-[#66b858]/20 text-[#92e084]'
                                       : 'text-[#8a9b90] hover:text-[#e3ebe5]',
@@ -307,15 +430,15 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] text-[#8a9b90]">Preview</span>
+                          <span className="text-[11px] text-[#8a9b90]">Playback FPS</span>
                           <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
-                            {SIDEBAR_FPS_OPTIONS.map((opt) => {
-                              const active = animationControls.previewFps === opt;
+                            {ANIM_PLAYBACK_FPS_OPTIONS.map((fpsOpt) => {
+                              const active = animationControls.playbackFps === fpsOpt;
                               return (
                                 <button
-                                  key={String(opt)}
+                                  key={fpsOpt}
                                   type="button"
-                                  onClick={() => animationControls.onChangePreviewFps(opt)}
+                                  onClick={() => animationControls.onChangePlaybackFps(fpsOpt)}
                                   className={[
                                     'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap',
                                     active
@@ -323,11 +446,19 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                                       : 'text-[#8a9b90] hover:text-[#e3ebe5]',
                                   ].join(' ')}
                                 >
-                                  {opt === 'smooth' ? 'Smooth' : `${opt}fps`}
+                                  {fpsOpt}
                                 </button>
                               );
                             })}
                           </div>
+                        </div>
+
+                        <div className="pt-0.5 text-[10px] leading-snug text-[#6f8276]">
+                          Preview bakes at{' '}
+                          <span className="font-mono tabular-nums text-[#8a9b90]">
+                            {animationControls.effectiveBakeRes}px
+                          </span>{' '}
+                          for smooth playback · Export always uses full resolution
                         </div>
                       </div>
                     </div>

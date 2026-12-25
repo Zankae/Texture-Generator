@@ -7,6 +7,92 @@ import {
 
 export type AnimationExportFormat = 'sequence' | 'flipbook' | 'both';
 
+export type AnimPreviewQuality = 'draft' | 'balanced' | 'high' | 'full';
+
+export interface AnimPreviewQualityOption {
+  id: AnimPreviewQuality;
+  label: string;
+  shortLabel: string;
+  maxRes: number;
+  description: string;
+}
+
+export const ANIM_PREVIEW_QUALITY_OPTIONS: readonly AnimPreviewQualityOption[] = [
+  {
+    id: 'draft',
+    label: 'Draft (256px)',
+    shortLabel: '256',
+    maxRes: 256,
+    description: 'Fastest bake — ideal for iPad, mobile & rapid motion tuning',
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced (512px)',
+    shortLabel: '512',
+    maxRes: 512,
+    description: 'Crisp & fast baked viewport preview',
+  },
+  {
+    id: 'high',
+    label: 'High (1K)',
+    shortLabel: '1K',
+    maxRes: 1024,
+    description: 'Sharp desktop viewport preview',
+  },
+  {
+    id: 'full',
+    label: 'Full',
+    shortLabel: 'Full',
+    maxRes: 2048,
+    description: 'Matches workspace up to safe GPU memory limit (export always uses full resolution)',
+  },
+];
+
+export const ANIM_PLAYBACK_FPS_OPTIONS = [8, 12, 16, 24, 30] as const;
+
+export function getDefaultAnimPreviewQuality(): AnimPreviewQuality {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (window.matchMedia('(pointer: coarse)').matches) {
+      return 'draft';
+    }
+  }
+  return 'balanced';
+}
+
+/**
+ * Compute a safe GPU texture resolution for baking an animation loop into VRAM.
+ * Automatically stays within a conservative 160 MB RGBA8 frame-cache budget so
+ * desktop browsers and iPad Pro / mobile GPUs never hit OOM or context loss.
+ * Note: PNG Flipbook and ZIP exports ignore preview quality and always render full resolution.
+ */
+export function computeAnimBakeResolution(opts: {
+  quality: AnimPreviewQuality;
+  detailLevel: DetailLevel;
+  workspaceRes: TextureResolution;
+  frameCount: number;
+  maxGpuRes: number;
+  pixelSize?: number;
+}): number {
+  const qualityOpt =
+    ANIM_PREVIEW_QUALITY_OPTIONS.find((o) => o.id === opts.quality) ??
+    ANIM_PREVIEW_QUALITY_OPTIONS[1];
+
+  const baseTarget =
+    opts.detailLevel === 'low'
+      ? Math.max(16, Math.round(opts.workspaceRes / Math.max(1, Math.round(opts.pixelSize ?? 1))))
+      : opts.workspaceRes;
+
+  let res = Math.min(baseTarget, qualityOpt.maxRes, opts.maxGpuRes);
+
+  // Enforce a safe 160 MB VRAM budget across all cached RGBA8 frames
+  const maxBytes = 160 * 1024 * 1024;
+  const frames = Math.max(1, opts.frameCount);
+  while (res > 128 && frames * res * res * 4 > maxBytes) {
+    res = Math.max(128, Math.floor(res / 2));
+  }
+  return Math.max(16, res);
+}
+
 export interface AnimationExportOptions {
   enabled: boolean;
   frameCount: number;
