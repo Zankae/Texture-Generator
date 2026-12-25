@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Globe, Mountain, RotateCcw, Square, Sun } from 'lucide-react';
+import { Globe, Layers, Mountain, RotateCcw, Square, Sun } from 'lucide-react';
 import type { PbrSnapshotSet } from '../engine/webglGrassEngine';
 
 export type PreviewMeshType = 'terrain' | 'sphere' | 'plane';
@@ -8,6 +8,7 @@ interface Material3DPreviewProps {
   maps: PbrSnapshotSet | null;
   tile: boolean;
   pixelated: boolean;
+  pixelGridRes?: number;
   sunAngle: number;
   sunElevation: number;
 }
@@ -54,6 +55,7 @@ in vec2 vUv;
 
 uniform sampler2D uAlbedoMap;
 uniform sampler2D uNormalMap;
+uniform sampler2D uHeightMap;
 uniform sampler2D uRoughnessMap;
 uniform sampler2D uAoMap;
 
@@ -61,6 +63,8 @@ uniform vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uNormalStrength;
+uniform float uPomDepth;
+uniform float uVoxelGrid;
 
 out vec4 fragColor;
 
@@ -99,23 +103,330 @@ vec3 acesToneMap(vec3 x) {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// Interleaved Gradient Noise to break up any residual smooth-POM layer banding
+float interleavedGradientNoise(vec2 fragCoord) {
+  return fract(52.9829189 * fract(dot(fragCoord, vec2(0.06711056, 0.00583715))));
+}
+
+float sampleVoxelHeight(vec2 cell, float grid) {
+  return textureLod(uHeightMap, (cell + 0.5) / grid, 0.0).r;
+}
+
+struct VoxelHit {
+  vec2 cell;
+  vec2 hitPosGrid;
+  float hitHeight;
+  float cellHeight;
+  vec3 normalTS;
+  bool isWall;
+};
+
+// Exact 2D Amanatides-Woo DDA raymarch for Pixel Art / Voxel heightfields:
+// Zero layer slicing, zero zebra striping, razor-sharp crisp cube walls at every angle!
+VoxelHit traceVoxelPom(vec2 uv, vec3 viewTS, float depthScale, float grid) {
+  float absVz = max(abs(viewTS.z), 0.22);
+  vec2 maxShift = (viewTS.xy / absVz) * depthScale;
+  vec2 p = uv * grid;
+  vec2 rayDelta = -maxShift * grid;
+
+  vec2 cell = floor(p);
+  float currH = sampleVoxelHeight(cell, grid);
+
+  VoxelHit res;
+  res.cell = cell;
+  res.hitPosGrid = p;
+  res.hitHeight = currH;
+  res.cellHeight = currH;
+  res.normalTS = vec3(0.0, 0.0, 1.0);
+  res.isWall = false;
+
+  if (currH >= 0.998) {
+    res.hitHeight = 1.0;
+    return res;
+  }
+
+  vec2 absDelta = abs(rayDelta);
+  vec2 stepDir = vec2(
+    rayDelta.x > 1e-6 ? 1.0 : (rayDelta.x < -1e-6 ? -1.0 : 0.0),
+    rayDelta.y > 1e-6 ? 1.0 : (rayDelta.y < -1e-6 ? -1.0 : 0.0)
+  );
+  vec2 tDelta = vec2(
+    absDelta.x > 1e-6 ? (1.0 / absDelta.x) : 1e6,
+    absDelta.y > 1e-6 ? (1.0 / absDelta.y) : 1e6
+  );
+  vec2 tMax = vec2(
+    stepDir.x > 0.0 ? ((cell.x + 1.0 - p.x) * tDelta.x) : (stepDir.x < 0.0 ? ((p.x - cell.x) * tDelta.x) : 1e6),
+    stepDir.y > 0.0 ? ((cell.y + 1.0 - p.y) * tDelta.y) : (stepDir.y < 0.0 ? ((p.y - cell.y) * tDelta.y) : 1e6)
+  );
+
+  float tCurr = 0.0;
+
+  for (int i = 0; i < 512; i++) {
+    bool stepX = tMax.x < tMax.y;
+    float tNext = stepX ? tMax.x : tMax.y;
+    float tClamped = min(tNext, 1.0);
+
+    // Did ray hit the TOP face of the current voxel column before exiting?
+    if (1.0 - tClamped <= currH) {
+      float tHit = clamp(1.0 - currH, tCurr, tClamped);
+      res.cell = cell;
+      res.hitPosGrid = p + rayDelta * tHit;
+      res.hitHeight = currH;
+      res.cellHeight = currH;
+      res.normalTS = vec3(0.0, 0.0, 1.0);
+      res.isWall = false;
+      return res;
+    }
+
+    if (tNext >= 1.0) {
+      res.cell = cell;
+      res.hitPosGrid = p + rayDelta;
+      res.hitHeight = currH;
+      res.cellHeight = currH;
+      res.normalTS = vec3(0.0, 0.0, 1.0);
+      res.isWall = false;
+      return res;
+    }
+
+    // Cross into adjacent voxel column
+    if (stepX) {
+      cell.x += stepDir.x;
+      tMax.x += tDelta.x;
+    } else {
+      cell.y += stepDir.y;
+      tMax.y += tDelta.y;
+    }
+    tCurr = tNext;
+    currH = sampleVoxelHeight(cell, grid);
+
+    // Did ray strike the VERTICAL SIDE WALL of the entered voxel column?
+    float rayH = 1.0 - tCurr;
+    if (rayH <= currH) {
+      res.cell = cell;
+      res.hitPosGrid = p + rayDelta * tCurr;
+      res.hitHeight = rayH;
+      res.cellHeight = currH;
+      res.normalTS = stepX ? vec3(-stepDir.x, 0.0, 0.0) : vec3(0.0, -stepDir.y, 0.0);
+      res.isWall = true;
+      return res;
+    }
+  }
+
+  res.cell = cell;
+  res.hitPosGrid = p + rayDelta * tCurr;
+  res.hitHeight = currH;
+  res.cellHeight = currH;
+  res.normalTS = vec3(0.0, 0.0, 1.0);
+  res.isWall = false;
+  return res;
+}
+
+// Exact 2D DDA self-shadow ray for Voxel POM (starts nudged outside hit face — zero self-acne!)
+float traceVoxelShadow(VoxelHit hit, vec3 lightTS, float depthScale, float grid) {
+  if (lightTS.z <= 0.04 || hit.hitHeight >= 0.99) return 1.0;
+  if (hit.isWall && dot(hit.normalTS, lightTS) <= 0.0) return 0.35;
+
+  float remaining = 1.0 - hit.hitHeight;
+  vec2 startP = hit.hitPosGrid + hit.normalTS.xy * 0.006;
+  float startH = hit.hitHeight + 0.008;
+  vec2 rayDelta = (lightTS.xy / max(lightTS.z, 0.25)) * depthScale * remaining * grid;
+
+  vec2 absDelta = abs(rayDelta);
+  vec2 stepDir = vec2(
+    rayDelta.x > 1e-6 ? 1.0 : (rayDelta.x < -1e-6 ? -1.0 : 0.0),
+    rayDelta.y > 1e-6 ? 1.0 : (rayDelta.y < -1e-6 ? -1.0 : 0.0)
+  );
+  vec2 tDelta = vec2(
+    absDelta.x > 1e-6 ? (1.0 / absDelta.x) : 1e6,
+    absDelta.y > 1e-6 ? (1.0 / absDelta.y) : 1e6
+  );
+
+  vec2 cell = floor(startP);
+  vec2 tMax = vec2(
+    stepDir.x > 0.0 ? ((cell.x + 1.0 - startP.x) * tDelta.x) : (stepDir.x < 0.0 ? ((startP.x - cell.x) * tDelta.x) : 1e6),
+    stepDir.y > 0.0 ? ((cell.y + 1.0 - startP.y) * tDelta.y) : (stepDir.y < 0.0 ? ((startP.y - cell.y) * tDelta.y) : 1e6)
+  );
+
+  for (int i = 0; i < 96; i++) {
+    bool stepX = tMax.x < tMax.y;
+    float tNext = stepX ? tMax.x : tMax.y;
+    if (tNext >= 1.0) break;
+
+    if (stepX) {
+      cell.x += stepDir.x;
+      tMax.x += tDelta.x;
+    } else {
+      cell.y += stepDir.y;
+      tMax.y += tDelta.y;
+    }
+
+    float rayH = startH + tNext * remaining;
+    float colH = sampleVoxelHeight(cell, grid);
+    if (colH > rayH + 0.004) {
+      // Soft slight fade with shadow distance so close overhangs cast rich shadows
+      return mix(0.28, 0.55, clamp(tNext * 1.4, 0.0, 1.0));
+    }
+  }
+
+  return 1.0;
+}
+
+// Smooth Parallax Occlusion Mapping (64 adaptive layers + IGN jitter + 5-step binary search)
+// Returns vec3(displacedUv.x, displacedUv.y, hitHeight)
+vec3 parallaxOcclusionMapSmooth(vec2 uv, vec3 viewTS, vec2 ddx, vec2 ddy, float depthScale) {
+  float absVz = abs(viewTS.z);
+  float numLayers = floor(mix(64.0, 20.0, clamp(absVz, 0.0, 1.0)));
+  float layerDepth = 1.0 / numLayers;
+
+  vec2 maxShift = (viewTS.xy / max(absVz, 0.24)) * depthScale;
+  vec2 deltaUv = maxShift / numLayers;
+
+  // Sub-layer IGN jitter breaks up coherent horizontal layer slicing on steep blade edges
+  float jitter = interleavedGradientNoise(gl_FragCoord.xy);
+  vec2 curUv = uv - deltaUv * jitter;
+  float curLayerDepth = layerDepth * jitter;
+  float curHeight = textureGrad(uHeightMap, curUv, ddx, ddy).r;
+  float curMapDepth = 1.0 - curHeight;
+
+  vec2 prevUv = uv;
+  float prevLayerDepth = 0.0;
+
+  for (int i = 0; i < 64; i++) {
+    if (curLayerDepth >= curMapDepth || float(i) >= numLayers) break;
+    prevUv = curUv;
+    prevLayerDepth = curLayerDepth;
+    curUv -= deltaUv;
+    curLayerDepth += layerDepth;
+    curHeight = textureGrad(uHeightMap, curUv, ddx, ddy).r;
+    curMapDepth = 1.0 - curHeight;
+  }
+
+  // 5 binary-search refinement steps for smooth, artifact-free intersection
+  vec2 loUv = prevUv;
+  vec2 hiUv = curUv;
+  float loDepth = prevLayerDepth;
+  float hiDepth = curLayerDepth;
+
+  for (int j = 0; j < 5; j++) {
+    vec2 midUv = 0.5 * (loUv + hiUv);
+    float midDepth = 0.5 * (loDepth + hiDepth);
+    float midMapDepth = 1.0 - textureGrad(uHeightMap, midUv, ddx, ddy).r;
+    if (midDepth < midMapDepth) {
+      loUv = midUv;
+      loDepth = midDepth;
+    } else {
+      hiUv = midUv;
+      hiDepth = midDepth;
+    }
+  }
+
+  vec2 finalUv = 0.5 * (loUv + hiUv);
+  float sampledH = textureGrad(uHeightMap, finalUv, ddx, ddy).r;
+  float finalHeight = max(clamp(1.0 - 0.5 * (loDepth + hiDepth), 0.0, 1.0), sampledH);
+  return vec3(finalUv, finalHeight);
+}
+
+// Smooth tangent-space POM micro self-shadowing with slope bias + jitter (zero zebra acne!)
+float computeSmoothPomSelfShadow(vec2 uv, float hitHeight, vec3 lightTS, vec2 ddx, vec2 ddy, float depthScale) {
+  if (lightTS.z <= 0.05 || hitHeight >= 0.985) return 1.0;
+
+  const int STEPS = 14;
+  float remaining = 1.0 - hitHeight;
+  vec2 rayDirUv = (lightTS.xy / max(lightTS.z, 0.28)) * depthScale * remaining;
+  vec2 stepUv = rayDirUv / float(STEPS);
+  float stepH = remaining / float(STEPS);
+
+  float jitter = interleavedGradientNoise(gl_FragCoord.xy + 17.3);
+  float occ = 0.0;
+  vec2 curUv = uv + stepUv * (0.5 + 0.5 * jitter);
+  float curH = hitHeight + 0.022 + stepH * (0.5 + 0.5 * jitter);
+
+  for (int i = 1; i <= STEPS; i++) {
+    float h = textureGrad(uHeightMap, curUv, ddx, ddy).r;
+    float diff = h - curH;
+    if (diff > 0.0) {
+      float falloff = 1.0 - (float(i) / float(STEPS)) * 0.45;
+      occ = max(occ, diff * falloff * 3.4);
+    }
+    curUv += stepUv;
+    curH += stepH;
+  }
+
+  return clamp(1.0 - occ, 0.26, 1.0);
+}
+
 void main() {
-  vec3 albedoSrgb = texture(uAlbedoMap, vUv).rgb;
-  vec3 albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
-  float roughness = clamp(texture(uRoughnessMap, vUv).r, 0.14, 0.98);
-  float ao = clamp(texture(uAoMap, vUv).r, 0.15, 1.0);
-
-  vec3 mapN = texture(uNormalMap, vUv).rgb * 2.0 - 1.0;
-  mapN.xy *= uNormalStrength;
-  mapN = normalize(mapN);
-
   vec3 Ngeom = normalize(vNormal);
   vec3 T = normalize(vTangent - dot(vTangent, Ngeom) * Ngeom);
   vec3 B = cross(Ngeom, T);
-  vec3 N = normalize(T * mapN.x + B * mapN.y + Ngeom * mapN.z);
 
   vec3 V = normalize(uCamPos - vWorldPos);
   vec3 L = normalize(uSunDir);
+
+  vec2 ddx = dFdx(vUv);
+  vec2 ddy = dFdy(vUv);
+
+  vec2 uv = vUv;
+  float pomShadow = 1.0;
+  bool voxelWall = false;
+  vec3 voxelNormalTS = vec3(0.0, 0.0, 1.0);
+  float wallAo = 1.0;
+
+  if (uPomDepth > 0.0005) {
+    vec3 viewTS = normalize(vec3(dot(V, T), dot(V, B), dot(V, Ngeom)));
+    vec3 lightTS = normalize(vec3(dot(L, T), dot(L, B), dot(L, Ngeom)));
+
+    if (uVoxelGrid > 1.0) {
+      VoxelHit hit = traceVoxelPom(vUv, viewTS, uPomDepth, uVoxelGrid);
+      uv = (hit.cell + 0.5) / uVoxelGrid;
+      pomShadow = traceVoxelShadow(hit, lightTS, uPomDepth, uVoxelGrid);
+      voxelWall = hit.isWall;
+      voxelNormalTS = hit.normalTS;
+      if (hit.isWall) {
+        // Clean, smooth subtle AO darkening toward the bottom of each voxel wall
+        float hFrac = clamp(hit.hitHeight / max(hit.cellHeight, 0.001), 0.0, 1.0);
+        wallAo = mix(0.74, 0.96, smoothstep(0.0, 1.0, hFrac));
+      }
+    } else {
+      vec3 pomRes = parallaxOcclusionMapSmooth(vUv, viewTS, ddx, ddy, uPomDepth);
+      uv = pomRes.xy;
+      pomShadow = computeSmoothPomSelfShadow(uv, pomRes.z, lightTS, ddx, ddy, uPomDepth);
+    }
+  }
+
+  vec3 albedoSrgb = (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+    ? textureLod(uAlbedoMap, uv, 0.0).rgb
+    : textureGrad(uAlbedoMap, uv, ddx, ddy).rgb;
+  vec3 albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
+  float roughness = clamp(
+    (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+      ? textureLod(uRoughnessMap, uv, 0.0).r
+      : textureGrad(uRoughnessMap, uv, ddx, ddy).r,
+    0.14,
+    0.98
+  );
+  float ao = clamp(
+    (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+      ? textureLod(uAoMap, uv, 0.0).r
+      : textureGrad(uAoMap, uv, ddx, ddy).r,
+    0.15,
+    1.0
+  ) * wallAo;
+
+  vec3 N;
+  if (voxelWall) {
+    // True crisp 3D voxel side-wall normal with slight upward ambient tilt
+    vec3 wallN = T * voxelNormalTS.x + B * voxelNormalTS.y + Ngeom * 0.16;
+    N = normalize(wallN);
+  } else {
+    vec3 mapN = ((uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+      ? textureLod(uNormalMap, uv, 0.0).rgb
+      : textureGrad(uNormalMap, uv, ddx, ddy).rgb) * 2.0 - 1.0;
+    mapN.xy *= uNormalStrength;
+    mapN = normalize(mapN);
+    N = normalize(T * mapN.x + B * mapN.y + Ngeom * mapN.z);
+  }
+
   vec3 H = normalize(V + L);
 
   vec3 F0 = vec3(0.04);
@@ -128,11 +439,11 @@ void main() {
 
   vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001);
   vec3 kD = vec3(1.0) - F;
-  vec3 direct = (kD * albedo / PI + spec) * uSunColor * NdotL;
+  vec3 direct = (kD * albedo / PI + spec) * uSunColor * NdotL * pomShadow;
 
   // Soft wrap subsurface glow for foliage catching direct sun
   float wrapNdotL = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
-  vec3 foliageScatter = albedo * uSunColor * wrapNdotL * 0.12 * ao;
+  vec3 foliageScatter = albedo * uSunColor * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao;
 
   // Hemisphere sky / ground IBL approximation
   float hemi = N.y * 0.5 + 0.5;
@@ -264,7 +575,7 @@ function buildSphereGeometry(lonSegs: number, latSegs: number, radius: number): 
 
     for (let ix = 0; ix <= lonSegs; ix++) {
       const u = ix / lonSegs;
-      const theta = u * Math.PI * 2;
+      const theta = -u * Math.PI * 2;
       const sinTheta = Math.sin(theta);
       const cosTheta = Math.cos(theta);
 
@@ -272,9 +583,9 @@ function buildSphereGeometry(lonSegs: number, latSegs: number, radius: number): 
       const ny = cosPhi;
       const nz = sinPhi * sinTheta;
 
-      const tx = -sinTheta;
+      const tx = sinTheta;
       const ty = 0;
-      const tz = cosTheta;
+      const tz = -cosTheta;
 
       vertices[vi++] = nx * radius;
       vertices[vi++] = ny * radius;
@@ -442,15 +753,22 @@ function mat4Mul(a: Float32Array, b: Float32Array): Float32Array {
 }
 
 const RELIEF_PRESETS = [
-  { label: 'Flat', disp: 0.0, normal: 0.7 },
+  { label: 'Flat', disp: 0.0, normal: 0.75 },
   { label: 'Subtle', disp: 0.05, normal: 1.0 },
   { label: 'Deep', disp: 0.12, normal: 1.35 },
+] as const;
+
+const POM_PRESETS = [
+  { label: 'Off', depth: 0.0 },
+  { label: 'Med', depth: 0.045 },
+  { label: 'Deep', depth: 0.09 },
 ] as const;
 
 export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   maps,
   tile,
   pixelated,
+  pixelGridRes,
   sunAngle,
   sunElevation,
 }) => {
@@ -460,6 +778,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   const [meshType, setMeshType] = useState<PreviewMeshType>('terrain');
   const [repeat, setRepeat] = useState<1 | 2 | 3>(2);
   const [reliefIdx, setReliefIdx] = useState<number>(1);
+  const [pomIdx, setPomIdx] = useState<number>(0);
   const [orbitSun, setOrbitSun] = useState<boolean>(false);
 
   const cameraRef = useRef({
@@ -469,15 +788,31 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     sunOrbitPhase: 0,
   });
 
+  const resolvedVoxelGrid =
+    pixelated && maps
+      ? Math.min(2048, Math.max(16, pixelGridRes ?? maps.height.width))
+      : 0;
+
   const stateRef = useRef({
     meshType,
     repeat,
     reliefIdx,
+    pomIdx,
     orbitSun,
     sunAngle,
     sunElevation,
+    voxelGrid: resolvedVoxelGrid,
   });
-  stateRef.current = { meshType, repeat, reliefIdx, orbitSun, sunAngle, sunElevation };
+  stateRef.current = {
+    meshType,
+    repeat,
+    reliefIdx,
+    pomIdx,
+    orbitSun,
+    sunAngle,
+    sunElevation,
+    voxelGrid: resolvedVoxelGrid,
+  };
 
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
@@ -591,6 +926,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uSunDir = gl.getUniformLocation(prog, 'uSunDir');
     const uSunColor = gl.getUniformLocation(prog, 'uSunColor');
     const uNormalStrength = gl.getUniformLocation(prog, 'uNormalStrength');
+    const uPomDepth = gl.getUniformLocation(prog, 'uPomDepth');
+    const uVoxelGrid = gl.getUniformLocation(prog, 'uVoxelGrid');
 
     const renderLoop = (now: number) => {
       rafId = requestAnimationFrame(renderLoop);
@@ -642,17 +979,24 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const sunB = 0.88 - lowFactor * 0.34;
 
       const relief = RELIEF_PRESETS[cfg.reliefIdx] ?? RELIEF_PRESETS[1];
+      const pom = POM_PRESETS[cfg.pomIdx] ?? POM_PRESETS[0];
       const mesh = st.meshes[cfg.meshType];
       const meshRepeat = cfg.meshType === 'sphere' ? Math.max(1, cfg.repeat * 0.75) : cfg.repeat;
+      // Scale POM depth naturally with UV tiling so real-world grass depth stays consistent at 1x/2x/3x
+      const effectivePomDepth = pom.depth * (meshRepeat / 2.0);
+      // Soften raw vertex displacement slightly when POM is active so crisp pixel raymarching leads
+      const effectiveDisp = pom.depth > 0 ? relief.disp * 0.5 : relief.disp;
 
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
       gl.uniform1f(uRepeat, meshRepeat);
-      gl.uniform1f(uDispScale, relief.disp);
+      gl.uniform1f(uDispScale, effectiveDisp);
       gl.uniform3f(uCamPos, eye[0], eye[1], eye[2]);
       gl.uniform3f(uSunDir, sunX, sunY, sunZ);
       gl.uniform3f(uSunColor, sunR, sunG, sunB);
       gl.uniform1f(uNormalStrength, relief.normal);
+      gl.uniform1f(uPomDepth, effectivePomDepth);
+      gl.uniform1f(uVoxelGrid, cfg.voxelGrid);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, st.textures.albedo);
@@ -735,7 +1079,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
   useEffect(() => {
     requestRedraw();
-  }, [meshType, repeat, reliefIdx, orbitSun, sunAngle, sunElevation]);
+  }, [meshType, repeat, reliefIdx, pomIdx, orbitSun, sunAngle, sunElevation, resolvedVoxelGrid]);
 
   // Wheel zoom
   useEffect(() => {
@@ -892,10 +1236,28 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
             type="button"
             onClick={() => setReliefIdx((i) => (i + 1) % RELIEF_PRESETS.length)}
             className={`${btnBase} border border-[#1f2b24] bg-[#131917] text-[#c7d6cc] hover:border-[#2d3e34] hover:text-[#e3ebe5]`}
-            title="Cycle 3D displacement & normal strength"
+            title="Cycle 3D mesh displacement & normal strength"
           >
             <span>Relief:</span>
             <span className="font-mono text-[#82d474]">{RELIEF_PRESETS[reliefIdx].label}</span>
+          </button>
+
+          {/* Parallax Occlusion Mapping (POM) Preview Toggle */}
+          <button
+            type="button"
+            onClick={() => setPomIdx((i) => (i + 1) % POM_PRESETS.length)}
+            className={[
+              btnBase,
+              'border',
+              pomIdx > 0
+                ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#92e084]'
+                : 'border-[#1f2b24] bg-[#131917] text-[#9cb0a3] hover:border-[#2d3e34] hover:text-[#e3ebe5]',
+            ].join(' ')}
+            title="Parallax Occlusion Mapping + micro self-shadowing preview (uses the exported Height map)"
+          >
+            <Layers className="h-3 w-3" />
+            <span>POM:</span>
+            <span className="font-mono">{POM_PRESETS[pomIdx].label}</span>
           </button>
 
           {/* Orbit Sun Light */}

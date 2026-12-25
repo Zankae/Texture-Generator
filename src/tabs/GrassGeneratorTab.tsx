@@ -305,6 +305,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const engine = engineRef.current;
       const st = latestRef.current;
       if (!engine || !st.view3D || engine.getCurrentWorkResolution() === 0) return;
+      const previewCap =
+        st.detailLevel === 'low' ? Math.min(2048, Math.max(32, st.resolution)) : 1024;
       const snaps = engine.capturePbrMapsFor3D(
         st.detailLevel,
         st.params,
@@ -316,7 +318,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           showSeams: st.showSeams,
           mapChannel: st.mapChannel,
         },
-        1024
+        previewCap
       );
       if (snaps) setPbrSnapshots(snaps);
     };
@@ -1141,6 +1143,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 maps={pbrSnapshots}
                 tile={tile}
                 pixelated={detailLevel === 'low'}
+                pixelGridRes={Math.max(
+                  16,
+                  Math.round(resolution / Math.max(1, Math.round(params.pixelSize)))
+                )}
                 sunAngle={params.sunAngle}
                 sunElevation={params.sunElevation}
               />

@@ -32,7 +32,7 @@ export const PBR_MAP_CHANNELS: PbrMapChannelInfo[] = [
     label: 'Height',
     shortLabel: 'Height',
     fileSuffix: 'height',
-    description: 'Grayscale displacement / height map',
+    description: 'Grayscale height map (for POM & displacement)',
   },
   {
     id: 'roughness',
