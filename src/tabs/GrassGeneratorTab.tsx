@@ -75,6 +75,7 @@ import {
   type AnimPreviewQuality,
 } from '../utils/animationExport';
 import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
+import { APP_VERSION } from '../version';
 
 // Storage key retained as v5 for backwards compatibility with existing user workspaces
 const STORAGE_KEY = 'texture-generator-grass-v5';
@@ -347,6 +348,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [splitPos, setSplitPos] = useState<number>(0.5);
   const [snapshotA, setSnapshotA] = useState<PinnedSnapshotA | null>(null);
   const [pbrSnapshots, setPbrSnapshots] = useState<PbrSnapshotSet | null>(null);
+  const [pbrAnimFrames, setPbrAnimFrames] = useState<PbrSnapshotSet[] | null>(null);
   const [animActive, setAnimActive] = useState<boolean>(false);
   const [animPlaying, setAnimPlaying] = useState<boolean>(false);
   const [animBaking, setAnimBaking] = useState<boolean>(false);
@@ -358,6 +360,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [animBakedReady, setAnimBakedReady] = useState<boolean>(false);
   const [animBakeStale, setAnimBakeStale] = useState<boolean>(false);
   const [animBakedResolution, setAnimBakedResolution] = useState<number>(0);
+  const [animBaked3DReady, setAnimBaked3DReady] = useState<boolean>(false);
+  const [animBaked3DStale, setAnimBaked3DStale] = useState<boolean>(false);
+  const [animBaked3DResolution, setAnimBaked3DResolution] = useState<number>(0);
   const [animPhase, setAnimPhase] = useState<number>(0);
   const [animFrameCount, setAnimFrameCount] = useState<number>(16);
   const [animPlaybackFps, setAnimPlaybackFps] = useState<number>(16);
@@ -374,6 +379,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [isGenerating, setIsGenerating] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [canvasKey, setCanvasKey] = useState(0);
   const [progress, setProgress] = useState<RenderProgress>({
     label: '',
     pct: 0,
@@ -416,6 +422,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     animBaking,
     animBakedReady,
     animBakeStale,
+    animBaked3DReady,
+    animBaked3DStale,
+    pbrAnimFrames,
     animPhase,
     animFrameCount,
     animPlaybackFps,
@@ -440,6 +449,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     animBaking,
     animBakedReady,
     animBakeStale,
+    animBaked3DReady,
+    animBaked3DStale,
+    pbrAnimFrames,
     animPhase,
     animFrameCount,
     animPlaybackFps,
@@ -491,7 +503,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     const captureNow = () => {
       const engine = engineRef.current;
       const st = latestRef.current;
-      if (!engine || !st.view3D || engine.getCurrentWorkResolution() === 0) return;
+      if (!engine || !st.view3D || st.animBaking || engine.getCurrentWorkResolution() === 0) return;
       const previewCap =
         st.detailLevel === 'low' ? Math.min(2048, Math.max(32, st.resolution)) : 1024;
       const snaps = engine.capturePbrMapsFor3D(
@@ -634,7 +646,14 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     ) => {
       const engine = engineRef.current;
       if (!engine) return;
-      const scope = SLIDER_BY_KEY[key].scope;
+      let scope = SLIDER_BY_KEY[key].scope;
+      // Wetness, puddle submergence & frost/snow dynamically damp static wind lean and animated grass/plant sway
+      if (
+        (key === 'wetness' || key === 'rainPuddles' || key === 'frostSnow') &&
+        (nextParams.windStrength > 0 || latestRef.current.animActive)
+      ) {
+        scope = 'grass';
+      }
 
       // Ultra-fast (<2ms even at 4K!) single-layer GPU updates: run immediately!
       if (scope === 'composite' || scope === 'clover' || scope === 'ground') {
@@ -751,6 +770,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       setAnimBakeProgress(null);
       setAnimBakedReady(false);
       setAnimBakeStale(false);
+      setPbrAnimFrames(null);
+      setAnimBaked3DReady(false);
+      setAnimBaked3DStale(false);
+      setAnimBaked3DResolution(0);
       setIsGenerating(false);
       setProgressVisible(false);
       setWebglError('Graphics context was paused by the browser. Recovering…');
@@ -774,7 +797,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [canvasKey]);
 
   // Instant <0.5ms GPU update when cycling grid or seams (works natively on baked animation frames too!)
   useEffect(() => {
@@ -822,7 +845,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     });
   }, [mapChannel, compareMode, compareChannel, splitPos]);
 
-  // Cancel any in-progress bake and optionally clear cached VRAM frames
+  // Cancel any in-progress bake and optionally clear cached VRAM / 3D PBR frames
   const invalidateBakedAnimation = useCallback((clearCache: boolean) => {
     animBakeCancelledRef.current = true;
     animBakeIdRef.current++;
@@ -837,20 +860,34 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       setAnimBakedReady(false);
       setAnimBakeStale(false);
       setAnimBakedResolution(0);
+      setPbrAnimFrames(null);
+      setAnimBaked3DReady(false);
+      setAnimBaked3DStale(false);
+      setAnimBaked3DResolution(0);
       latestRef.current.animBakedReady = false;
       latestRef.current.animBakeStale = false;
-    } else if (latestRef.current.animBakedReady) {
-      setAnimBakeStale(true);
-      latestRef.current.animBakeStale = true;
+      latestRef.current.pbrAnimFrames = null;
+      latestRef.current.animBaked3DReady = false;
+      latestRef.current.animBaked3DStale = false;
+    } else {
+      if (latestRef.current.animBakedReady) {
+        setAnimBakeStale(true);
+        latestRef.current.animBakeStale = true;
+      }
+      if (latestRef.current.animBaked3DReady) {
+        setAnimBaked3DStale(true);
+        latestRef.current.animBaked3DStale = true;
+      }
     }
   }, []);
 
-  // Off-screen GPU frame baker: renders all N loop frames to VRAM textures before playback starts
+  // Off-screen GPU frame baker: renders all N loop frames to 2D VRAM textures OR 5-map 3D PBR frames
   const startBakeLoop = useCallback(
     async (overrides?: {
       frameCount?: number;
       previewQuality?: AnimPreviewQuality;
       autoPlay?: boolean;
+      target3D?: boolean;
     }) => {
       const engine = engineRef.current;
       if (!engine || isExporting) return;
@@ -864,6 +901,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const frameCount = overrides?.frameCount ?? st.animFrameCount;
       const previewQuality = overrides?.previewQuality ?? st.animPreviewQuality;
       const autoPlay = overrides?.autoPlay ?? true;
+      const bakeFor3D = overrides?.target3D ?? st.view3D;
 
       const bakeRes = computeAnimBakeResolution({
         quality: previewQuality,
@@ -874,15 +912,81 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         pixelSize: st.params.pixelSize,
       });
 
-      setView3D(false);
       setAnimPlaying(false);
       setAnimActive(true);
       setAnimBaking(true);
       setAnimBakeProgress({ frame: 1, totalFrames: frameCount, pct: 0 });
-      latestRef.current.view3D = false;
       latestRef.current.animPlaying = false;
       latestRef.current.animActive = true;
       latestRef.current.animBaking = true;
+
+      if (bakeFor3D) {
+        const frames = await engine.bakePbrAnimationLoop({
+          detailLevel: st.detailLevel,
+          params: { ...st.params },
+          resolution: st.resolution,
+          bakeResolution: bakeRes,
+          frameCount,
+          seed: st.seed,
+          tile: st.tile,
+          tickScope: getAnimationTickScope(st.params),
+          restoreView: {
+            tileGrid: st.tileGrid,
+            showSeams: st.showSeams,
+            mapChannel: st.mapChannel,
+            splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
+            splitPos: st.splitPos,
+            anim: { active: true, phase: animPhaseRef.current },
+          },
+          onProgress: (info) => {
+            if (animBakeIdRef.current !== myBakeId || animBakeCancelledRef.current) return;
+            setAnimBakeProgress(info);
+          },
+          isCancelled: () =>
+            animBakeCancelledRef.current || animBakeIdRef.current !== myBakeId,
+        });
+
+        if (animBakeIdRef.current !== myBakeId) return;
+
+        setAnimBaking(false);
+        setAnimBakeProgress(null);
+        latestRef.current.animBaking = false;
+
+        if (frames && frames.length > 0 && !animBakeCancelledRef.current) {
+          const bakedCount = frames.length;
+          const bakedRes = frames[0].albedo.width;
+          const startIdx =
+            Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
+
+          setPbrAnimFrames(frames);
+          setAnimBaked3DReady(true);
+          setAnimBaked3DStale(false);
+          setAnimBaked3DResolution(bakedRes);
+          setAnimPhase(startIdx / bakedCount);
+          animPhaseRef.current = startIdx / bakedCount;
+          latestRef.current.pbrAnimFrames = frames;
+          latestRef.current.animBaked3DReady = true;
+          latestRef.current.animBaked3DStale = false;
+          latestRef.current.animPhase = startIdx / bakedCount;
+
+          if (autoPlay) {
+            setAnimPlaying(true);
+            latestRef.current.animPlaying = true;
+          }
+        } else {
+          // Bake cancelled or failed — keep current 3D static maps clean
+          const cur = latestRef.current;
+          const hasExisting3D = Boolean(cur.pbrAnimFrames && cur.pbrAnimFrames.length > 0);
+          setAnimBaked3DReady(hasExisting3D);
+          latestRef.current.animBaked3DReady = hasExisting3D;
+          if (!hasExisting3D) {
+            setAnimBaked3DResolution(0);
+            setAnimBaked3DStale(false);
+            refresh3DSnapshots(true);
+          }
+        }
+        return;
+      }
 
       const ok = await engine.bakeAnimationLoop({
         detailLevel: st.detailLevel,
@@ -962,7 +1066,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         }
       }
     },
-    [isExporting, clearScheduledWork, executeRender]
+    [isExporting, clearScheduledWork, executeRender, refresh3DSnapshots]
   );
 
   const handleCancelBake = useCallback(() => {
@@ -970,27 +1074,38 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     renderHandleRef.current?.cancel();
   }, []);
 
-  // Zero-stutter locked-FPS GPU playback loop (<0.1ms per frame blit from VRAM texture cache!)
+  // Zero-stutter locked-FPS GPU playback loop (supports BOTH 2D VRAM cache & 3D 5-map PBR cache!)
   useEffect(() => {
-    if (!animPlaying || animBaking || !animBakedReady || view3D || isExporting) {
+    if (!animPlaying || animBaking || isExporting) {
       return;
     }
     const engine = engineRef.current;
-    if (!engine || !engine.hasBakedAnimation()) return;
+    const is3DLoop = view3D;
+    if (is3DLoop) {
+      if (!animBaked3DReady || !pbrAnimFrames || pbrAnimFrames.length === 0) return;
+    } else {
+      if (!animBakedReady || !engine || !engine.hasBakedAnimation()) return;
+    }
 
     let cancelled = false;
     let rafId = 0;
     let lastTs = performance.now();
-    const bakedCount = engine.getBakedFrameCount();
+    const bakedCount = is3DLoop
+      ? pbrAnimFrames!.length
+      : engine!.getBakedFrameCount();
     let lastPresentedIdx = -1;
 
     const initIdx =
       Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
-    engine.presentBakedFrame(
-      initIdx,
-      { tileGrid: latestRef.current.tileGrid, showSeams: latestRef.current.showSeams },
-      latestRef.current.detailLevel
-    );
+    if (!is3DLoop && engine) {
+      engine.presentBakedFrame(
+        initIdx,
+        { tileGrid: latestRef.current.tileGrid, showSeams: latestRef.current.showSeams },
+        latestRef.current.detailLevel
+      );
+    } else {
+      setAnimPhase(initIdx / bakedCount);
+    }
     lastPresentedIdx = initIdx;
 
     const tick = (now: number) => {
@@ -1008,11 +1123,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
       if (idx !== lastPresentedIdx) {
         lastPresentedIdx = idx;
-        engine.presentBakedFrame(
-          idx,
-          { tileGrid: st.tileGrid, showSeams: st.showSeams },
-          st.detailLevel
-        );
+        if (!is3DLoop && engine) {
+          engine.presentBakedFrame(
+            idx,
+            { tileGrid: st.tileGrid, showSeams: st.showSeams },
+            st.detailLevel
+          );
+        }
         setAnimPhase(idx / bakedCount);
       }
 
@@ -1025,7 +1142,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [animPlaying, animBaking, animBakedReady, view3D, isExporting]);
+  }, [animPlaying, animBaking, animBakedReady, animBaked3DReady, pbrAnimFrames, view3D, isExporting]);
 
   const renderSingleAnimPose = useCallback(
     (phase: number, active: boolean, immediateFullRes = false) => {
@@ -1087,18 +1204,32 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       latestRef.current.animPlaying = false;
       return;
     }
-    // If we already have a fresh baked loop in VRAM, start zero-latency playback immediately!
+    if (st.view3D) {
+      if (
+        st.animBaked3DReady &&
+        !st.animBaked3DStale &&
+        st.pbrAnimFrames &&
+        st.pbrAnimFrames.length > 0
+      ) {
+        setAnimActive(true);
+        setAnimPlaying(true);
+        latestRef.current.animActive = true;
+        latestRef.current.animPlaying = true;
+        return;
+      }
+      void startBakeLoop({ autoPlay: true, target3D: true });
+      return;
+    }
+    // In 2D view: if we already have a fresh baked loop in VRAM, start zero-latency playback immediately!
     if (st.animBakedReady && !st.animBakeStale && engine?.hasBakedAnimation()) {
-      setView3D(false);
       setAnimActive(true);
       setAnimPlaying(true);
-      latestRef.current.view3D = false;
       latestRef.current.animActive = true;
       latestRef.current.animPlaying = true;
       return;
     }
     // Otherwise bake all frames cleanly off-screen first, then auto-play!
-    void startBakeLoop({ autoPlay: true });
+    void startBakeLoop({ autoPlay: true, target3D: false });
   }, [handleCancelBake, startBakeLoop]);
 
   const handleScrubAnimPhase = useCallback(
@@ -1106,7 +1237,6 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const st = latestRef.current;
       if (st.animBaking) return;
       const wrapped = ((nextPhase % 1) + 1) % 1;
-      setView3D(false);
       setAnimPlaying(false);
       setAnimActive(true);
       setAnimPhase(wrapped);
@@ -1114,6 +1244,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       latestRef.current.animPlaying = false;
       latestRef.current.animActive = true;
       latestRef.current.animPhase = wrapped;
+
+      if (st.view3D) {
+        if (
+          st.animBaked3DReady &&
+          !st.animBaked3DStale &&
+          st.pbrAnimFrames &&
+          st.pbrAnimFrames.length > 0
+        ) {
+          return;
+        }
+        renderSingleAnimPose(wrapped, true, false);
+        return;
+      }
 
       const engine = engineRef.current;
       if (st.animBakedReady && !st.animBakeStale && engine?.hasBakedAnimation()) {
@@ -1137,19 +1280,30 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const st = latestRef.current;
       if (st.animBaking) return;
       const engine = engineRef.current;
-      const useBaked = Boolean(
-        st.animBakedReady && !st.animBakeStale && engine?.hasBakedAnimation()
+      const useBaked3D = Boolean(
+        st.view3D &&
+          st.animBaked3DReady &&
+          !st.animBaked3DStale &&
+          st.pbrAnimFrames &&
+          st.pbrAnimFrames.length > 0
       );
-      const count = useBaked && engine ? engine.getBakedFrameCount() : Math.max(1, st.animFrameCount);
-      const curIdx = st.animActive || useBaked
-        ? Math.floor((((animPhaseRef.current % 1) + 1) % 1) * count)
-        : delta > 0
-          ? -1
-          : 0;
+      const useBaked2D = Boolean(
+        !st.view3D && st.animBakedReady && !st.animBakeStale && engine?.hasBakedAnimation()
+      );
+      const count = useBaked3D
+        ? st.pbrAnimFrames!.length
+        : useBaked2D && engine
+          ? engine.getBakedFrameCount()
+          : Math.max(1, st.animFrameCount);
+      const curIdx =
+        st.animActive || useBaked2D || useBaked3D
+          ? Math.floor((((animPhaseRef.current % 1) + 1) % 1) * count)
+          : delta > 0
+            ? -1
+            : 0;
       const nextIdx = (((curIdx + delta) % count) + count) % count;
       const nextPhase = nextIdx / count;
 
-      setView3D(false);
       setAnimPlaying(false);
       setAnimActive(true);
       setAnimPhase(nextPhase);
@@ -1158,7 +1312,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       latestRef.current.animActive = true;
       latestRef.current.animPhase = nextPhase;
 
-      if (useBaked && engine) {
+      if (useBaked3D) {
+        return;
+      }
+      if (useBaked2D && engine) {
         engine.presentBakedFrame(
           nextIdx,
           { tileGrid: st.tileGrid, showSeams: st.showSeams },
@@ -1175,14 +1332,25 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     (count: number) => {
       if (count === latestRef.current.animFrameCount) return;
       const wasPlaying = latestRef.current.animPlaying;
-      const hadBake = latestRef.current.animBakedReady;
+      const hadBake2D = latestRef.current.animBakedReady;
+      const hadBake3D = latestRef.current.animBaked3DReady;
       setAnimFrameCount(count);
       latestRef.current.animFrameCount = count;
       if (wasPlaying) {
-        void startBakeLoop({ frameCount: count, autoPlay: true });
-      } else if (hadBake) {
-        setAnimBakeStale(true);
-        latestRef.current.animBakeStale = true;
+        void startBakeLoop({
+          frameCount: count,
+          autoPlay: true,
+          target3D: latestRef.current.view3D,
+        });
+      } else {
+        if (hadBake2D) {
+          setAnimBakeStale(true);
+          latestRef.current.animBakeStale = true;
+        }
+        if (hadBake3D) {
+          setAnimBaked3DStale(true);
+          latestRef.current.animBaked3DStale = true;
+        }
       }
     },
     [startBakeLoop]
@@ -1192,14 +1360,25 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     (quality: AnimPreviewQuality) => {
       if (quality === latestRef.current.animPreviewQuality) return;
       const wasPlaying = latestRef.current.animPlaying;
-      const hadBake = latestRef.current.animBakedReady;
+      const hadBake2D = latestRef.current.animBakedReady;
+      const hadBake3D = latestRef.current.animBaked3DReady;
       setAnimPreviewQuality(quality);
       latestRef.current.animPreviewQuality = quality;
       if (wasPlaying) {
-        void startBakeLoop({ previewQuality: quality, autoPlay: true });
-      } else if (hadBake) {
-        setAnimBakeStale(true);
-        latestRef.current.animBakeStale = true;
+        void startBakeLoop({
+          previewQuality: quality,
+          autoPlay: true,
+          target3D: latestRef.current.view3D,
+        });
+      } else {
+        if (hadBake2D) {
+          setAnimBakeStale(true);
+          latestRef.current.animBakeStale = true;
+        }
+        if (hadBake3D) {
+          setAnimBaked3DStale(true);
+          latestRef.current.animBaked3DStale = true;
+        }
       }
     },
     [startBakeLoop]
@@ -1326,11 +1505,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           return next;
         }
 
-        // Any other parameter edit pauses playback & marks existing baked loop stale
+        // Any other parameter edit pauses playback & marks existing baked loops stale
         if (
           latestRef.current.animPlaying ||
           latestRef.current.animBaking ||
-          latestRef.current.animBakedReady
+          latestRef.current.animBakedReady ||
+          latestRef.current.animBaked3DReady
         ) {
           invalidateBakedAnimation(false);
         }
@@ -1379,7 +1559,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         if (
           latestRef.current.animPlaying ||
           latestRef.current.animBaking ||
-          latestRef.current.animBakedReady
+          latestRef.current.animBakedReady ||
+          latestRef.current.animBaked3DReady
         ) {
           invalidateBakedAnimation(false);
         }
@@ -2111,6 +2292,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           if (!exportCancelledRef.current && entries.length > 0) {
             const manifest = {
               generator: 'Texture Generator — Meadow Studio',
+              version: APP_VERSION,
               type: 'grass-wind-animation',
               seamlessLoop: true,
               tileable: snapshot.tile,
@@ -2202,6 +2384,179 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     pixelSize: params.pixelSize,
   });
 
+  const effectiveBakeRes3D =
+    detailLevel === 'low'
+      ? effectiveBakeRes
+      : Math.min(effectiveBakeRes, animFrameCount > 20 ? 384 : 512);
+
+  const activeBakedReady = view3D ? animBaked3DReady : animBakedReady;
+  const activeBakeStale = view3D ? animBaked3DStale : animBakeStale;
+  const activeBakedResolution = view3D ? animBaked3DResolution : animBakedResolution;
+  const activeEffectiveBakeRes = view3D ? effectiveBakeRes3D : effectiveBakeRes;
+  const active3DAnimCount =
+    pbrAnimFrames && pbrAnimFrames.length > 0 ? pbrAnimFrames.length : animFrameCount;
+  const active3DAnimFrameIdx =
+    Math.floor((((animPhase % 1) + 1) % 1) * active3DAnimCount) % Math.max(1, active3DAnimCount);
+
+  const animTransportBar = (
+    <div
+      data-no-pan="true"
+      className="pointer-events-auto flex items-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+    >
+      {animBaking ? (
+        <>
+          <span className="whitespace-nowrap text-[11px] font-medium text-[#e3ebe5]">
+            {view3D ? 'Baking 3D' : 'Baking'}{' '}
+            <span className="font-mono tabular-nums text-[#82d474]">
+              {animBakeProgress?.frame ?? 1}/
+              {animBakeProgress?.totalFrames ?? animFrameCount}
+            </span>
+          </span>
+          <span className="hidden font-mono text-[10.5px] tabular-nums text-[#8a9b90] sm:inline">
+            · {activeEffectiveBakeRes}px
+          </span>
+          <div className="h-1.5 w-24 overflow-hidden rounded-full bg-white/12 sm:w-32">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474] transition-[width] duration-100"
+              style={{ width: `${animBakeProgress?.pct ?? 2}%` }}
+            />
+          </div>
+          <span className="min-w-[30px] text-right font-mono text-[10.5px] tabular-nums text-[#82d474]">
+            {animBakeProgress?.pct ?? 0}%
+          </span>
+          <button
+            type="button"
+            onClick={handleCancelBake}
+            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] border border-[#e05d5d]/50 bg-[#e05d5d]/16 px-2 text-[11px] font-medium text-[#f08787] transition hover:bg-[#e05d5d]/24 whitespace-nowrap"
+            title="Cancel animation bake"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+            <span>Cancel</span>
+          </button>
+        </>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={handleToggleAnimPlay}
+            className={[
+              'inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-semibold transition whitespace-nowrap',
+              animPlaying
+                ? 'bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/30'
+                : 'bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
+            ].join(' ')}
+            title={
+              animPlaying
+                ? 'Pause baked loop'
+                : activeBakedReady && !activeBakeStale
+                  ? view3D
+                    ? 'Play baked 3D PBR loop'
+                    : 'Play baked loop'
+                  : view3D
+                    ? 'Bake 5-map 3D PBR loop & play'
+                    : 'Bake loop frames & play'
+            }
+          >
+            {animPlaying ? (
+              <Pause className="h-3 w-3 fill-current" />
+            ) : (
+              <Play className="h-3 w-3 fill-current" />
+            )}
+            <span className="hidden sm:inline">
+              {animPlaying
+                ? 'Pause'
+                : activeBakedReady && !activeBakeStale
+                  ? 'Play'
+                  : activeBakeStale
+                    ? 'Re-bake'
+                    : view3D
+                      ? 'Bake 3D'
+                      : 'Bake'}
+            </span>
+          </button>
+
+          {activeBakedReady && activeBakeStale && (
+            <button
+              type="button"
+              onClick={() => {
+                void startBakeLoop({ autoPlay: true, target3D: view3D });
+              }}
+              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#e6c97a] transition hover:bg-white/[0.06] sm:hidden"
+              title="Re-bake loop with updated settings"
+              aria-label="Re-bake loop"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => handleStepAnimFrame(-1)}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+            title="Previous frame"
+            aria-label="Previous frame"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+
+          <input
+            type="range"
+            min={0}
+            max={Math.max(1, animFrameCount - 1)}
+            step={1}
+            value={Math.min(
+              animFrameCount - 1,
+              Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
+            )}
+            onChange={(e) => {
+              const f = parseInt(e.target.value, 10);
+              handleScrubAnimPhase(f / Math.max(1, animFrameCount));
+            }}
+            aria-label="Scrub animation frame"
+            className="studio-range w-24 sm:w-32"
+          />
+
+          <button
+            type="button"
+            onClick={() => handleStepAnimFrame(1)}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+            title="Next frame"
+            aria-label="Next frame"
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+
+          <span className="min-w-[44px] text-center font-mono text-[10.5px] tabular-nums text-[#82d474]">
+            {formatFrameIndex(
+              Math.min(
+                animFrameCount - 1,
+                Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
+              ),
+              animFrameCount
+            )}
+            /{animFrameCount}
+          </span>
+
+          {activeBakedReady && !activeBakeStale && activeBakedResolution > 0 && (
+            <span className="hidden font-mono text-[10px] tabular-nums text-[#7f9286] md:inline">
+              · {activeBakedResolution}px
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={handleResetAnimPose}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+            title="Exit animation & restore full-res static pose"
+            aria-label="Reset animation pose"
+          >
+            <RotateCcw className="h-3 w-3" />
+          </button>
+        </>
+      )}
+    </div>
+  );
+
   const toolbarState: GrassToolbarState = {
     detailLevel,
     resolution,
@@ -2215,7 +2570,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     sidebarOpen,
     animFrameCount,
     animFps: animPlaybackFps,
-    animActive: animActive || animBakedReady,
+    animActive: animActive || animBakedReady || animBaked3DReady,
     onToggleSidebar: () => setSidebarOpen((v) => !v),
     onCycleDetailLevel: handleCycleDetailLevel,
     onSelectResolution: handleSelectResolution,
@@ -2259,17 +2614,17 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             playing: animPlaying,
             baking: animBaking,
             bakeProgress: animBakeProgress,
-            bakedReady: animBakedReady,
-            bakeStale: animBakeStale,
-            bakedResolution: animBakedResolution,
-            effectiveBakeRes,
+            bakedReady: activeBakedReady,
+            bakeStale: activeBakeStale,
+            bakedResolution: activeBakedResolution,
+            effectiveBakeRes: activeEffectiveBakeRes,
             phase: animPhase,
             frameCount: animFrameCount,
             playbackFps: animPlaybackFps,
             previewQuality: animPreviewQuality,
             onTogglePlay: handleToggleAnimPlay,
             onBakeLoop: () => {
-              void startBakeLoop({ autoPlay: true });
+              void startBakeLoop({ autoPlay: true, target3D: view3D });
             },
             onCancelBake: handleCancelBake,
             onScrubPhase: handleScrubAnimPhase,
@@ -2342,13 +2697,43 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 <button
                   type="button"
                   onClick={() => {
-                    if (animBaking) handleCancelBake();
+                    const st = latestRef.current;
+                    const entering3D = !st.view3D;
+                    const wasPlaying = st.animPlaying;
+                    if (st.animBaking) handleCancelBake();
                     setCompareMode('off');
-                    setAnimPlaying(false);
-                    latestRef.current.animPlaying = false;
-                    setView3D((v) => !v);
+                    setView3D(entering3D);
+                    latestRef.current.view3D = entering3D;
+
+                    if (entering3D) {
+                      if (wasPlaying) {
+                        if (
+                          st.animBaked3DReady &&
+                          !st.animBaked3DStale &&
+                          st.pbrAnimFrames &&
+                          st.pbrAnimFrames.length > 0
+                        ) {
+                          // Keep playing seamlessly using fresh 3D baked frames
+                          return;
+                        }
+                        setAnimPlaying(false);
+                        latestRef.current.animPlaying = false;
+                        void startBakeLoop({ autoPlay: true, target3D: true });
+                      }
+                    } else if (wasPlaying) {
+                      if (
+                        st.animBakedReady &&
+                        !st.animBakeStale &&
+                        engineRef.current?.hasBakedAnimation()
+                      ) {
+                        // Keep playing seamlessly using fresh 2D baked frames
+                        return;
+                      }
+                      setAnimPlaying(false);
+                      latestRef.current.animPlaying = false;
+                    }
                   }}
-                  title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement & lighting)"
+                  title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement, lighting & 3D animation playback)"
                   className={[
                     'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
                     view3D
@@ -2380,18 +2765,24 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                     animBaking
                       ? 'Cancel animation bake'
                       : animPlaying
-                        ? 'Pause baked wind loop'
-                        : animBakedReady && !animBakeStale
-                          ? 'Play baked wind loop'
-                          : 'Bake & play seamless wind loop'
+                        ? view3D
+                          ? 'Pause baked 3D wind loop'
+                          : 'Pause baked wind loop'
+                        : activeBakedReady && !activeBakeStale
+                          ? view3D
+                            ? 'Play baked 3D wind loop'
+                            : 'Play baked wind loop'
+                          : view3D
+                            ? 'Bake & play seamless 3D PBR wind loop'
+                            : 'Bake & play seamless wind loop'
                   }
                   className={[
                     'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
-                    !view3D && animBaking
+                    animBaking
                       ? 'bg-[#d8b765]/22 text-[#f0d484]'
-                      : !view3D && animPlaying
+                      : animPlaying
                         ? 'bg-[#66b858] text-[#081207]'
-                        : !view3D && (animActive || animBakedReady)
+                        : animActive || activeBakedReady
                           ? 'bg-[#66b858]/20 text-[#92e084]'
                           : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
                   ].join(' ')}
@@ -2424,6 +2815,15 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 )}
                 sunAngle={params.sunAngle}
                 sunElevation={params.sunElevation}
+                frostSnow={params.frostSnow / 100}
+                animFrames={animBaked3DReady && !animBaked3DStale ? pbrAnimFrames : null}
+                animFrameIndex={active3DAnimFrameIdx}
+                animActive={Boolean(
+                  animActive && animBaked3DReady && !animBaked3DStale && pbrAnimFrames
+                )}
+                hudOverlaySlot={
+                  animActive || animBaking || animBaked3DReady ? animTransportBar : null
+                }
               />
             ) : null
           }
@@ -2521,158 +2921,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                     </div>
                   )}
 
-                  {(animActive || animBaking || animBakedReady) && (
-                    <div
-                      data-no-pan="true"
-                      className="pointer-events-auto flex items-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2.5 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
-                    >
-                      {animBaking ? (
-                        <>
-                          <span className="whitespace-nowrap text-[11px] font-medium text-[#e3ebe5]">
-                            Baking{' '}
-                            <span className="font-mono tabular-nums text-[#82d474]">
-                              {animBakeProgress?.frame ?? 1}/
-                              {animBakeProgress?.totalFrames ?? animFrameCount}
-                            </span>
-                          </span>
-                          <span className="hidden font-mono text-[10.5px] tabular-nums text-[#8a9b90] sm:inline">
-                            · {effectiveBakeRes}px
-                          </span>
-                          <div className="h-1.5 w-24 overflow-hidden rounded-full bg-white/12 sm:w-32">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474] transition-[width] duration-100"
-                              style={{ width: `${animBakeProgress?.pct ?? 2}%` }}
-                            />
-                          </div>
-                          <span className="min-w-[30px] text-right font-mono text-[10.5px] tabular-nums text-[#82d474]">
-                            {animBakeProgress?.pct ?? 0}%
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleCancelBake}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] border border-[#e05d5d]/50 bg-[#e05d5d]/16 px-2 text-[11px] font-medium text-[#f08787] transition hover:bg-[#e05d5d]/24 whitespace-nowrap"
-                            title="Cancel animation bake"
-                          >
-                            <Square className="h-2.5 w-2.5 fill-current" />
-                            <span>Cancel</span>
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={handleToggleAnimPlay}
-                            className={[
-                              'inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-semibold transition whitespace-nowrap',
-                              animPlaying
-                                ? 'bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/30'
-                                : 'bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
-                            ].join(' ')}
-                            title={
-                              animPlaying
-                                ? 'Pause baked loop'
-                                : animBakedReady && !animBakeStale
-                                  ? 'Play baked loop'
-                                  : 'Bake loop frames & play'
-                            }
-                          >
-                            {animPlaying ? (
-                              <Pause className="h-3 w-3 fill-current" />
-                            ) : (
-                              <Play className="h-3 w-3 fill-current" />
-                            )}
-                            <span className="hidden sm:inline">
-                              {animPlaying
-                                ? 'Pause'
-                                : animBakedReady && !animBakeStale
-                                  ? 'Play'
-                                  : animBakeStale
-                                    ? 'Re-bake'
-                                    : 'Bake'}
-                            </span>
-                          </button>
-
-                          {animBakedReady && animBakeStale && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void startBakeLoop({ autoPlay: true });
-                              }}
-                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#e6c97a] transition hover:bg-white/[0.06] sm:hidden"
-                              title="Re-bake loop with updated settings"
-                              aria-label="Re-bake loop"
-                            >
-                              <RefreshCw className="h-3 w-3" />
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => handleStepAnimFrame(-1)}
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
-                            title="Previous frame"
-                            aria-label="Previous frame"
-                          >
-                            <ChevronLeft className="h-3.5 w-3.5" />
-                          </button>
-
-                          <input
-                            type="range"
-                            min={0}
-                            max={Math.max(1, animFrameCount - 1)}
-                            step={1}
-                            value={Math.min(
-                              animFrameCount - 1,
-                              Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
-                            )}
-                            onChange={(e) => {
-                              const f = parseInt(e.target.value, 10);
-                              handleScrubAnimPhase(f / Math.max(1, animFrameCount));
-                            }}
-                            aria-label="Scrub animation frame"
-                            className="studio-range w-24 sm:w-32"
-                          />
-
-                          <button
-                            type="button"
-                            onClick={() => handleStepAnimFrame(1)}
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
-                            title="Next frame"
-                            aria-label="Next frame"
-                          >
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          </button>
-
-                          <span className="min-w-[44px] text-center font-mono text-[10.5px] tabular-nums text-[#82d474]">
-                            {formatFrameIndex(
-                              Math.min(
-                                animFrameCount - 1,
-                                Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
-                              ),
-                              animFrameCount
-                            )}
-                            /{animFrameCount}
-                          </span>
-
-                          {animBakedReady && !animBakeStale && animBakedResolution > 0 && (
-                            <span className="hidden font-mono text-[10px] tabular-nums text-[#7f9286] md:inline">
-                              · {animBakedResolution}px
-                            </span>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={handleResetAnimPose}
-                            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
-                            title="Exit animation & restore full-res static pose"
-                            aria-label="Reset animation pose"
-                          >
-                            <RotateCcw className="h-3 w-3" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
+                  {(animActive || animBaking || animBakedReady) && animTransportBar}
                 </div>
               )}
 
@@ -2680,7 +2929,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
               <div
                 className={[
                   'pointer-events-none absolute left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
-                  !view3D && compareMode !== 'off' && (animActive || animBaking || animBakedReady)
+                  (view3D && (animActive || animBaking || animBaked3DReady)) ||
+                  (!view3D && compareMode !== 'off' && (animActive || animBaking || animBakedReady))
                     ? 'bottom-28'
                     : view3D || compareMode !== 'off' || animActive || animBaking || animBakedReady
                       ? 'bottom-16'
@@ -2706,6 +2956,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         >
           <div ref={stageWrapRef} className="relative h-full w-full">
             <canvas
+              key={canvasKey}
               ref={canvasRef}
               width={1024}
               height={1024}
@@ -2775,7 +3026,17 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
             {webglError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded border border-[#2d3e34] bg-[#0d1110]/95 p-6 text-center text-xs text-[#f08a8a]">
-                <span>{webglError}</span>
+                <span className="max-w-md leading-relaxed">{webglError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWebglError(null);
+                    setCanvasKey((k) => k + 1);
+                  }}
+                  className="rounded-md border border-[#82d474]/60 bg-[#82d474]/15 px-3 py-1.5 text-[11px] font-medium text-[#b9efb0] transition hover:bg-[#82d474]/25 cursor-pointer"
+                >
+                  Retry Graphics
+                </button>
               </div>
             )}
           </div>

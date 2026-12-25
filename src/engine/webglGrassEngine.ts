@@ -77,6 +77,21 @@ export interface BakeAnimationOptions {
   isCancelled?: () => boolean;
 }
 
+export interface BakePbrAnimationOptions {
+  detailLevel: DetailLevel;
+  params: GrassParams;
+  resolution: TextureResolution;
+  /** Target preview resolution per baked 5-map PBR frame (safely capped for 3D VRAM budget). */
+  bakeResolution: number;
+  frameCount: number;
+  seed: number;
+  tile: boolean;
+  tickScope: LayerDirtyScope;
+  restoreView: RenderViewOptions;
+  onProgress?: (info: { frame: number; totalFrames: number; pct: number }) => void;
+  isCancelled?: () => boolean;
+}
+
 function lodToInt(lod: DetailLevel): number {
   if (lod === 'low') return 0;
   if (lod === 'medium') return 1;
@@ -248,6 +263,81 @@ vec4 evalPeriodicWindField(
   float tuftSway = sin(t1 + tuftPhase);
   float bladeVib = sin(t2 + bladePhase) * 0.55 + sin(t1 + bladePhase * 1.7 + 0.8) * 0.45;
   return vec4(gustWave, swirlOsc, tuftSway, bladeVib);
+}
+
+// Physical wetness, puddle-submergence, and frost/snow wind mobility damping:
+// - Completely dry & unfrozen => 1.0 (full wind & animation movement)
+// - Damp to soaked / hoarfrost rime => smoothly heavier, stiffer & reduced sway
+// - Partially submerged or snow-drifted => progressively damped as water or snow packs blades
+// - Submerged in puddles OR deeply frozen/snow-buried => exact 0.0 (zero static wind lean or animated motion)
+float evalWeatherWindMobility(
+  vec2 pos,
+  float terrR,
+  float wetness,
+  float rainPuddles,
+  float frostSnow,
+  float reliefAmt,
+  float canopyTopH,
+  bool tile,
+  uint seed
+) {
+  if (wetness <= 0.002 && rainPuddles <= 0.002 && frostSnow <= 0.002) {
+    return 1.0;
+  }
+
+  vec2 wUv = tile ? fract(pos) : clamp(pos, 0.0, 1.0);
+  float localWet = wetness;
+  float submergeMobility = 1.0;
+  float basinDepth = -1.0;
+
+  if (rainPuddles > 0.002) {
+    float basinA = fbm2(wUv + vec2(0.19, 0.73), 4.0, 3, tile, seed + 3109u);
+    float basinB = fbm2(wUv + vec2(0.61, 0.29), 10.0, 2, tile, seed + 3313u);
+    float terrBlend = clamp(0.35 + reliefAmt * 0.55, 0.35, 0.86);
+    float basinH = mix(basinA, terrR, terrBlend) * 0.84 + basinB * 0.16;
+
+    float waterLevel = mix(0.18, 0.82, pow(rainPuddles, 0.82));
+    basinDepth = waterLevel - basinH;
+
+    // Capillary shoreline moisture smoothly wets grass approaching puddle edges
+    float shoreCapillary = smoothstep(-0.11, 0.02, basinDepth);
+    localWet = clamp(max(localWet, shoreCapillary * (0.68 + rainPuddles * 0.32)), 0.0, 1.0);
+
+    if (basinDepth > 0.0) {
+      float depthSlope = mix(1.45, 2.35, smoothstep(0.35, 1.0, rainPuddles));
+      float waterColumnH = basinDepth * depthSlope;
+      float submergeWeight = smoothstep(0.0, 0.14, basinDepth);
+      float solidTopH = max(0.06, 0.025 + canopyTopH * mix(1.0, 0.86, submergeWeight));
+      float subFrac = clamp(waterColumnH / solidTopH, 0.0, 1.5);
+      // Smoothly transition from emergent dry/wet movement down to exact 0.0 when submerged
+      submergeMobility = 1.0 - smoothstep(0.05, 0.90, subFrac);
+    }
+  }
+
+  // Smooth dry -> damp -> soaked mobility curve (wet blades are heavier and move less in wind)
+  float wetMobility = mix(1.0, 0.30, pow(clamp(localWet, 0.0, 1.0), 0.85));
+
+  // Frost stiffening & snow-pack immobilization (exact spatial match with compositor snowdrift field)
+  float frostMobility = 1.0;
+  if (frostSnow > 0.002) {
+    float drift = fbm2(wUv + vec2(0.43, 0.11), 5.0, 3, tile, seed + 4127u);
+    float fineDrift = fbm2(wUv + vec2(0.11, 0.67), 16.0, 2, tile, seed + 4339u);
+    float canopyCue = clamp(canopyTopH * 0.95, 0.0, 0.72);
+    float snowField = drift * 0.48 + terrR * 0.24 + fineDrift * 0.16 + canopyCue * 0.26;
+    float blanketThresh = mix(1.06, -0.08, smoothstep(0.24, 1.0, frostSnow));
+    float localSnow = smoothstep(blanketThresh - 0.14, blanketThresh + 0.14, snowField) * smoothstep(0.18, 0.85, frostSnow);
+
+    // Stage 1: Hoarfrost rime makes blades progressively brittle, heavy & stiffer
+    float rimeStiff = mix(1.0, 0.32, pow(clamp(frostSnow, 0.0, 1.0), 0.78));
+    // Stage 2: Packed snowdrifts & deep freeze lock foliage completely solid (exact 0.0 at heavy snow)
+    float packLock = 1.0 - smoothstep(0.08, 0.78, localSnow + smoothstep(0.56, 0.94, frostSnow) * 0.68);
+    // Wet / puddle-edge stalks freeze rigid faster as shoreline ice grips their bases
+    float wetFreezeGrip = 1.0 - smoothstep(0.12, 0.56, frostSnow) * clamp(localWet * 0.55 + smoothstep(-0.05, 0.05, basinDepth) * 0.45, 0.0, 1.0);
+
+    frostMobility = clamp(rimeStiff * packLock * wetFreezeGrip, 0.0, 1.0);
+  }
+
+  return clamp(wetMobility * submergeMobility * frostMobility, 0.0, 1.0);
 }
 `;
 
@@ -612,6 +702,10 @@ uniform float uAnimGust;
 uniform float uAnimFlutter;
 uniform float uAnimSwirl;
 uniform float uAnimWaveScale;
+uniform float uWetness;
+uniform float uRainPuddles;
+uniform float uFrostSnow;
+uniform float uReliefAmt;
 
 out vec4 vColor;
 out float vAcross;
@@ -714,8 +808,21 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
+  float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  float windMobility = evalWeatherWindMobility(
+    pos,
+    tData.r,
+    uWetness,
+    uRainPuddles,
+    uFrostSnow,
+    uReliefAmt,
+    bladeTopH,
+    uTile,
+    uSeed
+  );
+
   vec4 windAnim = vec4(0.0);
-  if (uAnimActive > 0.5) {
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
     windAnim = evalPeriodicWindField(
       pos,
       uWindRad,
@@ -725,12 +832,12 @@ void main() {
       localTint * 11.42,
       hashToFloat(h6) * PI2
     );
-    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter) * windMobility;
   }
 
-  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
-  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
-  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive * windMobility;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive * windMobility;
+  float effWindStr = clamp(uWindStr * windMobility + gustPull, 0.0, 1.0);
   if (effWindStr > 0.001) {
     float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
     azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
@@ -783,8 +890,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
-  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive * windMobility;
+  inclDeg = clamp(inclDeg + (uWindStr * windMobility) * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.3 * uLenVar) * uLenMul * localScale * terrainHeightScale;
@@ -794,9 +901,9 @@ void main() {
 
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 1.0) * (1.0 - uHigh * 0.55);
   float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * (1.0 - uHigh * 0.45);
-  if (uAnimActive > 0.5) {
-    curveAmt += windAnim.x * uAnimGust * 0.30 + windAnim.w * uAnimFlutter * 0.22;
-    sBendAmt += windAnim.w * uAnimFlutter * 0.24 + windAnim.y * uAnimSwirl * 0.14;
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
+    curveAmt += (windAnim.x * uAnimGust * 0.30 + windAnim.w * uAnimFlutter * 0.22) * windMobility;
+    sBendAmt += (windAnim.w * uAnimFlutter * 0.24 + windAnim.y * uAnimSwirl * 0.14) * windMobility;
   }
 
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
@@ -989,6 +1096,10 @@ uniform float uAnimGust;
 uniform float uAnimFlutter;
 uniform float uAnimSwirl;
 uniform float uAnimWaveScale;
+uniform float uWetness;
+uniform float uRainPuddles;
+uniform float uFrostSnow;
+uniform float uReliefAmt;
 
 out vec3 vColBase;
 out vec3 vColMid;
@@ -1133,8 +1244,21 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
+  float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  float windMobility = evalWeatherWindMobility(
+    pos,
+    tData.r,
+    uWetness,
+    uRainPuddles,
+    uFrostSnow,
+    uReliefAmt,
+    bladeTopH,
+    uTile,
+    uSeed
+  );
+
   vec4 windAnim = vec4(0.0);
-  if (uAnimActive > 0.5) {
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
     windAnim = evalPeriodicWindField(
       pos,
       uWindRad,
@@ -1144,12 +1268,12 @@ void main() {
       localTint * 11.42,
       hashToFloat(h6) * PI2
     );
-    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter) * windMobility;
   }
 
-  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
-  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
-  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive * windMobility;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive * windMobility;
+  float effWindStr = clamp(uWindStr * windMobility + gustPull, 0.0, 1.0);
   if (effWindStr > 0.001) {
     float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
     azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
@@ -1204,8 +1328,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
-  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive * windMobility;
+  inclDeg = clamp(inclDeg + (uWindStr * windMobility) * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.35 * uLenVar) * uLenMul * localScale * terrainHeightScale;
@@ -1215,12 +1339,12 @@ void main() {
 
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.52 : 1.08) * (1.0 - uHigh * 0.55);
   float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * 1.15 * (1.0 - uHigh * 0.45);
-  if (uAnimActive > 0.5) {
-    curveAmt += windAnim.x * uAnimGust * 0.32 + windAnim.w * uAnimFlutter * 0.24;
-    sBendAmt += windAnim.w * uAnimFlutter * 0.26 + windAnim.y * uAnimSwirl * 0.16;
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
+    curveAmt += (windAnim.x * uAnimGust * 0.32 + windAnim.w * uAnimFlutter * 0.24) * windMobility;
+    sBendAmt += (windAnim.w * uAnimFlutter * 0.26 + windAnim.y * uAnimSwirl * 0.16) * windMobility;
   }
   float droop = 0.25 + hashToFloat(h16) * 0.75;
-  float twistPhase = hashToFloat(h17) * PI2 + windAnim.w * uAnimFlutter * 0.45 * uAnimActive;
+  float twistPhase = hashToFloat(h17) * PI2 + windAnim.w * uAnimFlutter * 0.45 * uAnimActive * windMobility;
   float twistRate = 0.8 + hashToFloat(pcgHash(baseHash + 18u)) * 1.6;
 
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
@@ -1488,6 +1612,10 @@ uniform float uAnimGust;
 uniform float uAnimFlutter;
 uniform float uAnimSwirl;
 uniform float uAnimWaveScale;
+uniform float uWetness;
+uniform float uRainPuddles;
+uniform float uFrostSnow;
+uniform float uReliefAmt;
 
 out vec4 vColor;
 out float vAcross;
@@ -1602,8 +1730,21 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
+  float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  float windMobility = evalWeatherWindMobility(
+    pos,
+    tData.r,
+    uWetness,
+    uRainPuddles,
+    uFrostSnow,
+    uReliefAmt,
+    bladeTopH,
+    uTile,
+    uSeed
+  );
+
   vec4 windAnim = vec4(0.0);
-  if (uAnimActive > 0.5) {
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
     windAnim = evalPeriodicWindField(
       pos,
       uWindRad,
@@ -1613,12 +1754,12 @@ void main() {
       localTint * 11.42,
       hashToFloat(h6) * PI2
     );
-    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter) * windMobility;
   }
 
-  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
-  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
-  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive * windMobility;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive * windMobility;
+  float effWindStr = clamp(uWindStr * windMobility + gustPull, 0.0, 1.0);
   if (effWindStr > 0.001) {
     float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
     azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
@@ -1670,8 +1811,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
-  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 1.0, 84.0);
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive * windMobility;
+  inclDeg = clamp(inclDeg + (uWindStr * windMobility) * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 1.0, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float pxUnit = 1.0 / max(16.0, uPixelGridRes);
@@ -1711,8 +1852,8 @@ void main() {
 
   float brushCurveMul = (uLod == 1 && uOilBrushType == 2) ? 0.35 : 1.0;
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 0.95) * (1.0 - uHigh * 0.55) * brushCurveMul;
-  if (uAnimActive > 0.5) {
-    curveAmt += (windAnim.x * uAnimGust * 0.28 + windAnim.w * uAnimFlutter * 0.20) * brushCurveMul;
+  if (uAnimActive > 0.5 && windMobility > 0.001) {
+    curveAmt += (windAnim.x * uAnimGust * 0.28 + windAnim.w * uAnimFlutter * 0.20) * brushCurveMul * windMobility;
   }
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
   vec2 perp = vec2(-dir.y, dir.x);
@@ -1985,6 +2126,10 @@ uniform float uAnimActive;
 uniform float uAnimGust;
 uniform float uAnimWaveScale;
 uniform float uAnimPlantSway;
+uniform float uWetness;
+uniform float uRainPuddles;
+uniform float uFrostSnow;
+uniform float uReliefAmt;
 
 out vec2 vLocal;
 out float vAngle;
@@ -2153,9 +2298,22 @@ void main() {
   float shLen = plantHeightZ * uShadowScale * terrainShMul;
   if (uLod == 0) shLen = max((1.0 / max(16.0, uPixelGridRes)) * 0.9, shLen);
 
+  float plantTopH = clamp(0.28 + heightFactor * 0.22, 0.28, 0.62);
+  float windMobility = evalWeatherWindMobility(
+    pos,
+    tData.r,
+    uWetness,
+    uRainPuddles,
+    uFrostSnow,
+    uReliefAmt,
+    plantTopH,
+    uTile,
+    uSeed
+  );
+
   vec2 animShift = vec2(0.0);
   float animRot = 0.0;
-  if (uAnimActive > 0.5 && uAnimPlantSway > 0.005) {
+  if (uAnimActive > 0.5 && uAnimPlantSway > 0.005 && windMobility > 0.001) {
     vec4 wfAnim = evalPeriodicWindField(
       pos,
       uWindRad,
@@ -2167,10 +2325,10 @@ void main() {
     );
     vec2 wDir = vec2(cos(uWindRad), sin(uWindRad));
     vec2 wPerp = vec2(-wDir.y, wDir.x);
-    float swayScale = r * (0.42 + heightFactor * 0.36) * uAnimPlantSway;
+    float swayScale = r * (0.42 + heightFactor * 0.36) * uAnimPlantSway * windMobility;
     float gustPush = (wfAnim.x * 0.5 + 0.5) * max(0.32, uAnimGust);
     animShift = (wDir * gustPush * 0.85 + wPerp * wfAnim.w * 0.42) * swayScale;
-    animRot = (wfAnim.x * 0.22 + wfAnim.w * 0.16) * uAnimPlantSway;
+    animRot = (wfAnim.x * 0.22 + wfAnim.w * 0.16) * uAnimPlantSway * windMobility;
   }
 
   vec2 centerPos = pos + animShift + wrapOffset + (isShadow ? uSunShadowDir * shLen : vec2(0.0));
@@ -2639,78 +2797,465 @@ void main() {
 // =========================================================================
 // PASS 5: MULTI-LOD COMPOSITOR + FULL PBR MAP SUITE (Color/Normal/Height/Roughness/AO)
 // =========================================================================
-const COMPOSITE_FS = /* glsl */ `#version 300 es
-precision highp float;
-precision highp int;
-in vec2 vUv;
-out vec4 outColor;
+// =========================================================================
+// PASS 5: MODULAR COMPOSITOR SHADERS (Std Color / Pixel Art / Oil / PBR)
+// Split into 4 compact specialized shaders so ANGLE/D3D11/Metal/SwiftShader
+// never inline 20 copies of weather loops into a single monolithic uber-shader!
+// =========================================================================
 
+const GLSL_COMPOSITE_COMMON_UNIFORMS = /* glsl */ `
 uniform sampler2D uGround;
 uniform sampler2D uGrass;
 uniform sampler2D uClover;
 uniform sampler2D uTerrain;
 
 uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil, 2 = High, 3 = Max
-uniform int uMapChannel; // 0 = Albedo, 1 = Normal, 2 = Height, 3 = Roughness, 4 = AO
 uniform vec4 uUvRect;
 uniform float uWorkRes;
-
-uniform float uHueShift;
-uniform float uSaturation;
-uniform float uBrightness;
-uniform float uTipClamp;
-uniform float uMacroShade;
-uniform float uRootAO;
-uniform float uTipSpecular;
-uniform float uSoilMoisture;
 uniform float uReliefAmt;
 uniform bool uTile;
 uniform uint uSeed;
-
-// Pixel Art uniforms (Low LOD)
 uniform float uPixelGridRes;
-uniform int uPixelPaletteStyle;
-uniform float uPixelColors;
-uniform float uPixelHueRamp;
-uniform int uPixelDitherPattern;
-uniform float uPixelDitherAmt;
-uniform float uPixelOutline;
-uniform float uPixelContrast;
-
-// Painterly Oil uniforms (Medium LOD)
-uniform int uOilBrushType;
-uniform int uOilPaintStyle;
-uniform float uOilBrushScale;
-uniform float uOilBlend;
-uniform float uOilWetness;
-uniform float uOilSmudge;
-uniform float uOilImpasto;
-uniform float uOilToneSteps;
 uniform vec2 uSunDirXY;
-uniform float uWindRad;
 
-// Weather & Surface uniforms (all 4 LODs + all 5 PBR channels)
+// Weather & Surface uniforms (shared identically across all 4 LODs + all 5 PBR channels)
 uniform float uWetness;
 uniform float uRainPuddles;
 uniform float uPuddleRipples;
 uniform float uDewDrops;
 uniform float uFrostSnow;
 
-// Live Split-Screen PBR channel compare (-1 = disabled, 0..4 = right-half PBR channel)
-uniform int uSplitChannel;
-uniform float uSplitPos;
-
 // Real-time looping animation uniforms
 uniform float uAnimPhase;
 uniform float uAnimActive;
-uniform float uAnimCloudDrift;
 uniform float uAnimRippleLoop;
 
 uniform int uTileGrid;
 uniform bool uShowSeams;
 uniform float uCanvasSize;
+`;
 
-${GLSL_NOISE_LIB}
+const GLSL_COMPOSITE_SEAM_HELPER = /* glsl */ `
+vec3 applyTileSeamOverlay(vec3 col, vec2 rawUv) {
+  if (uTileGrid > 1 && uShowSeams) {
+    float g = float(max(1, uTileGrid));
+    vec2 px = rawUv * uCanvasSize;
+    float cellPx = uCanvasSize / g;
+    float lineW = max(1.1, uCanvasSize / 720.0);
+    float dashPeriod = max(10.0, uCanvasSize / 90.0);
+    float modX = mod(px.x + lineW, cellPx) - lineW;
+    float modY = mod(px.y + lineW, cellPx) - lineW;
+    bool innerX = px.x > cellPx * 0.5 && px.x < uCanvasSize - cellPx * 0.5;
+    bool innerY = px.y > cellPx * 0.5 && px.y < uCanvasSize - cellPx * 0.5;
+    bool onV = innerX && abs(modX) < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
+    bool onH = innerY && abs(modY) < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
+    if (onV || onH) {
+      col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
+    }
+  }
+  return col;
+}
+`;
+
+// Shared tile-seamless weather physics (Wetness, Puddles, Ice Freezing, Ripples, Dew, Frost/Snow & Glitter)
+const GLSL_COMPOSITE_WEATHER_LIB = /* glsl */ `
+vec2 wrapWeatherUv(vec2 p) {
+  return uTile ? fract(p) : clamp(p, 0.0, 1.0);
+}
+
+struct DrySurface {
+  float terrR;       // raw terrain heightmap sample
+  float dryGroundH;  // baseline terrain ground elevation (when puddles are off)
+  float gndMicro;    // bare soil micro grit elevation
+  float canopyH;     // physical elevation of grass blades & plants above soil
+  float canopyLum;   // luminance cue for dew & hoarfrost
+  float canopyAlpha; // foliage coverage alpha
+};
+
+struct WeatherField {
+  float puddleMask;    // 0..1 open standing water covering submerged surface
+  float wetRim;        // 0..1 capillary dampness around shorelines & emergent stalks + global wetness
+  float waterDepth;    // 0..1 normalized water column depth over submerged surface
+  float waterPlaneH;   // globally level standing water height for current rainPuddles amount
+  float solidSurfaceH; // physical height of soil + grass + plants relative to water table
+  float rippleHeight;  // subtle physical ripple & wavelet height offset on liquid water (0 when frozen)
+  float iceMask;       // 0..1 frozen ice sheet over puddle water (freezes from shallow margins inward)
+  float iceCrack;      // 0..1 crystalline fracture veins inside frozen ice sheets
+  float iceFrost;      // 0..1 cloudy trapped-frost marbling inside frozen ice
+  float wetFreeze;     // 0..1 freezing transition of surface wetness & dew into icy rime
+  float frostMask;     // 0..1 combined hoarfrost + snow blanket coverage
+  float snowBlanket;   // 0..1 deep snow blanket (smooths normals & raises height)
+  float frostSparkle;  // 0..1 dynamic micro-facet crystalline ice/snow glint
+  float sparkleHue;    // 0..1 subtle per-crystal prismatic tint variation
+  float dewMask;       // 0..1 morning dew droplet bead
+  vec2  dewGrad;       // micro-dome normal tilt for dew droplet
+  vec2  rippleGrad;    // radial raindrop ripple + gentle breeze wave gradient on liquid puddles
+  float rippleGlint;   // sunlit crest highlight on liquid puddle ripples
+};
+
+DrySurface evalDrySurface(vec2 sUv, vec2 wrappedWorld) {
+  DrySurface ds;
+  vec4 terr = texture(uTerrain, wrappedWorld);
+  vec3 gnd = texture(uGround, sUv).rgb;
+  vec4 grass = texture(uGrass, sUv);
+  vec4 plant = texture(uClover, sUv);
+
+  ds.terrR = terr.r;
+  float gndLum = dot(gnd, vec3(0.299, 0.587, 0.114));
+  ds.gndMicro = gndLum * 0.10;
+  float terrWeight = clamp(0.25 + uReliefAmt * 0.75, 0.25, 1.0);
+  ds.dryGroundH = mix(0.22, terr.r * 0.52 + 0.08, terrWeight);
+
+  float grassLum = grass.a > 0.01 ? dot(grass.rgb / grass.a, vec3(0.299, 0.587, 0.114)) : 0.0;
+  float plantLum = plant.a > 0.01 ? dot(plant.rgb / plant.a, vec3(0.299, 0.587, 0.114)) : 0.0;
+  ds.canopyLum = max(grassLum * grass.a, plantLum * plant.a);
+  ds.canopyAlpha = max(grass.a, plant.a);
+
+  float cH = 0.0;
+  if (grass.a > 0.01) {
+    float isBlade = smoothstep(0.04, 0.14, grassLum);
+    float bladeH = (0.14 + smoothstep(0.06, 0.62, grassLum) * 0.42) * isBlade;
+    cH = mix(cH, bladeH, clamp(grass.a * isBlade, 0.0, 1.0));
+  }
+
+  if (plant.a > 0.01) {
+    float isPlant = smoothstep(0.05, 0.16, plantLum);
+    float plantH = max(cH, 0.30 + smoothstep(0.10, 0.78, plantLum) * 0.32);
+    cH = mix(cH, plantH, clamp(plant.a * isPlant, 0.0, 1.0));
+  }
+
+  ds.canopyH = cH;
+  return ds;
+}
+
+// Lightweight height/mask weather evaluator (ZERO 3x3 loops — safe for PBR neighbor taps!)
+WeatherField evalWeatherHeightOnly(vec2 wrappedWorld, DrySurface ds) {
+  WeatherField wf;
+  wf.puddleMask = 0.0;
+  wf.wetRim = uWetness;
+  wf.waterDepth = 0.0;
+  wf.waterPlaneH = 0.0;
+  wf.solidSurfaceH = ds.dryGroundH + ds.gndMicro + ds.canopyH;
+  wf.rippleHeight = 0.0;
+  wf.iceMask = 0.0;
+  wf.iceCrack = 0.0;
+  wf.iceFrost = 0.0;
+  wf.wetFreeze = smoothstep(0.14, 0.62, uFrostSnow);
+  wf.frostMask = 0.0;
+  wf.snowBlanket = 0.0;
+  wf.frostSparkle = 0.0;
+  wf.sparkleHue = 0.5;
+  wf.dewMask = 0.0;
+  wf.dewGrad = vec2(0.0);
+  wf.rippleGrad = vec2(0.0);
+  wf.rippleGlint = 0.0;
+
+  if (uWetness <= 0.002 && uRainPuddles <= 0.002 && uDewDrops <= 0.002 && uFrostSnow <= 0.002) {
+    return wf;
+  }
+
+  // 1. Rain Puddles: globally level water plane in terrain basins with physical grass emergence
+  //    + progressive freezing from shallow edges inward as Frost & Snow increases
+  if (uRainPuddles > 0.002) {
+    float basinA = fbm2(wrappedWorld + vec2(0.19, 0.73), 4.0, 3, uTile, uSeed + 3109u);
+    float basinB = fbm2(wrappedWorld + vec2(0.61, 0.29), 10.0, 2, uTile, uSeed + 3313u);
+    float terrBlend = clamp(0.35 + uReliefAmt * 0.55, 0.35, 0.86);
+    float basinH = mix(basinA, ds.terrR, terrBlend) * 0.84 + basinB * 0.16;
+
+    float waterLevel = mix(0.18, 0.82, pow(uRainPuddles, 0.82));
+    float basinDepth = waterLevel - basinH;
+
+    float waterPlaneH = clamp(0.10 + waterLevel * 0.52, 0.14, 0.62);
+    float basinGroundH = 0.10 + basinH * 0.52;
+    float shoreConform = smoothstep(-0.16, 0.0, basinDepth);
+    float groundMacro = mix(ds.dryGroundH, basinGroundH, shoreConform);
+
+    float depthSlope = mix(1.45, 2.35, smoothstep(0.35, 1.0, uRainPuddles));
+    float soilBedH = basinDepth > 0.0
+      ? (waterPlaneH - basinDepth * depthSlope)
+      : groundMacro;
+
+    float submergeWeight = smoothstep(0.0, 0.14, basinDepth);
+    float effectiveCanopyH = ds.canopyH * mix(1.0, 0.86, submergeWeight);
+    float solidSurfaceH = soilBedH + ds.gndMicro * mix(1.0, 0.55, submergeWeight) + effectiveCanopyH;
+
+    float submergence = waterPlaneH - solidSurfaceH;
+    float inBasin = smoothstep(0.0, 0.016, basinDepth);
+    float underWater = smoothstep(-0.014, 0.026, submergence);
+    wf.puddleMask = clamp(inBasin * underWater, 0.0, 1.0);
+    wf.waterDepth = clamp(max(0.0, submergence) / 0.28, 0.0, 1.0) * wf.puddleMask;
+    wf.waterPlaneH = waterPlaneH;
+    wf.solidSurfaceH = solidSurfaceH;
+
+    float shoreCapillary = smoothstep(-0.09, 0.02, basinDepth);
+    float stalkWick = inBasin * (1.0 - smoothstep(0.0, 0.14, -submergence));
+    wf.wetRim = clamp(max(uWetness, max(shoreCapillary, stalkWick) * (0.68 + uRainPuddles * 0.32)), 0.0, 1.0);
+
+    if (uFrostSnow > 0.002 && wf.puddleMask > 0.005) {
+      float shoreFreeze = 1.0 - smoothstep(0.0, 0.86, wf.waterDepth);
+      float freezeNoise = fbm2(wrappedWorld + vec2(0.29, 0.83), 7.0, 3, uTile, uSeed + 4673u);
+      float freezeField = shoreFreeze * 0.46 + freezeNoise * 0.36 + (1.0 - wf.puddleMask) * 0.18;
+      float freezeThresh = mix(1.08, -0.14, smoothstep(0.05, 0.82, uFrostSnow));
+      float iceCover = smoothstep(freezeThresh - 0.13, freezeThresh + 0.13, freezeField) * smoothstep(0.04, 0.24, uFrostSnow);
+      iceCover = max(iceCover, smoothstep(0.68, 0.90, uFrostSnow));
+      wf.iceMask = clamp(wf.puddleMask * iceCover, 0.0, 1.0);
+    }
+  }
+
+  // 2. Frost & Snow: Stage 1 hoarfrost rime on upper blade tips -> Stage 2 sculpted snow blanket
+  if (uFrostSnow > 0.002) {
+    float drift = fbm2(wrappedWorld + vec2(0.43, 0.11), 5.0, 3, uTile, uSeed + 4127u);
+    float fineDrift = fbm2(wrappedWorld + vec2(0.11, 0.67), 16.0, 2, uTile, uSeed + 4339u);
+
+    float tipCue = smoothstep(0.14, 0.56, ds.canopyLum + (ds.terrR - 0.45) * 0.28 + (fineDrift - 0.5) * 0.24);
+    float rime = tipCue * smoothstep(0.0, 0.46, uFrostSnow) * (0.68 + drift * 0.32);
+
+    float snowField = drift * 0.48 + ds.terrR * 0.24 + fineDrift * 0.16 + ds.canopyLum * 0.26;
+    float blanketThresh = mix(1.06, -0.08, smoothstep(0.24, 1.0, uFrostSnow));
+    float blanket = smoothstep(blanketThresh - 0.12, blanketThresh + 0.12, snowField) * smoothstep(0.22, 0.85, uFrostSnow);
+
+    float snowSupport = 1.0 - wf.puddleMask * (1.0 - wf.iceMask * smoothstep(0.36, 0.80, uFrostSnow));
+    wf.snowBlanket = clamp(blanket * snowSupport, 0.0, 1.0);
+    wf.frostMask = clamp(max(rime * 0.84 * snowSupport, wf.snowBlanket), 0.0, 1.0);
+  }
+
+  return wf;
+}
+
+// Tile-seamless periodic cellular raindrop ripples on standing water
+vec4 evalRainRipples(vec2 worldUv) {
+  if (uPuddleRipples <= 0.005) return vec4(0.0);
+  const float GRID = 9.0;
+  vec2 gp = worldUv * GRID;
+  vec2 baseCell = floor(gp);
+  vec2 grad = vec2(0.0);
+  float crest = 0.0;
+  float waveH = 0.0;
+
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 cell = baseCell + vec2(float(dx), float(dy));
+      vec2 wCell = uTile ? mod(cell, GRID) : abs(cell);
+      uint cid = uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 5231u) * 2246822519u;
+      uint h0 = pcgHash(cid);
+      uint h1 = pcgHash(h0 + 19u);
+      uint h2 = pcgHash(h0 + 47u);
+      uint h3 = pcgHash(h0 + 83u);
+
+      if (hashToFloat(h2) > 0.68) continue;
+
+      vec2 center = cell + vec2(0.18 + hashToFloat(h0) * 0.64, 0.18 + hashToFloat(h1) * 0.64);
+      vec2 delta = gp - center;
+      float d = length(delta);
+      float ringRad = 0.22 + hashToFloat(h3) * 0.58;
+      float lifeFade = 1.0;
+      float phaseShift = 0.0;
+      if (uAnimActive > 0.5 && uAnimRippleLoop > 0.005) {
+        float cycles = max(1.0, floor(0.5 + uAnimRippleLoop * 2.0));
+        float age = fract(hashToFloat(h3) + uAnimPhase * cycles);
+        ringRad = 0.12 + age * 0.72;
+        lifeFade = smoothstep(0.0, 0.14, age) * (1.0 - smoothstep(0.62, 1.0, age));
+        phaseShift = age * 12.5663706;
+      }
+      if (d > 0.002 && d < ringRad && lifeFade > 0.005) {
+        float normD = d / ringRad;
+        float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD) * lifeFade;
+        float phase = (d - ringRad * 0.35) * 28.0 - phaseShift;
+        float slope = cos(phase) * env;
+        float disp = sin(phase) * env;
+        vec2 radDir = delta / d;
+        grad += radDir * slope;
+        crest += max(0.0, disp);
+        waveH += disp;
+      }
+    }
+  }
+  return vec4(
+    grad * uPuddleRipples,
+    clamp(crest * uPuddleRipples, 0.0, 1.0),
+    clamp(waveH * uPuddleRipples, -1.0, 1.0)
+  );
+}
+
+// Tile-seamless periodic morning dew droplets beaded on upper blades & leaves
+vec3 evalDewBead(vec2 worldUv, float canopyMask) {
+  if (uDewDrops <= 0.005 || canopyMask < 0.08) return vec3(0.0);
+  float grid = uLod == 0 ? max(16.0, uPixelGridRes) : (uLod == 1 ? 26.0 : 48.0);
+  vec2 gp = worldUv * grid;
+  vec2 cell = floor(gp);
+  vec2 wCell = uTile ? mod(cell, grid) : abs(cell);
+  uint h0 = pcgHash(uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 6199u) * 2246822519u);
+  uint h1 = pcgHash(h0 + 13u);
+  uint h2 = pcgHash(h0 + 37u);
+  uint h3 = pcgHash(h0 + 71u);
+
+  float spawnProb = uDewDrops * 0.58 * canopyMask;
+  if (hashToFloat(h2) > spawnProb) return vec3(0.0);
+
+  vec2 center = vec2(0.24 + hashToFloat(h0) * 0.52, 0.24 + hashToFloat(h1) * 0.52);
+  vec2 local = fract(gp) - center;
+  float rad = 0.14 + hashToFloat(h3) * 0.14;
+  float dist = length(local);
+  if (dist >= rad) return vec3(0.0);
+
+  float bead = 1.0 - smoothstep(rad * 0.55, rad, dist);
+  vec2 domeGrad = (local / max(rad, 0.001)) * bead;
+  return vec3(domeGrad, bead);
+}
+
+// Fast tile-seamless crystalline fracture veins in frozen puddle ice
+float evalIceCracks(vec2 worldUv) {
+  const float GRID = 7.0;
+  vec2 warp = vec2(
+    periodicGradNoise((worldUv + vec2(0.13, 0.47)) * 10.0, uTile ? 10 : 0, uSeed + 4789u),
+    periodicGradNoise((worldUv + vec2(0.67, 0.21)) * 10.0, uTile ? 10 : 0, uSeed + 4919u)
+  ) * 0.12;
+  vec2 gp = (worldUv + warp) * GRID;
+  vec2 baseCell = floor(gp);
+  float d1 = 8.0;
+  float d2 = 8.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      vec2 cell = baseCell + vec2(float(dx), float(dy));
+      vec2 wCell = uTile ? mod(cell, GRID) : abs(cell);
+      uint cid = uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 4813u) * 2246822519u;
+      vec2 pt = cell + vec2(
+        0.15 + hashToFloat(pcgHash(cid)) * 0.70,
+        0.15 + hashToFloat(pcgHash(cid + 29u)) * 0.70
+      );
+      float dist = length(gp - pt);
+      if (dist < d1) {
+        d2 = d1;
+        d1 = dist;
+      } else if (dist < d2) {
+        d2 = dist;
+      }
+    }
+  }
+  return 1.0 - smoothstep(0.0, 0.052, d2 - d1);
+}
+
+// Dynamic multi-scale micro-facet ice/snow crystal glitter (responds to sun angle & loops seamlessly during animation)
+vec2 evalDynamicSnowGlitter(vec2 wrappedWorld, float coverMask, vec2 sunDirXY) {
+  if (coverMask <= 0.01) return vec2(0.0);
+  vec2 sunN = normalize(sunDirXY + vec2(0.0001));
+  vec3 sunV = normalize(vec3(sunN, 0.62));
+  float animRad = uAnimActive > 0.5 ? (uAnimPhase * 6.2831853) : 0.0;
+
+  float totalGlint = 0.0;
+  float hueAcc = 0.5;
+
+  // Layer 1: Primary sunlit crystal facets
+  float gridA = uLod == 0 ? max(16.0, uPixelGridRes) : 148.0;
+  vec2 cellA = floor(wrappedWorld * gridA);
+  if (uTile) cellA = mod(cellA, gridA);
+  uint hA0 = pcgHash(uint(cellA.x) * 374761393u + uint(cellA.y) * 668265263u + (uSeed + 4517u) * 2246822519u);
+  if (hashToFloat(hA0) > 0.64) {
+    float ang = hashToFloat(pcgHash(hA0 + 17u)) * 6.2831853;
+    float tilt = 0.14 + hashToFloat(pcgHash(hA0 + 37u)) * 0.68;
+    float cPhase = hashToFloat(pcgHash(hA0 + 61u)) * 6.2831853;
+    float prism = hashToFloat(pcgHash(hA0 + 89u));
+    vec3 facetN = normalize(vec3(cos(ang) * tilt, sin(ang) * tilt, 1.0));
+    vec2 driftH = uAnimActive > 0.5
+      ? vec2(cos(animRad + cPhase), sin(animRad + cPhase)) * 0.28
+      : vec2(0.0);
+    vec3 H = normalize(sunV + vec3(driftH, 1.0));
+    float spec = pow(max(0.0, dot(facetN, H)), 30.0);
+    totalGlint += spec * 1.15;
+    hueAcc = prism;
+  }
+
+  // Layer 2: Ultra-fine pinpoint diamond dust facets (Medium/High/Max LODs)
+  if (uLod != 0) {
+    const float gridB = 264.0;
+    vec2 cellB = floor(wrappedWorld * gridB);
+    if (uTile) cellB = mod(cellB, gridB);
+    uint hB0 = pcgHash(uint(cellB.x) * 668265263u + uint(cellB.y) * 374761393u + (uSeed + 5107u) * 2246822519u);
+    if (hashToFloat(hB0) > 0.68) {
+      float ang = hashToFloat(pcgHash(hB0 + 19u)) * 6.2831853;
+      float tilt = 0.12 + hashToFloat(pcgHash(hB0 + 43u)) * 0.74;
+      float cPhase = hashToFloat(pcgHash(hB0 + 73u)) * 6.2831853;
+      float prism = hashToFloat(pcgHash(hB0 + 97u));
+      vec3 facetN = normalize(vec3(cos(ang) * tilt, sin(ang) * tilt, 1.0));
+      vec2 driftH = uAnimActive > 0.5
+        ? vec2(cos(animRad * 2.0 + cPhase), sin(animRad * 2.0 + cPhase)) * 0.32
+        : vec2(0.0);
+      vec3 H = normalize(sunV + vec3(driftH, 1.0));
+      float spec = pow(max(0.0, dot(facetN, H)), 38.0);
+      if (spec > totalGlint * 0.5) hueAcc = prism;
+      totalGlint += spec * 0.95;
+    }
+  }
+
+  return vec2(clamp(totalGlint * coverMask, 0.0, 1.35), hueAcc);
+}
+
+// Full weather evaluator (called ONCE per pixel in each compositor shader!)
+WeatherField evalWeatherFull(vec2 wrappedWorld, DrySurface ds) {
+  WeatherField wf = evalWeatherHeightOnly(wrappedWorld, ds);
+  if (uWetness <= 0.002 && uRainPuddles <= 0.002 && uDewDrops <= 0.002 && uFrostSnow <= 0.002) {
+    return wf;
+  }
+
+  // Ice hairline stress cracks & cloudy internal frost on frozen puddles
+  if (wf.iceMask > 0.01) {
+    float iceCover = clamp(wf.iceMask / max(0.001, wf.puddleMask), 0.0, 1.0);
+    float crackRaw = uLod == 0 ? 0.0 : evalIceCracks(wrappedWorld);
+    float crackMask = smoothstep(0.22, 0.68, iceCover);
+    wf.iceCrack = crackRaw * crackMask * wf.iceMask;
+    wf.iceFrost = fbm2(wrappedWorld + vec2(0.53, 0.17), 14.0, 2, uTile, uSeed + 4999u) * wf.iceMask;
+  }
+
+  // Liquid raindrop ripples & gentle capillary breeze wavelets (zero when frozen)
+  float liquidFrac = clamp(1.0 - wf.iceMask, 0.0, 1.0);
+  if (wf.puddleMask > 0.005 && liquidFrac > 0.01 && uPuddleRipples > 0.005) {
+    vec4 rip = evalRainRipples(wrappedWorld);
+    float wavePhase = uAnimActive > 0.5 ? (uAnimPhase * 6.2831853) : 0.0;
+    float p1 = dot(wrappedWorld, vec2(18.0, 12.0)) * 6.2831853 + wavePhase;
+    float p2 = dot(wrappedWorld, vec2(-10.0, 22.0)) * 6.2831853 - wavePhase;
+    float w1 = sin(p1) * 0.08;
+    float w2 = cos(p2) * 0.06;
+    vec2 breezeGrad = (
+      vec2(18.0, 12.0) * cos(p1) * 0.0042 -
+      vec2(-10.0, 22.0) * sin(p2) * 0.0032
+    ) * uPuddleRipples;
+
+    wf.rippleGrad = (rip.xy + breezeGrad) * wf.puddleMask * liquidFrac;
+    wf.rippleGlint = rip.z * wf.puddleMask * liquidFrac;
+    float ripAmp = uLod == 0 ? 0.0 : 0.0065;
+    wf.rippleHeight = clamp(rip.w + (w1 + w2) * 0.25 * uPuddleRipples, -1.0, 1.0) * ripAmp * wf.puddleMask * liquidFrac;
+  }
+
+  // Morning dew beads on upper blades & leaves
+  if (uDewDrops > 0.002 && wf.puddleMask < 0.35) {
+    float upperCanopy = smoothstep(0.12, 0.42, ds.canopyLum) * smoothstep(0.25, 0.75, ds.canopyAlpha);
+    vec3 dew = evalDewBead(wrappedWorld, upperCanopy);
+    float dryOfPuddle = 1.0 - smoothstep(0.05, 0.35, wf.puddleMask);
+    wf.dewMask = dew.z * dryOfPuddle;
+    wf.dewGrad = dew.xy * dryOfPuddle;
+  }
+
+  // Dynamic micro-facet crystal glitter across snow, hoarfrost & frosted ice sheets
+  if (uFrostSnow > 0.002) {
+    float glitterCover = clamp(max(wf.frostMask, wf.iceMask * (0.35 + wf.iceFrost * 0.45)), 0.0, 1.0);
+    vec2 sp = evalDynamicSnowGlitter(wrappedWorld, glitterCover, uSunDirXY);
+    wf.frostSparkle = sp.x;
+    wf.sparkleHue = sp.y;
+  }
+
+  return wf;
+}
+`;
+
+// Shared Color Grading + Weather Shading (used by Std Color, Pixel Art, and Painterly Oil shaders)
+const GLSL_COMPOSITE_COLOR_BASE = /* glsl */ `
+uniform float uHueShift;
+uniform float uSaturation;
+uniform float uBrightness;
+uniform float uTipClamp;
+uniform float uMacroShade;
+uniform float uWindRad;
+uniform float uAnimCloudDrift;
 
 mat3 buildHueMat(float deg) {
   float rad = deg * 0.01745329252;
@@ -2766,7 +3311,6 @@ vec3 composeBasePixel(vec2 uv, mat3 hueMat, bool hasHue) {
     vec3 cRgb = clover.rgb / clover.a;
     float cLuma = dot(cRgb, vec3(0.299, 0.587, 0.114));
     vec3 gradedC = gradeFoliage(cRgb, hueMat, hasHue);
-    // Preserve crisp dark cast shadows from clovers, weeds & flowers identically to grass shadows!
     vec3 finalPlant = mix(cRgb, gradedC, smoothstep(0.025, 0.08, cLuma));
     col = mix(col, finalPlant, clamp(clover.a, 0.0, 1.0));
   }
@@ -2797,259 +3341,135 @@ vec3 applyMacroShade(vec3 col, vec2 uv) {
   return clamp(col, 0.0, 1.0);
 }
 
-// =========================================================================
-// REAL-TIME WEATHER & SURFACE PHYSICS (Wetness, Puddles, Ripples, Dew, Frost/Snow)
-// 100% tile-seamless across 32px–8K and shared across Color + Normal + Height + Rough + AO!
-// =========================================================================
-vec2 wrapWeatherUv(vec2 p) {
-  return uTile ? fract(p) : clamp(p, 0.0, 1.0);
-}
-
-struct WeatherField {
-  float puddleMask;   // 0..1 open standing water covering surface
-  float wetRim;       // 0..1 capillary dampness around puddles + global wetness
-  float waterDepth;   // 0..1 normalized water depth
-  float waterPlaneH;  // flat height level of standing water
-  float frostMask;    // 0..1 combined hoarfrost + snow blanket coverage
-  float snowBlanket;  // 0..1 deep snow blanket (smooths normals & raises height)
-  float frostSparkle; // 0..1 crystalline ice micro-glint
-  float dewMask;      // 0..1 morning dew droplet bead
-  vec2  dewGrad;      // micro-dome normal tilt for dew droplet
-  vec2  rippleGrad;   // radial raindrop ripple gradient on puddles
-  float rippleGlint;  // sunlit crest highlight on puddle ripples
-};
-
-// Tile-seamless periodic cellular raindrop ripples on standing water
-vec3 evalRainRipples(vec2 worldUv) {
-  if (uPuddleRipples <= 0.005) return vec3(0.0);
-  const float GRID = 9.0;
-  vec2 gp = worldUv * GRID;
-  vec2 baseCell = floor(gp);
-  vec2 grad = vec2(0.0);
-  float crest = 0.0;
-
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      vec2 cell = baseCell + vec2(float(dx), float(dy));
-      vec2 wCell = uTile ? mod(cell, GRID) : abs(cell);
-      uint cid = uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 5231u) * 2246822519u;
-      uint h0 = pcgHash(cid);
-      uint h1 = pcgHash(h0 + 19u);
-      uint h2 = pcgHash(h0 + 47u);
-      uint h3 = pcgHash(h0 + 83u);
-
-      // Only ~65% of cells hold an active raindrop ring for natural organic spacing
-      if (hashToFloat(h2) > 0.68) continue;
-
-      vec2 center = cell + vec2(0.18 + hashToFloat(h0) * 0.64, 0.18 + hashToFloat(h1) * 0.64);
-      vec2 delta = gp - center;
-      float d = length(delta);
-      float ringRad = 0.22 + hashToFloat(h3) * 0.58;
-      float lifeFade = 1.0;
-      float phaseShift = 0.0;
-      if (uAnimActive > 0.5 && uAnimRippleLoop > 0.005) {
-        float cycles = max(1.0, floor(0.5 + uAnimRippleLoop * 2.0));
-        float age = fract(hashToFloat(h3) + uAnimPhase * cycles);
-        ringRad = 0.12 + age * 0.72;
-        lifeFade = smoothstep(0.0, 0.14, age) * (1.0 - smoothstep(0.62, 1.0, age));
-        phaseShift = age * 12.5663706;
-      }
-      if (d > 0.002 && d < ringRad && lifeFade > 0.005) {
-        float normD = d / ringRad;
-        float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD) * lifeFade;
-        float phase = (d - ringRad * 0.35) * 28.0 - phaseShift;
-        float wave = cos(phase) * env;
-        vec2 radDir = delta / d;
-        grad += radDir * wave;
-        crest += max(0.0, sin(phase)) * env;
-      }
-    }
-  }
-  return vec3(grad * uPuddleRipples, clamp(crest * uPuddleRipples, 0.0, 1.0));
-}
-
-// Tile-seamless periodic morning dew droplets beaded on upper blades & leaves
-vec3 evalDewBead(vec2 worldUv, float canopyMask) {
-  if (uDewDrops <= 0.005 || canopyMask < 0.08) return vec3(0.0);
-  float grid = uLod == 0 ? max(16.0, uPixelGridRes) : (uLod == 1 ? 26.0 : 48.0);
-  vec2 gp = worldUv * grid;
-  vec2 cell = floor(gp);
-  vec2 wCell = uTile ? mod(cell, grid) : abs(cell);
-  uint h0 = pcgHash(uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 6199u) * 2246822519u);
-  uint h1 = pcgHash(h0 + 13u);
-  uint h2 = pcgHash(h0 + 37u);
-  uint h3 = pcgHash(h0 + 71u);
-
-  float spawnProb = uDewDrops * 0.58 * canopyMask;
-  if (hashToFloat(h2) > spawnProb) return vec3(0.0);
-
-  vec2 center = vec2(0.24 + hashToFloat(h0) * 0.52, 0.24 + hashToFloat(h1) * 0.52);
-  vec2 local = fract(gp) - center;
-  float rad = 0.14 + hashToFloat(h3) * 0.14;
-  float dist = length(local);
-  if (dist >= rad) return vec3(0.0);
-
-  float bead = 1.0 - smoothstep(rad * 0.55, rad, dist);
-  vec2 domeGrad = (local / max(rad, 0.001)) * bead;
-  return vec3(domeGrad, bead);
-}
-
-WeatherField evalWeatherField(vec2 uv, bool needDetails) {
-  WeatherField wf;
-  wf.puddleMask = 0.0;
-  wf.wetRim = uWetness;
-  wf.waterDepth = 0.0;
-  wf.waterPlaneH = 0.0;
-  wf.frostMask = 0.0;
-  wf.snowBlanket = 0.0;
-  wf.frostSparkle = 0.0;
-  wf.dewMask = 0.0;
-  wf.dewGrad = vec2(0.0);
-  wf.rippleGrad = vec2(0.0);
-  wf.rippleGlint = 0.0;
-
-  if (uWetness <= 0.002 && uRainPuddles <= 0.002 && uDewDrops <= 0.002 && uFrostSnow <= 0.002) {
-    return wf;
-  }
-
-  vec2 sUv = uLod == 0 ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes) : uv;
-  vec2 worldUv = uUvRect.xy + sUv * uUvRect.zw;
-  vec2 wrappedWorld = wrapWeatherUv(worldUv);
-
-  vec4 terr = texture(uTerrain, wrappedWorld);
-  vec4 grass = texture(uGrass, sUv);
-  vec4 plant = texture(uClover, sUv);
-
-  float grassLum = grass.a > 0.01 ? dot(grass.rgb / grass.a, vec3(0.299, 0.587, 0.114)) : 0.0;
-  float plantLum = plant.a > 0.01 ? dot(plant.rgb / plant.a, vec3(0.299, 0.587, 0.114)) : 0.0;
-  float canopyLum = max(grassLum * grass.a, plantLum * plant.a);
-  float canopyAlpha = max(grass.a, plant.a);
-
-  // 1. Rain Puddles pooled naturally in terrain hollows + seamless basin undulations
-  if (uRainPuddles > 0.002) {
-    float basinA = fbm2(wrappedWorld + vec2(0.19, 0.73), 4.0, 3, uTile, uSeed + 3109u);
-    float basinB = fbm2(wrappedWorld + vec2(0.61, 0.29), 10.0, 2, uTile, uSeed + 3313u);
-    float terrBlend = clamp(0.35 + uReliefAmt * 0.55, 0.35, 0.86);
-    float basinH = mix(basinA, terr.r, terrBlend) * 0.84 + basinB * 0.16;
-
-    float waterLevel = mix(0.16, 0.78, pow(uRainPuddles, 0.85));
-    float rawDepth = waterLevel - basinH;
-    float basePuddle = smoothstep(0.0, 0.032, rawDepth);
-    float capillary = smoothstep(-0.085, 0.02, rawDepth);
-
-    // Tall bright blade tips poke above shallow puddle margins for realism
-    float tipEmerge = smoothstep(0.24, 0.58, canopyLum) * smoothstep(0.16, 0.015, rawDepth);
-    wf.puddleMask = clamp(basePuddle * (1.0 - tipEmerge * 0.82), 0.0, 1.0);
-    wf.waterDepth = clamp(rawDepth / 0.24, 0.0, 1.0) * wf.puddleMask;
-    wf.wetRim = clamp(max(uWetness, capillary * (0.65 + uRainPuddles * 0.35)), 0.0, 1.0);
-    wf.waterPlaneH = clamp(mix(0.22, waterLevel * 0.52 + 0.14, clamp(0.25 + uReliefAmt * 0.75, 0.25, 1.0)), 0.12, 0.78);
-
-    if (needDetails && wf.puddleMask > 0.01 && uPuddleRipples > 0.005) {
-      vec3 rip = evalRainRipples(wrappedWorld);
-      wf.rippleGrad = rip.xy * wf.puddleMask;
-      wf.rippleGlint = rip.z * wf.puddleMask;
-    }
-  }
-
-  // 2. Morning Dew beads on upper sunlit blades & leaves (not inside puddles)
-  if (needDetails && uDewDrops > 0.002 && wf.puddleMask < 0.35) {
-    float upperCanopy = smoothstep(0.12, 0.42, canopyLum) * smoothstep(0.25, 0.75, canopyAlpha);
-    vec3 dew = evalDewBead(wrappedWorld, upperCanopy);
-    float dryOfPuddle = 1.0 - smoothstep(0.05, 0.35, wf.puddleMask);
-    wf.dewMask = dew.z * dryOfPuddle;
-    wf.dewGrad = dew.xy * dryOfPuddle;
-  }
-
-  // 3. Frost & Snow: Stage 1 hoarfrost rime on upper blade tips → Stage 2 sculpted snow blanket
-  if (uFrostSnow > 0.002) {
-    float drift = fbm2(wrappedWorld + vec2(0.43, 0.11), 5.0, 3, uTile, uSeed + 4127u);
-    float fineDrift = fbm2(wrappedWorld + vec2(0.11, 0.67), 16.0, 2, uTile, uSeed + 4339u);
-
-    // Hoarfrost crystals cling first to raised blade tips & high ridges
-    float tipCue = smoothstep(0.14, 0.56, canopyLum + (terr.r - 0.45) * 0.28 + (fineDrift - 0.5) * 0.24);
-    float rime = tipCue * smoothstep(0.0, 0.46, uFrostSnow) * (0.68 + drift * 0.32);
-
-    // Deeper snow blanket settles softly into turf & blankets meadow at >30%
-    float snowField = drift * 0.48 + terr.r * 0.24 + fineDrift * 0.16 + canopyLum * 0.26;
-    float blanketThresh = mix(1.06, -0.08, smoothstep(0.24, 1.0, uFrostSnow));
-    float blanket = smoothstep(blanketThresh - 0.12, blanketThresh + 0.12, snowField) * smoothstep(0.22, 0.85, uFrostSnow);
-
-    // Heavy snow softly freezes/dusts puddle edges too
-    float puddleSuppress = 1.0 - wf.puddleMask * (1.0 - smoothstep(0.55, 0.95, uFrostSnow));
-    wf.snowBlanket = clamp(blanket * puddleSuppress, 0.0, 1.0);
-    wf.frostMask = clamp(max(rime * 0.82 * puddleSuppress, wf.snowBlanket), 0.0, 1.0);
-
-    // Crystalline ice sparkle grid (tile-seamless)
-    float spGrid = uLod == 0 ? max(16.0, uPixelGridRes) : 220.0;
-    vec2 spCell = floor(wrappedWorld * spGrid);
-    if (uTile) spCell = mod(spCell, spGrid);
-    float spRand = randFrom(uint(spCell.x), uint(spCell.y), uSeed + 4517u);
-    wf.frostSparkle = smoothstep(0.91, 0.99, spRand) * wf.frostMask;
-  }
-
-  return wf;
-}
-
-vec3 applyWeatherToColor(vec3 col, vec2 uv, bool isLowLod) {
+vec3 applyWeatherToColor(vec3 col, vec2 sUv, bool isLowLod) {
   if (uWetness <= 0.002 && uRainPuddles <= 0.002 && uDewDrops <= 0.002 && uFrostSnow <= 0.002) {
     return col;
   }
 
-  WeatherField wf = evalWeatherField(uv, true);
-  vec2 sUv = isLowLod ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes) : uv;
-  vec2 worldUv = uUvRect.xy + sUv * uUvRect.zw;
-  vec2 wrappedWorld = wrapWeatherUv(worldUv);
+  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + sUv * uUvRect.zw);
+  DrySurface ds = evalDrySurface(sUv, wrappedWorld);
+  WeatherField wf = evalWeatherFull(wrappedWorld, ds);
 
-  // 1. Porous surface darkening & lush chroma deepening when wet
+  // 1. Porous surface darkening & lush chroma deepening when wet (transitions to cool icy glaze when freezing)
   if (wf.wetRim > 0.005) {
     float luma = dot(col, vec3(0.299, 0.587, 0.114));
-    vec3 saturated = mix(vec3(luma), col, 1.0 + wf.wetRim * 0.22);
-    float darken = 1.0 - wf.wetRim * 0.30;
-    col = saturated * darken;
+    vec3 saturated = mix(vec3(luma), col, 1.0 + wf.wetRim * 0.22 * (1.0 - wf.wetFreeze * 0.65));
+    float darken = 1.0 - wf.wetRim * mix(0.30, 0.14, wf.wetFreeze);
+    vec3 wetCol = saturated * darken;
+    col = mix(wetCol, wetCol * vec3(0.86, 0.94, 1.06) + vec3(0.05, 0.08, 0.11), wf.wetRim * wf.wetFreeze * 0.52);
   }
 
-  // 2. Rain Puddles: submerged absorption + crisp sky/cloud reflection + ripple glints
+  // 2. Rain Puddles & Frozen Ice
   if (wf.puddleMask > 0.005) {
-    // Darken submerged mud/blades through shallow tinted water
-    vec3 waterTint = vec3(0.06, 0.10, 0.09) * uBrightness;
-    vec3 submerged = mix(col * 0.54, waterTint, 0.32 + wf.waterDepth * 0.42);
-
-    // Reflected sky + cloud pattern distorted slightly by rain ripples
-    vec2 reflUv = wrapWeatherUv(wrappedWorld + wf.rippleGrad * 0.018);
-    float skyCloud = fbm2(reflUv + vec2(0.37, 0.19), 3.0, 2, uTile, uSeed + 503u);
-    vec3 skyBase = mix(vec3(0.32, 0.44, 0.54), vec3(0.68, 0.79, 0.88), skyCloud) * clamp(uBrightness * 0.95, 0.22, 1.35);
-    // Modulate sky reflection by cloud shade & hue warmth
-    skyBase *= 1.0 - uMacroShade * 0.35;
-
-    float reflStrength = clamp(0.38 + wf.waterDepth * 0.36, 0.25, 0.76);
-    vec3 puddleCol = mix(submerged, skyBase, reflStrength);
-
-    // Sunlit specular ring glints on concentric raindrop ripples
     vec2 sunN = normalize(uSunDirXY + vec2(0.0001));
-    float ripSpec = max(0.0, dot(wf.rippleGrad, sunN)) * 0.65 + wf.rippleGlint * 0.28;
-    puddleCol += vec3(0.85, 0.92, 0.96) * ripSpec * clamp(uBrightness, 0.3, 1.25) * 0.48;
+    float brightClamp = clamp(uBrightness, 0.24, 1.35);
+    float liquidFrac = clamp(1.0 - wf.iceMask, 0.0, 1.0);
+
+    vec3 underCol = col;
+    if (!isLowLod && liquidFrac > 0.02 && length(wf.rippleGrad) > 0.002) {
+      vec2 refractedUv = wrapWeatherUv(sUv + wf.rippleGrad * (0.0022 + wf.waterDepth * 0.0045));
+      vec3 gndRef = texture(uGround, refractedUv).rgb;
+      vec4 grRef = texture(uGrass, refractedUv);
+      vec3 rawRef = mix(gndRef, grRef.rgb / max(0.01, grRef.a), clamp(grRef.a, 0.0, 1.0));
+      float rLuma = dot(rawRef, vec3(0.299, 0.587, 0.114));
+      rawRef = mix(vec3(rLuma), rawRef, 1.22) * 0.70;
+      underCol = mix(col, rawRef, clamp(0.42 * wf.puddleMask * liquidFrac, 0.0, 0.42));
+    }
+
+    float opticalDepth = wf.waterDepth * 1.15 + 0.08;
+    vec3 beerTrans = exp(-vec3(2.85, 1.85, 2.25) * opticalDepth);
+    vec3 deepPondCol = vec3(0.024, 0.048, 0.044) * brightClamp * (1.0 - uMacroShade * 0.22);
+
+    float caustic = 0.0;
+    if (!isLowLod && liquidFrac > 0.02 && wf.waterDepth < 0.75) {
+      float cPhase = uAnimActive > 0.5 ? (uAnimPhase * 6.2831853) : 0.0;
+      float c1 = sin(dot(wrappedWorld, vec2(22.0, 14.0)) * 6.2831853 + cPhase + wf.rippleGrad.x * 4.0);
+      float c2 = sin(dot(wrappedWorld, vec2(-16.0, 26.0)) * 6.2831853 - cPhase + wf.rippleGrad.y * 4.0);
+      caustic = pow(clamp((c1 * c2) * 0.5 + 0.5, 0.0, 1.0), 4.0)
+        * (1.0 - smoothstep(0.18, 0.72, wf.waterDepth))
+        * (0.14 + uPuddleRipples * 0.20)
+        * (1.0 - uMacroShade * 0.55)
+        * liquidFrac;
+    }
+
+    vec3 submerged = mix(
+      deepPondCol,
+      underCol * (0.74 + caustic * 0.55) * beerTrans,
+      clamp(beerTrans.g * 0.92 + 0.06, 0.08, 0.96)
+    );
+
+    float meniscus = smoothstep(0.0, 0.14, wf.puddleMask) * (1.0 - smoothstep(0.14, 0.44, wf.puddleMask));
+    submerged *= (1.0 - meniscus * 0.28 * liquidFrac);
+
+    vec2 reflUv = wrapWeatherUv(wrappedWorld + wf.rippleGrad * 0.024);
+    float cloudA = fbm2(reflUv + vec2(0.37, 0.19), 3.0, 3, uTile, uSeed + 503u);
+    float cloudB = fbm2(reflUv + vec2(0.71, 0.53), 6.0, 2, uTile, uSeed + 719u);
+    float skyCloud = clamp(cloudA * 0.68 + cloudB * 0.32, 0.0, 1.0);
+    float sunSlope = clamp(dot(wf.rippleGrad, sunN) * 0.85 + 0.32, 0.0, 1.0);
+
+    vec3 skyZenith = vec3(0.24, 0.38, 0.52);
+    vec3 skyCloudCol = vec3(0.74, 0.82, 0.88);
+    vec3 skySunHorizon = vec3(0.95, 0.89, 0.76);
+    vec3 skyRefl = mix(skyZenith, skyCloudCol, smoothstep(0.28, 0.76, skyCloud));
+    skyRefl = mix(skyRefl, skySunHorizon, sunSlope * 0.28 * (1.0 - uMacroShade * 0.45));
+    skyRefl *= clamp(brightClamp * 0.94, 0.22, 1.32) * (1.0 - uMacroShade * 0.34);
+
+    float rippleTilt = clamp(length(wf.rippleGrad) * 0.38, 0.0, 0.28);
+    float reflStrength = clamp(0.20 + smoothstep(0.0, 0.68, wf.waterDepth) * 0.44 + rippleTilt, 0.18, 0.72);
+    vec3 puddleCol = mix(submerged, skyRefl, reflStrength);
+
+    float sunAlign = max(0.0, dot(wf.rippleGrad, sunN));
+    float broadSheen = sunAlign * 0.42 + wf.rippleGlint * 0.20;
+    float sharpSparkle = pow(clamp(sunAlign * 1.45, 0.0, 1.0), 4.0) * 0.75 + pow(wf.rippleGlint, 2.2) * 0.35;
+    vec3 glintCol = mix(vec3(0.84, 0.92, 0.98), vec3(1.0, 0.96, 0.86), 0.55);
+    puddleCol += glintCol * (broadSheen * 0.36 + sharpSparkle * 0.52) * clamp(uBrightness, 0.28, 1.25) * (1.0 - uMacroShade * 0.45) * liquidFrac;
+    puddleCol += vec3(0.78, 0.86, 0.92) * meniscus * 0.055 * brightClamp * liquidFrac;
+
+    if (wf.iceMask > 0.005) {
+      vec3 iceDeepTint = vec3(0.22, 0.38, 0.48) * brightClamp * (1.0 - uMacroShade * 0.25);
+      vec3 iceMilky = vec3(0.66, 0.78, 0.87) * brightClamp * (1.0 - uMacroShade * 0.22);
+      vec3 iceSkyRefl = mix(vec3(0.46, 0.62, 0.76), vec3(0.84, 0.91, 0.96), smoothstep(0.25, 0.78, skyCloud))
+        * clamp(brightClamp * 0.92, 0.26, 1.25) * (1.0 - uMacroShade * 0.30);
+
+      float iceOpacity = clamp(0.32 + wf.iceMask * 0.30 + wf.iceFrost * 0.28 + (1.0 - wf.waterDepth) * 0.14, 0.28, 0.88);
+      vec3 iceBody = mix(submerged * vec3(0.72, 0.86, 0.98) + iceDeepTint * 0.28, iceMilky, clamp(iceOpacity * 0.72, 0.22, 0.80));
+      vec3 iceCol = mix(iceBody, iceSkyRefl, clamp(0.26 + (1.0 - wf.iceFrost) * 0.26, 0.18, 0.52));
+
+      iceCol += vec3(0.84, 0.93, 1.0) * wf.iceCrack * 0.44 * clamp(uBrightness, 0.35, 1.25) * (1.0 - uMacroShade * 0.30);
+      iceCol = mix(iceCol, vec3(0.86, 0.92, 0.97) * clamp(uBrightness, 0.38, 1.18), meniscus * 0.52 * wf.iceMask);
+
+      vec3 iceSparkCol = mix(vec3(0.80, 0.93, 1.0), vec3(1.0, 0.98, 0.94), wf.sparkleHue);
+      iceCol += iceSparkCol * wf.frostSparkle * 0.34 * wf.iceMask * clamp(uBrightness, 0.35, 1.28) * (1.0 - uMacroShade * 0.50);
+
+      puddleCol = mix(puddleCol, iceCol, wf.iceMask);
+    }
 
     col = mix(col, puddleCol, wf.puddleMask);
   }
 
-  // 3. Morning Dew glistening micro-droplets
+  // 3. Morning Dew micro-droplets (freeze into crisp frost pearls under Frost & Snow)
   if (wf.dewMask > 0.01) {
     vec2 sunN = normalize(uSunDirXY + vec2(0.0001));
     float spec = pow(clamp(dot(normalize(wf.dewGrad + vec2(0.0001)), sunN) * 0.5 + 0.5, 0.0, 1.0), 4.0);
-    vec3 dewCol = mix(col * 0.88 + vec3(0.10, 0.15, 0.16), vec3(0.95, 0.99, 1.0), 0.35 + spec * 0.65);
+    vec3 liquidDewCol = mix(col * 0.88 + vec3(0.10, 0.15, 0.16), vec3(0.95, 0.99, 1.0), 0.35 + spec * 0.65);
+    vec3 frozenDewCol = mix(vec3(0.76, 0.87, 0.96), vec3(0.98, 1.0, 1.0), 0.45 + spec * 0.55) * clamp(uBrightness, 0.40, 1.20);
+    vec3 dewCol = mix(liquidDewCol, frozenDewCol, wf.wetFreeze);
     col = mix(col, dewCol, wf.dewMask * (0.55 + spec * 0.45));
   }
 
-  // 4. Frost & Snow accumulation (cool blue shadows + crisp sunlit snow crests + ice sparkle)
+  // 4. Frost & Snow accumulation + dynamic micro-facet diamond glitter
   if (wf.frostMask > 0.005) {
     vec4 terr = texture(uTerrain, wrappedWorld);
     vec2 terrN = terr.gb * 2.0 - 1.0;
     float sunCatch = clamp(dot(terrN, normalize(uSunDirXY + vec2(0.0001))) * 0.65 + 0.55, 0.0, 1.0);
     float shadeLight = clamp(sunCatch * (1.0 - uMacroShade * 0.35), 0.0, 1.0);
-    vec3 shadowSnow = vec3(0.66, 0.76, 0.88) * clamp(uBrightness, 0.35, 1.25);
+    vec3 shadowSnow = vec3(0.64, 0.75, 0.88) * clamp(uBrightness, 0.35, 1.25);
     vec3 litSnow = vec3(0.94, 0.97, 0.99) * clamp(uBrightness, 0.40, 1.18);
     vec3 snowCol = mix(shadowSnow, litSnow, shadeLight);
-    snowCol += vec3(0.18, 0.22, 0.25) * wf.frostSparkle;
+
+    vec3 prismTint = mix(vec3(0.76, 0.92, 1.0), vec3(1.0, 0.97, 0.90), wf.sparkleHue);
+    float glintBoost = (0.35 + 0.65 * shadeLight) * clamp(uBrightness, 0.35, 1.30);
+    snowCol += prismTint * wf.frostSparkle * 0.56 * glintBoost;
 
     float blendAmt = clamp(wf.frostMask * mix(0.76, 0.97, wf.snowBlanket), 0.0, 0.98);
     col = mix(col, snowCol, blendAmt);
@@ -3057,6 +3477,58 @@ vec3 applyWeatherToColor(vec3 col, vec2 uv, bool isLowLod) {
 
   return clamp(col, 0.0, 1.0);
 }
+`;
+
+// -------------------------------------------------------------------------
+// PASS 5A: HIGH / MAX COLOR COMPOSITOR (Startup default — tiny & <5ms compile!)
+// -------------------------------------------------------------------------
+const COMPOSITE_COLOR_STD_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+${GLSL_COMPOSITE_COMMON_UNIFORMS}
+${GLSL_NOISE_LIB}
+${GLSL_COMPOSITE_WEATHER_LIB}
+${GLSL_COMPOSITE_COLOR_BASE}
+${GLSL_COMPOSITE_SEAM_HELPER}
+
+void main() {
+  float g = float(max(1, uTileGrid));
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  bool hasHue = abs(uHueShift) >= 0.01;
+  mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
+
+  vec3 col = applyMacroShade(composeBasePixel(uv, hueMat, hasHue), uv);
+  col = applyWeatherToColor(col, uv, false);
+  col = applyTileSeamOverlay(col, vUv);
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+`;
+
+// -------------------------------------------------------------------------
+// PASS 5B: LOW LOD PIXEL ART COMPOSITOR (Lazily compiled on first Low LOD use)
+// -------------------------------------------------------------------------
+const COMPOSITE_COLOR_PIXEL_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+${GLSL_COMPOSITE_COMMON_UNIFORMS}
+uniform int uPixelPaletteStyle;
+uniform float uPixelColors;
+uniform float uPixelHueRamp;
+uniform int uPixelDitherPattern;
+uniform float uPixelDitherAmt;
+uniform float uPixelOutline;
+uniform float uPixelContrast;
+
+${GLSL_NOISE_LIB}
+${GLSL_COMPOSITE_WEATHER_LIB}
+${GLSL_COMPOSITE_COLOR_BASE}
+${GLSL_COMPOSITE_SEAM_HELPER}
 
 float bayer4x4(ivec2 p) {
   int x = p.x & 3;
@@ -3094,10 +3566,7 @@ float evalDither(ivec2 px, int pattern) {
 }
 
 vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
-  // Style 0: Natural (preserve true grass/soil hues)
   if (style == 0) return c;
-
-  // Style 1: 16-Bit RPG (lush SNES/GBA emerald-olive meadow with cool teal shadows & warm golden tips)
   if (style == 1) {
     vec3 rpgDark  = vec3(0.07, 0.16, 0.14);
     vec3 rpgMid   = vec3(0.18, 0.44, 0.18);
@@ -3105,12 +3574,9 @@ vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
     vec3 ramp = lum < 0.5
       ? mix(rpgDark, rpgMid, lum * 2.0)
       : mix(rpgMid, rpgLight, (lum - 0.5) * 2.0);
-    // Preserve warm dirt / bright wildflower accents while harmonizing foliage
     float greenness = clamp((c.g - max(c.r, c.b)) * 4.5 + 0.55, 0.25, 1.0);
     return mix(c, ramp, greenness * 0.62);
   }
-
-  // Style 2: Game Boy (classic 4-tone olive-jade handheld palette, tinted gently by user Hue Shift)
   if (style == 2) {
     vec3 gb0 = vec3(0.06, 0.22, 0.06);
     vec3 gb1 = vec3(0.19, 0.38, 0.19);
@@ -3121,8 +3587,6 @@ vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
       : (lum < 0.68 ? mix(gb1, gb2, (lum - 0.33) / 0.35) : mix(gb2, gb3, (lum - 0.68) / 0.32));
     return clamp(rotateHueRGB(outGb, uHueShift * 0.65), 0.0, 1.0);
   }
-
-  // Style 3: PICO-8 Vivid (high-character indie fantasy teal-green + deep blue shadow)
   if (style == 3) {
     vec3 p0 = vec3(0.11, 0.17, 0.32);
     vec3 p1 = vec3(0.00, 0.53, 0.32);
@@ -3134,8 +3598,6 @@ vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
     float greenness = clamp((c.g - c.r * 0.8) * 3.2 + 0.45, 0.2, 1.0);
     return mix(c, ramp, greenness * 0.72);
   }
-
-  // Style 4: Autumn Retro (warm olive, golden wheat, russet shadow)
   vec3 a0 = vec3(0.16, 0.12, 0.08);
   vec3 a1 = vec3(0.42, 0.38, 0.12);
   vec3 a2 = vec3(0.76, 0.58, 0.18);
@@ -3146,7 +3608,12 @@ vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
   return mix(c, ramp, 0.68);
 }
 
-vec3 processPixelArt(vec2 uv, mat3 hueMat, bool hasHue) {
+void main() {
+  float g = float(max(1, uTileGrid));
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  bool hasHue = abs(uHueShift) >= 0.01;
+  mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
+
   float grid = max(16.0, uPixelGridRes);
   vec2 cellF = floor(uv * grid);
   ivec2 cellI = ivec2(cellF);
@@ -3155,7 +3622,6 @@ vec3 processPixelArt(vec2 uv, mat3 hueMat, bool hasHue) {
 
   vec3 col = composeBasePixel(snapUv, hueMat, hasHue);
 
-  // Sel-out Tuft Outline: darken shadow-edge pixels adjacent to brighter sunlit tuft pixels
   if (uPixelOutline > 0.01) {
     float cLum = dot(col, vec3(0.299, 0.587, 0.114));
     vec2 uvU = uTile ? fract(snapUv + vec2(0.0, stepUv)) : clamp(snapUv + vec2(0.0, stepUv), 0.0, 1.0);
@@ -3177,13 +3643,11 @@ vec3 processPixelArt(vec2 uv, mat3 hueMat, bool hasHue) {
   col = applyMacroShade(col, snapUv);
   col = applyWeatherToColor(col, snapUv, true);
 
-  // Pixel Contrast S-curve
   if (uPixelContrast > 0.01) {
     float ctr = 1.0 + uPixelContrast * 0.72;
     col = clamp((col - 0.34) * ctr + 0.34, 0.0, 1.0);
   }
 
-  // Ordered dithering before palette quantization
   float steps = max(2.0, uPixelColors - 1.0);
   float dither = 0.0;
   if (uPixelDitherPattern > 0 && uPixelDitherAmt > 0.01) {
@@ -3193,30 +3657,50 @@ vec3 processPixelArt(vec2 uv, mat3 hueMat, bool hasHue) {
   float lum = clamp(dot(col, vec3(0.299, 0.587, 0.114)) + dither, 0.0, 1.0);
   float qLum = floor(lum * steps + 0.5) / steps;
 
-  // Classic Pixel Art Hue-Shift Ramp: dark shades shift cool (teal/indigo), bright tips shift warm (sunlit yellow)
   vec3 shifted = col;
   if (uPixelHueRamp > 0.01) {
     float shiftDeg = (0.45 - qLum) * 38.0 * uPixelHueRamp;
     shifted = rotateHueRGB(shifted, shiftDeg);
-    // Boost saturation gently in mid-highlights for lively pixel-art clarity
     float sLum = dot(shifted, vec3(0.299, 0.587, 0.114));
     shifted = mix(vec3(sLum), shifted, 1.0 + uPixelHueRamp * 0.22);
   }
 
-  // Apply quantized value step + per-channel palette snapping
   float baseLum = max(0.015, dot(shifted, vec3(0.299, 0.587, 0.114)));
   vec3 quantized = shifted * (qLum / baseLum);
   quantized = floor(clamp(quantized, 0.0, 1.0) * (steps + 1.0) + 0.5) / (steps + 1.0);
 
-  // Palette style harmonization
   vec3 styled = applyPixelPaletteStyle(quantized, qLum, uPixelPaletteStyle);
-
-  // Final crisp palette snap so unique colors stay cleanly bounded
   float finalSteps = max(3.0, uPixelColors);
   styled = floor(clamp(styled, 0.0, 1.0) * finalSteps + 0.5) / finalSteps;
 
-  return clamp(styled, 0.0, 1.0);
+  styled = applyTileSeamOverlay(clamp(styled, 0.0, 1.0), vUv);
+  outColor = vec4(clamp(styled, 0.0, 1.0), 1.0);
 }
+`;
+
+// -------------------------------------------------------------------------
+// PASS 5C: MEDIUM LOD PAINTERLY OIL COMPOSITOR (Lazily compiled on first Medium LOD use)
+// -------------------------------------------------------------------------
+const COMPOSITE_COLOR_OIL_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+${GLSL_COMPOSITE_COMMON_UNIFORMS}
+uniform int uOilBrushType;
+uniform int uOilPaintStyle;
+uniform float uOilBrushScale;
+uniform float uOilBlend;
+uniform float uOilWetness;
+uniform float uOilSmudge;
+uniform float uOilImpasto;
+uniform float uOilToneSteps;
+
+${GLSL_NOISE_LIB}
+${GLSL_COMPOSITE_WEATHER_LIB}
+${GLSL_COMPOSITE_COLOR_BASE}
+${GLSL_COMPOSITE_SEAM_HELPER}
 
 vec3 sampleOilUv(vec2 uv, vec2 offset, mat3 hueMat, bool hasHue) {
   vec2 p = uv + offset;
@@ -3224,19 +3708,22 @@ vec3 sampleOilUv(vec2 uv, vec2 offset, mat3 hueMat, bool hasHue) {
   return composeBasePixel(p, hueMat, hasHue);
 }
 
-vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
+void main() {
+  float g = float(max(1, uTileGrid));
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  bool hasHue = abs(uHueShift) >= 0.01;
+  mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
+
   vec3 raw = composeBasePixel(uv, hueMat, hasHue);
   float texel = 1.0 / max(256.0, uWorkRes);
   float sizeScale = clamp(0.72 + uOilBrushScale * 0.42, 0.75, 2.45);
   float baseUnit = texel * max(1.0, uWorkRes / 380.0) * sizeScale;
 
-  // Style modifiers (0: Classic Oil, 1: Wet-on-Wet, 2: Impressionist, 3: Ghibli, 4: Heavy Impasto)
   float effWet = clamp(uOilWetness + (uOilPaintStyle == 1 ? 0.42 : (uOilPaintStyle == 4 ? 0.12 : 0.0)), 0.0, 1.35);
   float effSmudge = clamp(uOilSmudge + (uOilPaintStyle == 1 ? 0.25 : 0.0), 0.0, 1.25);
   float effBlend = clamp(uOilBlend + (uOilPaintStyle == 3 ? 0.14 : (uOilPaintStyle == 1 ? 0.10 : 0.0)), 0.0, 1.0);
   float effImpasto = clamp(uOilImpasto + (uOilPaintStyle == 4 ? 0.48 : (uOilPaintStyle == 1 ? 0.16 : 0.0)), 0.0, 1.45);
 
-  // 1. Local structure tensor gradient for flow-aligned brushwork (no boxy filter artifacts!)
   float gradRad = baseUnit * 0.92;
   vec3 cL  = sampleOilUv(uv, vec2(-gradRad, 0.0), hueMat, hasHue);
   vec3 cR  = sampleOilUv(uv, vec2( gradRad, 0.0), hueMat, hasHue);
@@ -3255,11 +3742,9 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
   vec2 tang = gMag > 0.012 ? normalize(vec2(-gy, gx)) : fallbackDir;
   vec2 norm = vec2(-tang.y, tang.x);
 
-  // Brush-type anisotropy ratio (elongated along stroke vs round dabs)
   float aniso = uOilBrushType == 1 ? 1.08 : (uOilBrushType == 2 ? 1.85 : (uOilBrushType == 3 ? 1.75 : (uOilBrushType == 4 ? 1.35 : 1.55)));
   vec2 worldUv = uUvRect.xy + uv * uUvRect.zw;
 
-  // 2. Flow-aligned wet paint smudge (directional multi-tap pigment drag)
   vec3 smudged = raw;
   if (effSmudge > 0.01) {
     float swirl = (fbm2(worldUv + vec2(0.23, 0.71), 6.0, 2, uTile, uSeed + 613u) - 0.5) * 1.4;
@@ -3277,7 +3762,6 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
     smudged = mix(raw, dragMix, clamp(effSmudge * 0.92, 0.0, 0.94));
   }
 
-  // 3. Structure-oriented anisotropic Kuwahara painterly blend (soft-weighted for creamy oil paint!)
   vec3 col = smudged;
   if (effBlend > 0.01) {
     float kRad = baseUnit * (0.65 + effBlend * 1.35);
@@ -3311,7 +3795,6 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
     float sig2 = v2.r + v2.g + v2.b + 1e-4;
     float sig3 = v3.r + v3.g + v3.b + 1e-4;
 
-    // Sharpness: Palette Knife & Gouache keep crisper planes; Wet Paint softens into creamy transitions
     float sharp = mix(14.0, 4.5, clamp(effWet * 0.75, 0.0, 1.0));
     if (uOilBrushType == 2 || uOilBrushType == 4) sharp *= 1.65;
 
@@ -3325,19 +3808,16 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
     col = mix(smudged, kuwahara, clamp(effBlend * 0.94, 0.0, 0.96));
   }
 
-  // Wet-on-wet luminous halo bleed (soft chromatic pooling at high wetness)
   if (effWet > 0.05) {
     vec3 softPool = (cL + cR + cD + cU) * 0.25;
     float wetMix = clamp(effWet * 0.22, 0.0, 0.30);
     col = mix(col, max(col * 0.92, softPool), wetMix);
-    // Wet oil deepens chroma slightly
     float wLum = dot(col, vec3(0.299, 0.587, 0.114));
     col = mix(vec3(wLum), col, 1.0 + effWet * 0.15);
   }
 
   col = applyMacroShade(col, uv);
 
-  // 4. Stylized shading + Paint Style color artistry
   float lum = dot(col, vec3(0.299, 0.587, 0.114));
   float effTone = clamp(uOilToneSteps + (uOilPaintStyle == 3 ? 0.32 : (uOilBrushType == 4 ? 0.16 : 0.0)), 0.0, 1.0);
   if (effTone > 0.01) {
@@ -3355,10 +3835,8 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
   }
 
   if (uOilPaintStyle == 1) {
-    // Wet-on-Wet: lush dark glossy shadow depth + saturated buttery midtones
     col = clamp((col - 0.36) * 1.08 + 0.36, 0.0, 1.0);
   } else if (uOilPaintStyle == 2) {
-    // Impressionist: Monet complementary sky-blue shadows + sunlit lemon warmth + airy brightness
     float impHi = smoothstep(0.38, 0.85, lum);
     float impLo = 1.0 - smoothstep(0.05, 0.42, lum);
     float dabNoise = fbm2(worldUv + vec2(0.41, 0.13), 18.0, 2, uTile, uSeed + 809u) - 0.5;
@@ -3368,37 +3846,30 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
     float iLum = dot(col, vec3(0.299, 0.587, 0.114));
     col = mix(vec3(iLum), col, 1.18);
   } else if (uOilPaintStyle == 3) {
-    // Ghibli Gouache: luminous emerald/viridian harmony + dreamy teal-blue shadow wash
     float ghLo = clamp(1.0 - lum * 2.2, 0.0, 1.0);
     float ghHi = clamp((lum - 0.46) * 2.0, 0.0, 1.0);
     col = mix(col, vec3(col.r * 0.88, col.g * 1.08, col.b * 0.96), 0.38);
     col += vec3(-0.02, 0.024, 0.055) * ghLo;
     col += vec3(0.055, 0.048, -0.016) * ghHi;
   } else if (uOilPaintStyle == 4) {
-    // Heavy Impasto: sculpted dramatic chiaroscuro contrast
     col = clamp((col - 0.38) * 1.16 + 0.38, 0.0, 1.0);
   }
 
-  // 5. Sculpted Impasto Paint Ridges + Wet Oil Specular Glint (zero canvas weave!)
   if (effImpasto > 0.01 || effWet > 0.05) {
     vec2 sunN = normalize(uSunDirXY + vec2(0.0001));
     float dirGrad = gx * sunN.x + gy * sunN.y;
-
-    // Fine directional bristle micro-grooves sculpted along the brush tangent (tile-seamless integer freq!)
     float brushFreq = uOilBrushType == 2 ? 28.0 : (uOilBrushType == 3 ? 64.0 : 44.0);
-    float grooveA = fbm2(worldUv * vec2(1.0, 1.0) + tang * 0.008, brushFreq, 2, uTile, uSeed + 997u);
-    float grooveB = fbm2(worldUv * vec2(1.0, 1.0) - tang * 0.008, brushFreq, 2, uTile, uSeed + 997u);
+    float grooveA = fbm2(worldUv + tang * 0.008, brushFreq, 2, uTile, uSeed + 997u);
+    float grooveB = fbm2(worldUv - tang * 0.008, brushFreq, 2, uTile, uSeed + 997u);
     float bristleRelief = (grooveA - grooveB) * (uOilBrushType == 1 ? 0.45 : (uOilBrushType == 4 ? 0.30 : 1.0));
 
     float ridge = clamp(dirGrad * 3.4 + bristleRelief * 1.6, -0.48, 0.48);
     if (effImpasto > 0.01) {
-      // Sunlit paint crest + dark paint valley
       float crest = max(0.0, ridge);
       float valley = max(0.0, -ridge);
       col *= 1.0 + crest * effImpasto * 0.62 - valley * effImpasto * 0.46;
     }
 
-    // Glossy wet oil specular highlight catching the sun along thick raised paint edges
     if (effWet > 0.04) {
       float specSlope = max(0.0, dirGrad * 4.5 + bristleRelief * 1.4);
       float specPow = mix(3.2, 2.0, clamp(effWet, 0.0, 1.0));
@@ -3408,117 +3879,104 @@ vec3 processPainterlyOil(vec2 uv, mat3 hueMat, bool hasHue) {
   }
 
   col = applyWeatherToColor(col, uv, false);
-  return clamp(col, 0.0, 1.0);
+  col = applyTileSeamOverlay(clamp(col, 0.0, 1.0), vUv);
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+`;
+
+// -------------------------------------------------------------------------
+// PASS 5D: PBR MATERIAL MAP COMPOSITOR (Normal / Height / Roughness / AO)
+// Single-site evalWeatherFull + lightweight loop-rolled height-only neighbors
+// -------------------------------------------------------------------------
+const COMPOSITE_PBR_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+${GLSL_COMPOSITE_COMMON_UNIFORMS}
+uniform int uMapChannel; // 1 = Normal, 2 = Height, 3 = Roughness, 4 = AO
+uniform float uRootAO;
+uniform float uTipSpecular;
+uniform float uSoilMoisture;
+uniform float uOilWetness;
+uniform float uOilImpasto;
+
+${GLSL_NOISE_LIB}
+${GLSL_COMPOSITE_WEATHER_LIB}
+${GLSL_COMPOSITE_SEAM_HELPER}
+
+float evalHeightFromWeather(DrySurface ds, WeatherField wf, bool includeDetails) {
+  float h = ds.dryGroundH + ds.gndMicro + ds.canopyH;
+  if (uRainPuddles > 0.002) {
+    float waterH = wf.waterPlaneH
+      + (includeDetails ? wf.rippleHeight : 0.0)
+      - (includeDetails ? wf.iceCrack * 0.0035 * wf.iceMask : 0.0);
+    h = mix(wf.solidSurfaceH, waterH, wf.puddleMask);
+  }
+  if (wf.frostMask > 0.005) {
+    h = clamp(h + wf.frostMask * 0.035 + wf.snowBlanket * 0.14, 0.0, 1.0);
+  }
+  return clamp(h, 0.0, 1.0);
 }
 
-// =========================================================================
-// PBR MATERIAL MAP SYNTHESIS (Normal / Height / Roughness / AO)
-// 100% tile-seamless across 1K-8K and all 4 LOD tiers!
-// =========================================================================
-vec2 wrapPbrUv(vec2 p) {
-  return uTile ? fract(p) : clamp(p, 0.0, 1.0);
-}
-
-float evalSurfaceHeight(vec2 uv) {
+float evalSurfaceHeightBase(vec2 uv) {
   vec2 sUv = uv;
   if (uLod == 0) {
     float grid = max(16.0, uPixelGridRes);
     sUv = (floor(uv * grid) + 0.5) / grid;
   }
-  vec2 worldUv = uUvRect.xy + sUv * uUvRect.zw;
-  vec4 terr = texture(uTerrain, wrapPbrUv(worldUv));
-  vec3 gnd = texture(uGround, sUv).rgb;
-  vec4 grass = texture(uGrass, sUv);
-  vec4 plant = texture(uClover, sUv);
-
-  float gndMicro = dot(gnd, vec3(0.299, 0.587, 0.114));
-  float baseH = mix(0.22, terr.r * 0.52 + 0.08, clamp(0.25 + uReliefAmt * 0.75, 0.25, 1.0)) + gndMicro * 0.10;
-
-  float h = baseH;
-  if (grass.a > 0.01) {
-    vec3 gRgb = grass.rgb / grass.a;
-    float gLum = dot(gRgb, vec3(0.299, 0.587, 0.114));
-    // Cast grass shadows stay at ground height; sunlit upper blades rise smoothly in height!
-    float isBlade = smoothstep(0.04, 0.14, gLum);
-    float bladeElev = baseH + (0.14 + smoothstep(0.06, 0.62, gLum) * 0.42) * isBlade;
-    h = mix(h, bladeElev, clamp(grass.a * isBlade, 0.0, 1.0));
-  }
-
-  if (plant.a > 0.01) {
-    vec3 pRgb = plant.rgb / plant.a;
-    float pLum = dot(pRgb, vec3(0.299, 0.587, 0.114));
-    float isPlant = smoothstep(0.05, 0.16, pLum);
-    float plantElev = max(h, baseH + 0.30 + smoothstep(0.10, 0.78, pLum) * 0.32);
-    h = mix(h, plantElev, clamp(plant.a * isPlant, 0.0, 1.0));
-  }
-
-  // Apply physical Weather & Surface modifications to Height map
+  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + sUv * uUvRect.zw);
+  DrySurface ds = evalDrySurface(sUv, wrappedWorld);
+  float h = ds.dryGroundH + ds.gndMicro + ds.canopyH;
   if (uRainPuddles > 0.002 || uFrostSnow > 0.002) {
-    WeatherField wf = evalWeatherField(sUv, false);
-    if (wf.puddleMask > 0.005) {
-      h = mix(h, max(h, wf.waterPlaneH), wf.puddleMask);
-    }
-    if (wf.frostMask > 0.005) {
-      h = clamp(h + wf.frostMask * 0.035 + wf.snowBlanket * 0.14, 0.0, 1.0);
-    }
+    WeatherField wf = evalWeatherHeightOnly(wrappedWorld, ds);
+    h = evalHeightFromWeather(ds, wf, false);
   }
-
   return clamp(h, 0.0, 1.0);
 }
 
-vec3 evalNormalMap(vec2 uv) {
-  float stepUv = uLod == 0
-    ? (1.0 / max(16.0, uPixelGridRes))
-    : (1.0 / max(256.0, uWorkRes)) * (uLod == 1 ? 1.85 : 1.15);
-
-  float hTL = evalSurfaceHeight(wrapPbrUv(uv + vec2(-stepUv,  stepUv)));
-  float hT  = evalSurfaceHeight(wrapPbrUv(uv + vec2( 0.0,     stepUv)));
-  float hTR = evalSurfaceHeight(wrapPbrUv(uv + vec2( stepUv,  stepUv)));
-  float hL  = evalSurfaceHeight(wrapPbrUv(uv + vec2(-stepUv,  0.0)));
-  float hR  = evalSurfaceHeight(wrapPbrUv(uv + vec2( stepUv,  0.0)));
-  float hBL = evalSurfaceHeight(wrapPbrUv(uv + vec2(-stepUv, -stepUv)));
-  float hB  = evalSurfaceHeight(wrapPbrUv(uv + vec2( 0.0,    -stepUv)));
-  float hBR = evalSurfaceHeight(wrapPbrUv(uv + vec2( stepUv, -stepUv)));
-
-  // Sobel tangent-space gradient
-  float dx = (hTR + 2.0 * hR + hBR) - (hTL + 2.0 * hL + hBL);
-  float dy = (hTL + 2.0 * hT + hTR) - (hBL + 2.0 * hB + hBR);
+vec3 evalNormalMap(vec2 uv, WeatherField wf, vec4 cardH) {
+  // 4-tap central-difference gradient scaled to match Sobel tangent-space strength
+  float dx = (cardH.y - cardH.x) * 4.0;
+  float dy = (cardH.z - cardH.w) * 4.0;
 
   float microStrength = uLod == 0 ? 1.55 : (uLod == 1 ? (1.45 + uOilImpasto * 1.1) : 2.35);
   vec2 worldUv = uUvRect.xy + uv * uUvRect.zw;
-  vec4 terr = texture(uTerrain, wrapPbrUv(worldUv));
+  vec4 terr = texture(uTerrain, wrapWeatherUv(worldUv));
   vec2 terrN = (terr.gb * 2.0 - 1.0) * (0.45 + uReliefAmt * 0.75);
 
   vec3 n = normalize(vec3(-dx * microStrength + terrN.x * 0.65, -dy * microStrength + terrN.y * 0.65, 1.0));
 
-  // Weather Normal response: flat water + ripples, soft snowdrifts, micro dew domes
   if (uRainPuddles > 0.002 || uFrostSnow > 0.002 || uDewDrops > 0.002) {
-    WeatherField wf = evalWeatherField(uv, true);
-    if (wf.snowBlanket > 0.01) {
-      vec3 driftN = normalize(vec3(terrN.x * 0.48 - dx * 0.55, terrN.y * 0.48 - dy * 0.55, 1.0));
-      n = normalize(mix(n, driftN, wf.snowBlanket * 0.78));
-    }
     if (wf.dewMask > 0.01) {
       vec3 dewN = normalize(vec3(wf.dewGrad * 0.85, 1.0));
       n = normalize(mix(n, dewN, wf.dewMask * 0.75));
     }
     if (wf.puddleMask > 0.005) {
-      vec3 waterN = normalize(vec3(-wf.rippleGrad.x * 0.32, -wf.rippleGrad.y * 0.32, 1.0));
-      n = normalize(mix(n, waterN, wf.puddleMask));
+      vec3 waterN = normalize(vec3(-wf.rippleGrad.x * 0.28, -wf.rippleGrad.y * 0.28, 1.0));
+      vec3 iceN = normalize(vec3(
+        (wf.iceFrost - 0.5) * 0.08 - dx * wf.iceCrack * 0.45,
+        (wf.iceFrost - 0.5) * 0.08 - dy * wf.iceCrack * 0.45,
+        1.0
+      ));
+      vec3 surfaceN = normalize(mix(waterN, iceN, wf.iceMask));
+      n = normalize(mix(n, surfaceN, wf.puddleMask));
+    }
+    if (wf.snowBlanket > 0.01) {
+      vec3 driftN = normalize(vec3(terrN.x * 0.48 - dx * 0.55, terrN.y * 0.48 - dy * 0.55, 1.0));
+      n = normalize(mix(n, driftN, wf.snowBlanket * 0.78));
     }
   }
 
   return n * 0.5 + 0.5;
 }
 
-vec3 evalRoughnessMap(vec2 uv) {
-  vec2 sUv = uLod == 0 ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes) : uv;
-  vec2 worldUv = uUvRect.xy + sUv * uUvRect.zw;
-  vec4 terr = texture(uTerrain, wrapPbrUv(worldUv));
+vec3 evalRoughnessMap(vec2 sUv, vec2 wrappedWorld, WeatherField wf) {
+  vec4 terr = texture(uTerrain, wrappedWorld);
   vec4 grass = texture(uGrass, sUv);
   vec4 plant = texture(uClover, sUv);
 
-  // Bare soil: dry grit is matte (~0.88), damp low crevices are smoother (~0.48)
   float damp = (1.0 - terr.r) * uSoilMoisture;
   float rough = clamp(0.88 - damp * 0.42, 0.36, 0.96);
 
@@ -3526,7 +3984,6 @@ vec3 evalRoughnessMap(vec2 uv) {
     vec3 gRgb = grass.rgb / grass.a;
     float gLum = dot(gRgb, vec3(0.299, 0.587, 0.114));
     float isBlade = smoothstep(0.04, 0.14, gLum);
-    // Dry yellowish straw is rougher; waxy green sunlit tips with dew/specular are smoother
     float dryness = clamp((gRgb.r - gRgb.g * 0.82) * 3.5, 0.0, 1.0);
     float bladeR = mix(0.62, 0.86, dryness);
     float tipSheen = smoothstep(0.28, 0.66, gLum) * (0.14 + uTipSpecular * 0.36);
@@ -3538,55 +3995,45 @@ vec3 evalRoughnessMap(vec2 uv) {
     vec3 pRgb = plant.rgb / plant.a;
     float pLum = dot(pRgb, vec3(0.299, 0.587, 0.114));
     float isPlant = smoothstep(0.05, 0.16, pLum);
-    // Waxy clover/weed leaves vs velvety flower petals
     float isPetal = smoothstep(0.45, 0.72, pLum);
     float plantR = mix(0.46, 0.66, isPetal);
     rough = mix(rough, plantR, clamp(plant.a * isPlant, 0.0, 1.0));
   }
 
-  // Medium Painterly Oil wet paint creates glossy low-roughness paint crests
   if (uLod == 1 && uOilWetness > 0.02) {
     rough = mix(rough, max(0.18, rough * 0.45), uOilWetness * 0.72);
   }
 
-  // Weather Roughness response: glossy wet foliage, mirror-smooth puddles (0.04), dew beads, sparkling frost/snow
   if (uWetness > 0.002 || uRainPuddles > 0.002 || uDewDrops > 0.002 || uFrostSnow > 0.002) {
-    WeatherField wf = evalWeatherField(sUv, true);
     if (wf.wetRim > 0.005) {
-      rough = mix(rough, clamp(rough * 0.32, 0.12, 0.34), wf.wetRim * 0.86);
+      float wetTargetR = mix(clamp(rough * 0.32, 0.12, 0.34), clamp(rough * 0.44, 0.18, 0.42), wf.wetFreeze);
+      rough = mix(rough, wetTargetR, wf.wetRim * 0.86);
     }
     if (wf.dewMask > 0.01) {
-      rough = mix(rough, 0.06, wf.dewMask * 0.92);
+      rough = mix(rough, mix(0.06, 0.18, wf.wetFreeze), wf.dewMask * 0.92);
     }
     if (wf.puddleMask > 0.005) {
-      rough = mix(rough, 0.04, wf.puddleMask);
+      float liquidR = mix(0.09, 0.03, smoothstep(0.04, 0.32, wf.puddleMask));
+      float iceR = clamp(0.10 + wf.iceFrost * 0.22 + wf.iceCrack * 0.34 - wf.frostSparkle * 0.05, 0.08, 0.56);
+      rough = mix(rough, mix(liquidR, iceR, wf.iceMask), wf.puddleMask);
     }
     if (wf.frostMask > 0.005) {
-      float snowR = mix(0.72, 0.20, wf.frostSparkle);
+      float snowR = mix(0.72, 0.16, clamp(wf.frostSparkle, 0.0, 1.0));
       rough = mix(rough, snowR, wf.frostMask * mix(0.7, 0.95, wf.snowBlanket));
     }
   }
 
-  return vec3(clamp(rough, 0.04, 0.96));
+  return vec3(clamp(rough, 0.03, 0.96));
 }
 
-vec3 evalAoMap(vec2 uv) {
-  vec2 sUv = uLod == 0 ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes) : uv;
-  float stepUv = uLod == 0 ? (1.0 / max(16.0, uPixelGridRes)) : (2.2 / max(256.0, uWorkRes));
-  vec2 worldUv = uUvRect.xy + sUv * uUvRect.zw;
-  vec4 terr = texture(uTerrain, wrapPbrUv(worldUv));
+vec3 evalAoMap(vec2 sUv, vec2 wrappedWorld, DrySurface ds, WeatherField wf, vec4 cardH) {
+  vec4 terr = texture(uTerrain, wrappedWorld);
   vec4 grass = texture(uGrass, sUv);
   vec4 plant = texture(uClover, sUv);
 
-  float hC = evalSurfaceHeight(sUv);
-  float hAvg = (
-    evalSurfaceHeight(wrapPbrUv(sUv + vec2( stepUv,  0.0))) +
-    evalSurfaceHeight(wrapPbrUv(sUv + vec2(-stepUv,  0.0))) +
-    evalSurfaceHeight(wrapPbrUv(sUv + vec2( 0.0,  stepUv))) +
-    evalSurfaceHeight(wrapPbrUv(sUv + vec2( 0.0, -stepUv)))
-  ) * 0.25;
+  float hC = evalHeightFromWeather(ds, wf, false);
+  float hAvg = (cardH.x + cardH.y + cardH.z + cardH.w) * 0.25;
 
-  // Local micro-cavity darkening where surroundings stand taller than current pixel
   float cavity = clamp((hAvg - hC) * 4.2, 0.0, 0.55);
   float terrainAO = mix(0.68, 1.0, smoothstep(0.10, 0.82, terr.r));
   float canopyAO = 1.0;
@@ -3603,7 +4050,6 @@ vec3 evalAoMap(vec2 uv) {
   if (plant.a > 0.01) {
     vec3 pRgb = plant.rgb / plant.a;
     float pLum = dot(pRgb, vec3(0.299, 0.587, 0.114));
-    // Cast plant shadows deepen AO underneath leaves/flowers; bright sunlit plant tops lift AO
     float pAO = mix(0.28, 0.98, smoothstep(0.05, 0.22, pLum));
     canopyAO = mix(canopyAO, pAO, clamp(plant.a * 0.85, 0.0, 0.92));
   }
@@ -3611,13 +4057,10 @@ vec3 evalAoMap(vec2 uv) {
   float ao = clamp(terrainAO * canopyAO - cavity * 0.65, 0.06, 1.0);
 
   if (uRainPuddles > 0.002 || uFrostSnow > 0.002) {
-    WeatherField wf = evalWeatherField(sUv, false);
     if (wf.puddleMask > 0.005) {
-      // Flat open water clears micro-cavity shadow while shoreline rim keeps slight AO
-      ao = mix(ao, mix(0.76, 0.96, wf.waterDepth), wf.puddleMask * 0.78);
+      ao = mix(ao, mix(0.80, 0.98, wf.waterDepth), wf.puddleMask * 0.85);
     }
     if (wf.snowBlanket > 0.01) {
-      // Bright snow subsurface bounce gently lifts deep turf cavities
       ao = mix(ao, 0.74 + ao * 0.26, wf.snowBlanket * 0.65);
     }
   }
@@ -3625,42 +4068,47 @@ vec3 evalAoMap(vec2 uv) {
   return vec3(ao);
 }
 
-vec3 evalChannelOutput(int channel, vec2 uv, mat3 hueMat, bool hasHue) {
-  if (channel == 1) return evalNormalMap(uv);
-  if (channel == 2) return vec3(evalSurfaceHeight(uv));
-  if (channel == 3) return evalRoughnessMap(uv);
-  if (channel == 4) return evalAoMap(uv);
-  if (uLod == 0) return processPixelArt(uv, hueMat, hasHue);
-  if (uLod == 1) return processPainterlyOil(uv, hueMat, hasHue);
-  vec3 baseCol = applyMacroShade(composeBasePixel(uv, hueMat, hasHue), uv);
-  return applyWeatherToColor(baseCol, uv, false);
-}
-
 void main() {
   float g = float(max(1, uTileGrid));
   vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
-  bool hasHue = abs(uHueShift) >= 0.01;
-  mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
+  vec2 sUv = uLod == 0
+    ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes)
+    : uv;
+  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + sUv * uUvRect.zw);
+  DrySurface ds = evalDrySurface(sUv, wrappedWorld);
+  WeatherField wf = evalWeatherFull(wrappedWorld, ds);
 
-  int activeChannel = (uSplitChannel >= 0 && vUv.x >= uSplitPos) ? uSplitChannel : uMapChannel;
-  vec3 col = evalChannelOutput(activeChannel, uv, hueMat, hasHue);
-
-  if (uTileGrid > 1 && uShowSeams) {
-    vec2 px = vUv * uCanvasSize;
-    float cellPx = uCanvasSize / g;
-    float lineW = max(1.1, uCanvasSize / 720.0);
-    float dashPeriod = max(10.0, uCanvasSize / 90.0);
-    float modX = mod(px.x + lineW, cellPx) - lineW;
-    float modY = mod(px.y + lineW, cellPx) - lineW;
-    bool innerX = px.x > cellPx * 0.5 && px.x < uCanvasSize - cellPx * 0.5;
-    bool innerY = px.y > cellPx * 0.5 && px.y < uCanvasSize - cellPx * 0.5;
-    bool onV = innerX && abs(modX) < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
-    bool onH = innerY && abs(modY) < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
-    if (onV || onH) {
-      col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
+  // Sample 4 cardinal neighbor heights in a compact loop ONLY when Normal or AO channel is active
+  vec4 cardH = vec4(0.0);
+  if (uMapChannel == 1 || uMapChannel == 4) {
+    float stepUv = uMapChannel == 1
+      ? (uLod == 0 ? (1.0 / max(16.0, uPixelGridRes)) : (1.0 / max(256.0, uWorkRes)) * (uLod == 1 ? 1.85 : 1.15))
+      : (uLod == 0 ? (1.0 / max(16.0, uPixelGridRes)) : (2.2 / max(256.0, uWorkRes)));
+    vec2 centerUv = uMapChannel == 1 ? uv : sUv;
+    vec2 offsets[4];
+    offsets[0] = vec2(-stepUv, 0.0);
+    offsets[1] = vec2( stepUv, 0.0);
+    offsets[2] = vec2( 0.0,  stepUv);
+    offsets[3] = vec2( 0.0, -stepUv);
+    float hs[4];
+    for (int i = 0; i < 4; i++) {
+      hs[i] = evalSurfaceHeightBase(wrapWeatherUv(centerUv + offsets[i]));
     }
+    cardH = vec4(hs[0], hs[1], hs[2], hs[3]);
   }
 
+  vec3 col;
+  if (uMapChannel == 1) {
+    col = evalNormalMap(uv, wf, cardH);
+  } else if (uMapChannel == 2) {
+    col = vec3(evalHeightFromWeather(ds, wf, uLod != 0));
+  } else if (uMapChannel == 3) {
+    col = evalRoughnessMap(sUv, wrappedWorld, wf);
+  } else {
+    col = evalAoMap(sUv, wrappedWorld, ds, wf, cardH);
+  }
+
+  col = applyTileSeamOverlay(clamp(col, 0.0, 1.0), vUv);
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 `;
@@ -3798,12 +4246,15 @@ export class WebGLGrassEngine {
 
   private terrainProg: WebGLProgram;
   private groundProg: WebGLProgram;
-  private grassProgHigh: WebGLProgram;
-  private grassProgMax: WebGLProgram;
-  private grassProgStylized: WebGLProgram;
+  private grassProgHigh: WebGLProgram | null = null;
+  private grassProgMax: WebGLProgram | null = null;
+  private grassProgStylized: WebGLProgram | null = null;
   private cloverProg: WebGLProgram;
-  private compositeProg: WebGLProgram;
-  private playbackProg: WebGLProgram;
+  private compositeColorStdProg: WebGLProgram;
+  private compositeColorPixelProg: WebGLProgram | null = null;
+  private compositeColorOilProg: WebGLProgram | null = null;
+  private compositePbrProg: WebGLProgram | null = null;
+  private playbackProg: WebGLProgram | null = null;
 
   private terrainRT: RenderTarget | null = null;
   private groundRT: RenderTarget | null = null;
@@ -3833,15 +4284,42 @@ export class WebGLGrassEngine {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl2', {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      preserveDrawingBuffer: true,
-      powerPreference: 'high-performance',
-    });
+    let creationReason = '';
+    const onCreationError = (e: Event) => {
+      const msg = (e as WebGLContextEvent).statusMessage;
+      if (msg) creationReason = msg;
+    };
+    canvas.addEventListener('webglcontextcreationerror', onCreationError, false);
+    let gl: WebGL2RenderingContext | null = null;
+    try {
+      gl =
+        canvas.getContext('webgl2', {
+          alpha: false,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          preserveDrawingBuffer: true,
+          powerPreference: 'high-performance',
+        }) ||
+        canvas.getContext('webgl2', {
+          alpha: false,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          preserveDrawingBuffer: true,
+        }) ||
+        canvas.getContext('webgl2');
+    } finally {
+      canvas.removeEventListener('webglcontextcreationerror', onCreationError, false);
+    }
     if (!gl) {
+      const hasWebGL2Api = typeof WebGL2RenderingContext !== 'undefined';
+      if (hasWebGL2Api) {
+        const detail = creationReason ? ` (${creationReason})` : '';
+        throw new Error(
+          `The browser temporarily blocked WebGL2 graphics for this tab${detail}. Refresh the browser tab or click Retry Graphics to reset the GPU session.`
+        );
+      }
       throw new Error('WebGL2 is not supported on this device or browser.');
     }
     this.gl = gl;
@@ -3849,14 +4327,12 @@ export class WebGLGrassEngine {
     this.maxTextureSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) as number);
     this.emptyVao = gl.createVertexArray();
 
+    // Compile only the lightweight core startup shaders eagerly; LOD-specific,
+    // PBR, and playback programs compile lazily on first use to prevent GPU watchdog timeouts!
     this.terrainProg = createProgram(gl, FULLSCREEN_VS, TERRAIN_FS);
     this.groundProg = createProgram(gl, FULLSCREEN_VS, GROUND_FS);
-    this.grassProgHigh = createProgram(gl, GRASS_HIGH_VS, GRASS_HIGH_FS);
-    this.grassProgMax = createProgram(gl, GRASS_MAX_VS, GRASS_MAX_FS);
-    this.grassProgStylized = createProgram(gl, GRASS_STYLIZED_VS, GRASS_STYLIZED_FS);
     this.cloverProg = createProgram(gl, CLOVER_VS, CLOVER_FS);
-    this.compositeProg = createProgram(gl, FULLSCREEN_VS, COMPOSITE_FS);
-    this.playbackProg = createProgram(gl, FULLSCREEN_VS, PLAYBACK_FS);
+    this.compositeColorStdProg = createProgram(gl, FULLSCREEN_VS, COMPOSITE_COLOR_STD_FS);
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -4205,6 +4681,10 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimGust'), (p.animWindGust ?? 50) / 100);
     gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimWaveScale'), p.animWaveScale ?? 2);
     gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimPlantSway'), (p.animPlantSway ?? 36) / 100);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uWetness'), (p.wetness ?? 0) / 100);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uRainPuddles'), (p.rainPuddles ?? 0) / 100);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uReliefAmt'), reliefAmt);
 
     gl.bindVertexArray(this.emptyVao);
     const wrapMultiplier = tile ? 9 : 1;
@@ -4245,12 +4725,50 @@ export class WebGLGrassEngine {
 
   private getGrassProgramForLod(detailLevel: DetailLevel): { prog: WebGLProgram; vertsPerInstance: number } {
     if (detailLevel === 'max') {
+      if (!this.grassProgMax) {
+        this.grassProgMax = createProgram(this.gl, GRASS_MAX_VS, GRASS_MAX_FS);
+      }
       return { prog: this.grassProgMax, vertsPerInstance: 69 };
     }
     if (detailLevel === 'high') {
+      if (!this.grassProgHigh) {
+        this.grassProgHigh = createProgram(this.gl, GRASS_HIGH_VS, GRASS_HIGH_FS);
+      }
       return { prog: this.grassProgHigh, vertsPerInstance: 33 };
     }
+    if (!this.grassProgStylized) {
+      this.grassProgStylized = createProgram(this.gl, GRASS_STYLIZED_VS, GRASS_STYLIZED_FS);
+    }
     return { prog: this.grassProgStylized, vertsPerInstance: 21 };
+  }
+
+  private getCompositeProgram(channel: PbrMapChannel | undefined, detailLevel: DetailLevel): WebGLProgram {
+    if (mapChannelToInt(channel) !== 0) {
+      if (!this.compositePbrProg) {
+        this.compositePbrProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_PBR_FS);
+      }
+      return this.compositePbrProg;
+    }
+    if (detailLevel === 'low') {
+      if (!this.compositeColorPixelProg) {
+        this.compositeColorPixelProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_COLOR_PIXEL_FS);
+      }
+      return this.compositeColorPixelProg;
+    }
+    if (detailLevel === 'medium') {
+      if (!this.compositeColorOilProg) {
+        this.compositeColorOilProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_COLOR_OIL_FS);
+      }
+      return this.compositeColorOilProg;
+    }
+    return this.compositeColorStdProg;
+  }
+
+  private getPlaybackProgram(): WebGLProgram {
+    if (!this.playbackProg) {
+      this.playbackProg = createProgram(this.gl, FULLSCREEN_VS, PLAYBACK_FS);
+    }
+    return this.playbackProg;
   }
 
   private bindGrassUniforms(
@@ -4344,6 +4862,10 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(prog, 'uAnimFlutter'), (p.animBladeFlutter ?? 38) / 100);
     gl.uniform1f(this.getLoc(prog, 'uAnimSwirl'), (p.animWindSwirl ?? 22) / 100);
     gl.uniform1f(this.getLoc(prog, 'uAnimWaveScale'), p.animWaveScale ?? 2);
+    gl.uniform1f(this.getLoc(prog, 'uWetness'), (p.wetness ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uRainPuddles'), (p.rainPuddles ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), reliefAmt);
 
     if (detailLevel === 'max') {
       gl.uniform1f(this.getLoc(prog, 'uMaxSubsurface'), p.maxSubsurface / 100);
@@ -4408,6 +4930,110 @@ export class WebGLGrassEngine {
     );
   }
 
+  private drawCompositeChannel(
+    channel: PbrMapChannel | undefined,
+    targetSize: number,
+    detailLevel: DetailLevel,
+    p: GrassParams,
+    pixelGridRes: number,
+    seed: number,
+    tile: boolean,
+    view: RenderViewOptions,
+    uvRect: [number, number, number, number],
+    sunLx: number,
+    sunLy: number
+  ): void {
+    if (!this.groundRT || !this.grassRT || !this.cloverRT) return;
+    const gl = this.gl;
+    const channelId = mapChannelToInt(channel);
+    const prog = this.getCompositeProgram(channel, detailLevel);
+
+    gl.useProgram(prog);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.groundRT.tex);
+    gl.uniform1i(this.getLoc(prog, 'uGround'), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.grassRT.tex);
+    gl.uniform1i(this.getLoc(prog, 'uGrass'), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.cloverRT.tex);
+    gl.uniform1i(this.getLoc(prog, 'uClover'), 2);
+
+    if (this.terrainRT) {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
+      gl.uniform1i(this.getLoc(prog, 'uTerrain'), 3);
+    }
+
+    // Shared compositor & weather uniforms
+    gl.uniform1i(this.getLoc(prog, 'uLod'), lodToInt(detailLevel));
+    gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
+    gl.uniform1f(this.getLoc(prog, 'uWorkRes'), this.currentWorkRes);
+    gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), this.getCombinedRelief(p));
+    gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
+    gl.uniform1ui(this.getLoc(prog, 'uSeed'), seed >>> 0);
+    gl.uniform1f(this.getLoc(prog, 'uPixelGridRes'), pixelGridRes);
+    gl.uniform2f(this.getLoc(prog, 'uSunDirXY'), sunLx, sunLy);
+
+    gl.uniform1f(this.getLoc(prog, 'uWetness'), (p.wetness ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uRainPuddles'), (p.rainPuddles ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uPuddleRipples'), (p.puddleRipples ?? 35) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uDewDrops'), (p.dewDrops ?? 0) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
+
+    gl.uniform1f(this.getLoc(prog, 'uAnimPhase'), view.anim?.phase ?? 0);
+    gl.uniform1f(this.getLoc(prog, 'uAnimActive'), view.anim?.active ? 1 : 0);
+    gl.uniform1f(this.getLoc(prog, 'uAnimRippleLoop'), (p.animRippleLoop ?? 60) / 100);
+
+    gl.uniform1i(this.getLoc(prog, 'uTileGrid'), view.tileGrid);
+    gl.uniform1i(this.getLoc(prog, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1f(this.getLoc(prog, 'uCanvasSize'), targetSize);
+
+    if (channelId !== 0) {
+      // PBR-only uniforms
+      gl.uniform1i(this.getLoc(prog, 'uMapChannel'), channelId);
+      gl.uniform1f(this.getLoc(prog, 'uRootAO'), p.rootAO / 100);
+      gl.uniform1f(this.getLoc(prog, 'uTipSpecular'), p.tipSpecular / 100);
+      gl.uniform1f(this.getLoc(prog, 'uSoilMoisture'), p.soilMoisture / 100);
+      gl.uniform1f(this.getLoc(prog, 'uOilWetness'), p.oilWetness / 100);
+      gl.uniform1f(this.getLoc(prog, 'uOilImpasto'), p.oilImpasto / 100);
+    } else {
+      // Color-only uniforms
+      gl.uniform1f(this.getLoc(prog, 'uHueShift'), p.hueShift);
+      gl.uniform1f(this.getLoc(prog, 'uSaturation'), p.saturation / 100);
+      gl.uniform1f(this.getLoc(prog, 'uBrightness'), p.brightness / 100);
+      gl.uniform1f(this.getLoc(prog, 'uTipClamp'), p.tipClamp / 100);
+      gl.uniform1f(this.getLoc(prog, 'uMacroShade'), p.macroShade / 100);
+      gl.uniform1f(this.getLoc(prog, 'uWindRad'), (-p.windDir * Math.PI) / 180);
+      gl.uniform1f(this.getLoc(prog, 'uAnimCloudDrift'), (p.animCloudDrift ?? 0) / 100);
+
+      if (detailLevel === 'low') {
+        gl.uniform1i(this.getLoc(prog, 'uPixelPaletteStyle'), Math.round(p.pixelPaletteStyle));
+        gl.uniform1f(this.getLoc(prog, 'uPixelColors'), p.pixelPaletteColors);
+        gl.uniform1f(this.getLoc(prog, 'uPixelHueRamp'), p.pixelHueRamp / 100);
+        gl.uniform1i(this.getLoc(prog, 'uPixelDitherPattern'), Math.round(p.pixelDitherPattern));
+        gl.uniform1f(this.getLoc(prog, 'uPixelDitherAmt'), p.pixelDitherAmount / 100);
+        gl.uniform1f(this.getLoc(prog, 'uPixelOutline'), p.pixelOutline / 100);
+        gl.uniform1f(this.getLoc(prog, 'uPixelContrast'), p.pixelContrast / 100);
+      } else if (detailLevel === 'medium') {
+        gl.uniform1i(this.getLoc(prog, 'uOilBrushType'), Math.round(p.oilBrushType));
+        gl.uniform1i(this.getLoc(prog, 'uOilPaintStyle'), Math.round(p.oilPaintStyle));
+        gl.uniform1f(this.getLoc(prog, 'uOilBrushScale'), p.oilBrushScale);
+        gl.uniform1f(this.getLoc(prog, 'uOilBlend'), p.oilBlend / 100);
+        gl.uniform1f(this.getLoc(prog, 'uOilWetness'), p.oilWetness / 100);
+        gl.uniform1f(this.getLoc(prog, 'uOilSmudge'), p.oilSmudge / 100);
+        gl.uniform1f(this.getLoc(prog, 'uOilImpasto'), p.oilImpasto / 100);
+        gl.uniform1f(this.getLoc(prog, 'uOilToneSteps'), p.oilToneSteps / 100);
+      }
+    }
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
   private compositeToFramebuffer(
     targetFbo: WebGLFramebuffer | null,
     targetSize: number,
@@ -4429,86 +5055,57 @@ export class WebGLGrassEngine {
     gl.viewport(0, 0, targetSize, targetSize);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.compositeProg);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.groundRT.tex);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uGround'), 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.grassRT.tex);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uGrass'), 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.cloverRT.tex);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uClover'), 2);
-
-    if (this.terrainRT) {
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
-      gl.uniform1i(this.getLoc(this.compositeProg, 'uTerrain'), 3);
+    if (view.splitChannel) {
+      const splitPx = Math.max(0, Math.min(targetSize, Math.round((view.splitPos ?? 0.5) * targetSize)));
+      gl.enable(gl.SCISSOR_TEST);
+      if (splitPx > 0) {
+        gl.scissor(0, 0, splitPx, targetSize);
+        this.drawCompositeChannel(
+          view.mapChannel,
+          targetSize,
+          detailLevel,
+          p,
+          pixelGridRes,
+          seed,
+          tile,
+          view,
+          uvRect,
+          sunLx,
+          sunLy
+        );
+      }
+      if (splitPx < targetSize) {
+        gl.scissor(splitPx, 0, targetSize - splitPx, targetSize);
+        this.drawCompositeChannel(
+          view.splitChannel,
+          targetSize,
+          detailLevel,
+          p,
+          pixelGridRes,
+          seed,
+          tile,
+          view,
+          uvRect,
+          sunLx,
+          sunLy
+        );
+      }
+      gl.disable(gl.SCISSOR_TEST);
+    } else {
+      this.drawCompositeChannel(
+        view.mapChannel,
+        targetSize,
+        detailLevel,
+        p,
+        pixelGridRes,
+        seed,
+        tile,
+        view,
+        uvRect,
+        sunLx,
+        sunLy
+      );
     }
-
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uLod'), lodToInt(detailLevel));
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uMapChannel'), mapChannelToInt(view.mapChannel));
-    gl.uniform4f(this.getLoc(this.compositeProg, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uWorkRes'), this.currentWorkRes);
-
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uHueShift'), p.hueShift);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uSaturation'), p.saturation / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uBrightness'), p.brightness / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uTipClamp'), p.tipClamp / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uMacroShade'), p.macroShade / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uRootAO'), p.rootAO / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uTipSpecular'), p.tipSpecular / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uSoilMoisture'), p.soilMoisture / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uReliefAmt'), this.getCombinedRelief(p));
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uTile'), tile ? 1 : 0);
-    gl.uniform1ui(this.getLoc(this.compositeProg, 'uSeed'), seed >>> 0);
-
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelGridRes'), pixelGridRes);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uPixelPaletteStyle'), Math.round(p.pixelPaletteStyle));
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelColors'), p.pixelPaletteColors);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelHueRamp'), p.pixelHueRamp / 100);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uPixelDitherPattern'), Math.round(p.pixelDitherPattern));
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelDitherAmt'), p.pixelDitherAmount / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelOutline'), p.pixelOutline / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPixelContrast'), p.pixelContrast / 100);
-
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uOilBrushType'), Math.round(p.oilBrushType));
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uOilPaintStyle'), Math.round(p.oilPaintStyle));
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilBrushScale'), p.oilBrushScale);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilBlend'), p.oilBlend / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilWetness'), p.oilWetness / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilSmudge'), p.oilSmudge / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilImpasto'), p.oilImpasto / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uOilToneSteps'), p.oilToneSteps / 100);
-    gl.uniform2f(this.getLoc(this.compositeProg, 'uSunDirXY'), sunLx, sunLy);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uWindRad'), (-p.windDir * Math.PI) / 180);
-
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uWetness'), (p.wetness ?? 0) / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uRainPuddles'), (p.rainPuddles ?? 0) / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uPuddleRipples'), (p.puddleRipples ?? 35) / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uDewDrops'), (p.dewDrops ?? 0) / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
-
-    gl.uniform1i(
-      this.getLoc(this.compositeProg, 'uSplitChannel'),
-      view.splitChannel ? mapChannelToInt(view.splitChannel) : -1
-    );
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uSplitPos'), view.splitPos ?? 0.5);
-
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimPhase'), view.anim?.phase ?? 0);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimActive'), view.anim?.active ? 1 : 0);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimCloudDrift'), (p.animCloudDrift ?? 0) / 100);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimRippleLoop'), (p.animRippleLoop ?? 60) / 100);
-
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uTileGrid'), view.tileGrid);
-    gl.uniform1i(this.getLoc(this.compositeProg, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1f(this.getLoc(this.compositeProg, 'uCanvasSize'), targetSize);
-
-    gl.bindVertexArray(this.emptyVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   // -----------------------------------------------------------------------
@@ -4983,6 +5580,156 @@ export class WebGLGrassEngine {
   }
 
   /**
+   * Bake all 5 PBR texture maps (Albedo, Normal, Height, Roughness, AO) across every
+   * looping frame [0..frameCount-1] for smooth real-time playback inside the 3D Material Preview.
+   */
+  public async bakePbrAnimationLoop(
+    options: BakePbrAnimationOptions
+  ): Promise<PbrSnapshotSet[] | null> {
+    if (this.disposed || this.gl.isContextLost()) return null;
+    const gl = this.gl;
+
+    this.activeCancel?.();
+    this.activeCancel = null;
+
+    const {
+      detailLevel,
+      params: p,
+      resolution,
+      bakeResolution,
+      frameCount,
+      seed,
+      tile,
+      tickScope,
+      restoreView,
+      onProgress,
+      isCancelled,
+    } = options;
+
+    const totalFrames = Math.max(2, Math.round(frameCount));
+    const isLow = detailLevel === 'low';
+    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
+    // Cap per-frame 5-map 3D resolution cleanly for desktop & iPad VRAM budgets
+    const max3DSize = totalFrames > 20 ? 384 : 512;
+    const bakeSize = Math.max(
+      16,
+      Math.min(
+        isLow ? Math.min(pixelGridRes, bakeResolution) : Math.min(bakeResolution, max3DSize),
+        this.maxTextureSize
+      )
+    );
+
+    const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
+    const pbrFrames: PbrSnapshotSet[] = [];
+
+    try {
+      for (let f = 0; f < totalFrames; f++) {
+        if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+          return null;
+        }
+
+        const phase = f / totalFrames;
+        const frameAnim: AnimationRenderState = { active: true, phase };
+        const frameView: RenderViewOptions = {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel: 'albedo',
+          anim: frameAnim,
+        };
+
+        const rendered = await new Promise<boolean>((resolve) => {
+          let finished = false;
+          const handle = this.renderDirty({
+            scope: f === 0 ? 'all' : tickScope,
+            detailLevel,
+            params: p,
+            resolution,
+            workResolution: bakeSize,
+            seed,
+            tile,
+            view: frameView,
+            suppressCanvasComposite: true,
+            onProgress: (prog) => {
+              if (isCancelled?.()) {
+                handle.cancel();
+                if (!finished) {
+                  finished = true;
+                  resolve(false);
+                }
+                return;
+              }
+              const overallPct = Math.min(
+                99,
+                Math.round(((f + prog.pct / 100) / totalFrames) * 100)
+              );
+              onProgress?.({ frame: f + 1, totalFrames, pct: overallPct });
+            },
+            onComplete: () => {
+              if (!finished) {
+                finished = true;
+                resolve(!isCancelled?.());
+              }
+            },
+            onCancel: () => {
+              if (!finished) {
+                finished = true;
+                resolve(false);
+              }
+            },
+          });
+        });
+
+        if (!rendered || this.disposed || gl.isContextLost() || isCancelled?.()) {
+          return null;
+        }
+
+        const snap = {} as PbrSnapshotSet;
+        for (const ch of channels) {
+          this.compositeToCanvas(
+            detailLevel,
+            p,
+            resolution,
+            seed,
+            tile,
+            { tileGrid: 1, showSeams: false, mapChannel: ch, anim: frameAnim },
+            bakeSize
+          );
+          gl.finish();
+
+          const out = document.createElement('canvas');
+          out.width = bakeSize;
+          out.height = bakeSize;
+          const ctx = out.getContext('2d', { alpha: false });
+          if (ctx) {
+            ctx.imageSmoothingEnabled = !isLow;
+            ctx.drawImage(this.canvas, 0, 0, bakeSize, bakeSize);
+          }
+          snap[ch] = out;
+        }
+        pbrFrames.push(snap);
+
+        onProgress?.({
+          frame: f + 1,
+          totalFrames,
+          pct: Math.round(((f + 1) / totalFrames) * 100),
+        });
+
+        // Yield 1 RAF so UI progress & cancel stay silky responsive
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+
+      if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+        return null;
+      }
+
+      this.compositeToCanvas(detailLevel, p, resolution, seed, tile, restoreView);
+      return pbrFrames;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Present a pre-baked GPU frame texture onto the visible canvas in <0.1ms.
    * Supports live 1×1..4×4 tile grid & seam guides with zero re-baking.
    */
@@ -5016,13 +5763,14 @@ export class WebGLGrassEngine {
     gl.viewport(0, 0, targetSize, targetSize);
     gl.disable(gl.BLEND);
 
-    gl.useProgram(this.playbackProg);
+    const playbackProg = this.getPlaybackProgram();
+    gl.useProgram(playbackProg);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(this.getLoc(this.playbackProg, 'uFrameTex'), 0);
-    gl.uniform1i(this.getLoc(this.playbackProg, 'uTileGrid'), grid);
-    gl.uniform1i(this.getLoc(this.playbackProg, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1f(this.getLoc(this.playbackProg, 'uCanvasSize'), targetSize);
+    gl.uniform1i(this.getLoc(playbackProg, 'uFrameTex'), 0);
+    gl.uniform1i(this.getLoc(playbackProg, 'uTileGrid'), grid);
+    gl.uniform1i(this.getLoc(playbackProg, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1f(this.getLoc(playbackProg, 'uCanvasSize'), targetSize);
 
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -5498,6 +6246,17 @@ export class WebGLGrassEngine {
     this.disposed = true;
 
     const gl = this.gl;
+    if (gl.isContextLost()) {
+      this.bakedFrames = [];
+      this.bakeFbo = null;
+      this.terrainRT = null;
+      this.groundRT = null;
+      this.grassRT = null;
+      this.cloverRT = null;
+      this.uniformCache.clear();
+      return;
+    }
+
     this.clearBakedAnimation();
     if (this.bakeFbo) {
       gl.deleteFramebuffer(this.bakeFbo);
@@ -5515,12 +6274,15 @@ export class WebGLGrassEngine {
 
     gl.deleteProgram(this.terrainProg);
     gl.deleteProgram(this.groundProg);
-    gl.deleteProgram(this.grassProgHigh);
-    gl.deleteProgram(this.grassProgMax);
-    gl.deleteProgram(this.grassProgStylized);
+    if (this.grassProgHigh) gl.deleteProgram(this.grassProgHigh);
+    if (this.grassProgMax) gl.deleteProgram(this.grassProgMax);
+    if (this.grassProgStylized) gl.deleteProgram(this.grassProgStylized);
     gl.deleteProgram(this.cloverProg);
-    gl.deleteProgram(this.compositeProg);
-    gl.deleteProgram(this.playbackProg);
+    gl.deleteProgram(this.compositeColorStdProg);
+    if (this.compositeColorPixelProg) gl.deleteProgram(this.compositeColorPixelProg);
+    if (this.compositeColorOilProg) gl.deleteProgram(this.compositeColorOilProg);
+    if (this.compositePbrProg) gl.deleteProgram(this.compositePbrProg);
+    if (this.playbackProg) gl.deleteProgram(this.playbackProg);
     if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
     this.uniformCache.clear();
   }

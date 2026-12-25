@@ -11,6 +11,16 @@ interface Material3DPreviewProps {
   pixelGridRes?: number;
   sunAngle: number;
   sunElevation: number;
+  /** Normalized 0..1 Frost & Snow amount for dynamic 3D crystal glitter & ice Fresnel sheen */
+  frostSnow?: number;
+  /** Optional pre-baked 5-map PBR animation loop frames for real-time 3D playback */
+  animFrames?: PbrSnapshotSet[] | null;
+  /** Active baked frame index during 3D animation playback */
+  animFrameIndex?: number;
+  /** True when 3D animation playback / scrub pose is active */
+  animActive?: boolean;
+  /** Optional interactive HUD bar stacked cleanly above the 3D studio controls */
+  hudOverlaySlot?: React.ReactNode;
 }
 
 const PBR_3D_VS = `#version 300 es
@@ -25,18 +35,40 @@ uniform mat4 uViewProj;
 uniform sampler2D uHeightMap;
 uniform float uRepeat;
 uniform float uDispScale;
+uniform float uIsSphere;
 
 out vec3 vWorldPos;
+out vec3 vObjPos;
 out vec3 vNormal;
 out vec3 vTangent;
 out vec2 vUv;
 
 void main() {
   vec2 uv = aUv * uRepeat;
-  float h = textureLod(uHeightMap, uv, 0.0).r;
+  float h;
+  if (uIsSphere > 0.5) {
+    vec3 sn = normalize(aNormal);
+    vec3 triW = pow(abs(sn), vec3(10.0));
+    triW /= max(0.0001, triW.x + triW.y + triW.z);
+    float triScale = uRepeat * 0.48;
+    float sx = sn.x >= 0.0 ? 1.0 : -1.0;
+    float sy = sn.y >= 0.0 ? 1.0 : -1.0;
+    float sz = sn.z >= 0.0 ? 1.0 : -1.0;
+    vec2 uvX = vec2(-sx * aPos.z, aPos.y) * triScale + 0.5;
+    vec2 uvY = vec2(aPos.x, -sy * aPos.z) * triScale + 0.5;
+    vec2 uvZ = vec2(sz * aPos.x, aPos.y) * triScale + 0.5;
+    h =
+      textureLod(uHeightMap, uvX, 0.0).r * triW.x +
+      textureLod(uHeightMap, uvY, 0.0).r * triW.y +
+      textureLod(uHeightMap, uvZ, 0.0).r * triW.z;
+  } else {
+    h = textureLod(uHeightMap, uv, 0.0).r;
+  }
+
   vec3 displaced = aPos + aNormal * ((h - 0.5) * uDispScale);
 
   vWorldPos = displaced;
+  vObjPos = aPos;
   vNormal = normalize(aNormal);
   vTangent = normalize(aTangent);
   vUv = uv;
@@ -49,6 +81,7 @@ const PBR_3D_FS = `#version 300 es
 precision highp float;
 
 in vec3 vWorldPos;
+in vec3 vObjPos;
 in vec3 vNormal;
 in vec3 vTangent;
 in vec2 vUv;
@@ -62,9 +95,12 @@ uniform sampler2D uAoMap;
 uniform vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
+uniform float uRepeat;
+uniform float uIsSphere;
 uniform float uNormalStrength;
 uniform float uPomDepth;
 uniform float uVoxelGrid;
+uniform float uFrostSnow;
 
 out vec4 fragColor;
 
@@ -271,14 +307,14 @@ float traceVoxelShadow(VoxelHit hit, vec3 lightTS, float depthScale, float grid)
   return 1.0;
 }
 
-// Smooth Parallax Occlusion Mapping (64 adaptive layers + IGN jitter + 5-step binary search)
+// Smooth Parallax Occlusion Mapping (96 adaptive layers + IGN jitter + 6-step binary search)
 // Returns vec3(displacedUv.x, displacedUv.y, hitHeight)
 vec3 parallaxOcclusionMapSmooth(vec2 uv, vec3 viewTS, vec2 ddx, vec2 ddy, float depthScale) {
   float absVz = abs(viewTS.z);
-  float numLayers = floor(mix(64.0, 20.0, clamp(absVz, 0.0, 1.0)));
+  float numLayers = floor(mix(96.0, 28.0, clamp(absVz, 0.0, 1.0)));
   float layerDepth = 1.0 / numLayers;
 
-  vec2 maxShift = (viewTS.xy / max(absVz, 0.24)) * depthScale;
+  vec2 maxShift = (viewTS.xy / max(absVz, 0.28)) * depthScale;
   vec2 deltaUv = maxShift / numLayers;
 
   // Sub-layer IGN jitter breaks up coherent horizontal layer slicing on steep blade edges
@@ -291,7 +327,7 @@ vec3 parallaxOcclusionMapSmooth(vec2 uv, vec3 viewTS, vec2 ddx, vec2 ddy, float 
   vec2 prevUv = uv;
   float prevLayerDepth = 0.0;
 
-  for (int i = 0; i < 64; i++) {
+  for (int i = 0; i < 96; i++) {
     if (curLayerDepth >= curMapDepth || float(i) >= numLayers) break;
     prevUv = curUv;
     prevLayerDepth = curLayerDepth;
@@ -301,13 +337,13 @@ vec3 parallaxOcclusionMapSmooth(vec2 uv, vec3 viewTS, vec2 ddx, vec2 ddy, float 
     curMapDepth = 1.0 - curHeight;
   }
 
-  // 5 binary-search refinement steps for smooth, artifact-free intersection
+  // 6 binary-search refinement steps for smooth, artifact-free intersection even at high POM depth
   vec2 loUv = prevUv;
   vec2 hiUv = curUv;
   float loDepth = prevLayerDepth;
   float hiDepth = curLayerDepth;
 
-  for (int j = 0; j < 5; j++) {
+  for (int j = 0; j < 6; j++) {
     vec2 midUv = 0.5 * (loUv + hiUv);
     float midDepth = 0.5 * (loDepth + hiDepth);
     float midMapDepth = 1.0 - textureGrad(uHeightMap, midUv, ddx, ddy).r;
@@ -330,7 +366,7 @@ vec3 parallaxOcclusionMapSmooth(vec2 uv, vec3 viewTS, vec2 ddx, vec2 ddy, float 
 float computeSmoothPomSelfShadow(vec2 uv, float hitHeight, vec3 lightTS, vec2 ddx, vec2 ddy, float depthScale) {
   if (lightTS.z <= 0.05 || hitHeight >= 0.985) return 1.0;
 
-  const int STEPS = 14;
+  const int STEPS = 18;
   float remaining = 1.0 - hitHeight;
   vec2 rayDirUv = (lightTS.xy / max(lightTS.z, 0.28)) * depthScale * remaining;
   vec2 stepUv = rayDirUv / float(STEPS);
@@ -355,18 +391,92 @@ float computeSmoothPomSelfShadow(vec2 uv, float hitHeight, vec3 lightTS, vec2 dd
   return clamp(1.0 - occ, 0.26, 1.0);
 }
 
-void main() {
-  vec3 Ngeom = normalize(vNormal);
-  vec3 T = normalize(vTangent - dot(vTangent, Ngeom) * Ngeom);
-  vec3 B = cross(Ngeom, T);
+vec3 hash32Snow(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
 
-  vec3 V = normalize(uCamPos - vWorldPos);
-  vec3 L = normalize(uSunDir);
+// Physical 3D micro-facet snow & frost crystal glitter:
+// Individual microscopic ice facets flash crisp diamond glints as camera V or sun L moves!
+vec3 eval3DSnowGlitter(
+  vec2 uv,
+  vec2 ddx,
+  vec2 ddy,
+  vec3 T,
+  vec3 B,
+  vec3 N,
+  vec3 V,
+  vec3 L,
+  float snowMask,
+  float pomShadow
+) {
+  if (snowMask <= 0.01) return vec3(0.0);
+  float derivMag = length(ddx) + length(ddy);
+  float distFade = 1.0 - smoothstep(0.008, 0.032, derivMag);
+  if (distFade <= 0.01) return vec3(0.0);
 
-  vec2 ddx = dFdx(vUv);
-  vec2 ddy = dFdy(vUv);
+  vec3 H = normalize(V + L);
+  float sunFace = smoothstep(0.03, 0.26, max(dot(N, L), 0.0));
+  float directGate = sunFace * (0.18 + 0.82 * pomShadow);
+  vec3 glitter = vec3(0.0);
 
-  vec2 uv = vUv;
+  // Layer 1: Primary sunlit micro-crystals (snaps to voxel cells in Pixel Art LOD)
+  float gridA = uVoxelGrid > 1.0 ? uVoxelGrid : 168.0;
+  vec2 cellA = floor(fract(uv) * gridA);
+  vec3 hA = hash32Snow(cellA + vec2(11.7, 37.3));
+  if (hA.z > 0.62) {
+    float ang = hA.x * 6.2831853;
+    float tilt = 0.14 + hA.y * 0.72;
+    vec3 facetN = normalize(T * (cos(ang) * tilt) + B * (sin(ang) * tilt) + N);
+    float align = max(dot(facetN, H), 0.0);
+    float sunFlash = pow(align, 110.0) * 2.2 * directGate;
+    vec3 rFacet = reflect(-V, facetN);
+    float skyFlash = pow(max(rFacet.y, 0.0), 48.0) * 0.14;
+    vec3 tint = mix(vec3(0.76, 0.91, 1.0), vec3(1.0, 0.97, 0.90), fract(hA.x * 7.3 + hA.y * 3.1));
+    glitter += tint * (sunFlash * uSunColor + vec3(0.70, 0.84, 1.0) * skyFlash);
+  }
+
+  // Layer 2: Ultra-fine pinpoint diamond dust facets (non-pixel LODs)
+  if (uVoxelGrid <= 1.0) {
+    const float gridB = 312.0;
+    vec2 cellB = floor(fract(uv) * gridB);
+    vec3 hB = hash32Snow(cellB + vec2(91.3, 19.1));
+    if (hB.z > 0.66) {
+      float ang = hB.x * 6.2831853;
+      float tilt = 0.12 + hB.y * 0.78;
+      vec3 facetN = normalize(T * (cos(ang) * tilt) + B * (sin(ang) * tilt) + N);
+      float align = max(dot(facetN, H), 0.0);
+      float sunFlash = pow(align, 190.0) * 2.8 * directGate;
+      vec3 tint = mix(vec3(0.80, 0.93, 1.0), vec3(1.0, 0.98, 0.92), fract(hB.y * 9.7 + hB.x * 5.3));
+      glitter += tint * sunFlash * uSunColor;
+    }
+  }
+
+  return glitter * snowMask * distFade;
+}
+
+struct SurfaceSample {
+  vec3 albedo;
+  float roughness;
+  float ao;
+  vec3 normalW;
+  float pomShadow;
+  float waterSmooth;
+  vec3 snowGlint;
+};
+
+SurfaceSample evalPlanarSurface(
+  vec2 baseUv,
+  vec2 ddx,
+  vec2 ddy,
+  vec3 T,
+  vec3 B,
+  vec3 Ngeom,
+  vec3 V,
+  vec3 L
+) {
+  vec2 uv = baseUv;
   float pomShadow = 1.0;
   bool voxelWall = false;
   vec3 voxelNormalTS = vec3(0.0, 0.0, 1.0);
@@ -377,59 +487,209 @@ void main() {
     vec3 lightTS = normalize(vec3(dot(L, T), dot(L, B), dot(L, Ngeom)));
 
     if (uVoxelGrid > 1.0) {
-      VoxelHit hit = traceVoxelPom(vUv, viewTS, uPomDepth, uVoxelGrid);
+      VoxelHit hit = traceVoxelPom(baseUv, viewTS, uPomDepth, uVoxelGrid);
       uv = (hit.cell + 0.5) / uVoxelGrid;
       pomShadow = traceVoxelShadow(hit, lightTS, uPomDepth, uVoxelGrid);
       voxelWall = hit.isWall;
       voxelNormalTS = hit.normalTS;
       if (hit.isWall) {
-        // Clean, smooth subtle AO darkening toward the bottom of each voxel wall
         float hFrac = clamp(hit.hitHeight / max(hit.cellHeight, 0.001), 0.0, 1.0);
         wallAo = mix(0.74, 0.96, smoothstep(0.0, 1.0, hFrac));
       }
     } else {
-      vec3 pomRes = parallaxOcclusionMapSmooth(vUv, viewTS, ddx, ddy, uPomDepth);
+      vec3 pomRes = parallaxOcclusionMapSmooth(baseUv, viewTS, ddx, ddy, uPomDepth);
       uv = pomRes.xy;
       pomShadow = computeSmoothPomSelfShadow(uv, pomRes.z, lightTS, ddx, ddy, uPomDepth);
     }
   }
 
-  vec3 albedoSrgb = (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+  bool useVoxelLod = (uVoxelGrid > 1.0 && uPomDepth > 0.0005);
+  vec3 albedoSrgb = useVoxelLod
     ? textureLod(uAlbedoMap, uv, 0.0).rgb
     : textureGrad(uAlbedoMap, uv, ddx, ddy).rgb;
   vec3 albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
   float roughness = clamp(
-    (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+    useVoxelLod
       ? textureLod(uRoughnessMap, uv, 0.0).r
       : textureGrad(uRoughnessMap, uv, ddx, ddy).r,
-    0.04,
+    0.03,
     0.98
   );
   float ao = clamp(
-    (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+    useVoxelLod
       ? textureLod(uAoMap, uv, 0.0).r
       : textureGrad(uAoMap, uv, ddx, ddy).r,
     0.15,
     1.0
   ) * wallAo;
 
-  vec3 N;
+  float waterSmooth = 1.0 - smoothstep(0.045, 0.13, roughness);
+  vec3 normalW;
   if (voxelWall) {
-    // True crisp 3D voxel side-wall normal with slight upward ambient tilt
     vec3 wallN = T * voxelNormalTS.x + B * voxelNormalTS.y + Ngeom * 0.16;
-    N = normalize(wallN);
+    normalW = normalize(wallN);
   } else {
-    vec3 mapN = ((uVoxelGrid > 1.0 && uPomDepth > 0.0005)
+    vec3 mapN = (useVoxelLod
       ? textureLod(uNormalMap, uv, 0.0).rgb
       : textureGrad(uNormalMap, uv, ddx, ddy).rgb) * 2.0 - 1.0;
-    mapN.xy *= uNormalStrength;
+    // Keep level standing water calm & gently rippled even at high relief normal strength
+    float effNormalStr = mix(uNormalStrength, min(uNormalStrength, 0.80), waterSmooth);
+    mapN.xy *= effNormalStr;
     mapN = normalize(mapN);
-    N = normalize(T * mapN.x + B * mapN.y + Ngeom * mapN.z);
+    normalW = normalize(T * mapN.x + B * mapN.y + Ngeom * mapN.z);
+  }
+
+  vec3 snowGlint = vec3(0.0);
+  if (uFrostSnow > 0.005) {
+    float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
+    float maxC = max(albedo.r, max(albedo.g, albedo.b));
+    float minC = min(albedo.r, min(albedo.g, albedo.b));
+    float sat = (maxC - minC) / max(maxC, 0.001);
+    // Cool bright snow, frosted blade tips & frozen ice sheets catch live view-angle crystal glints
+    float coolBias = smoothstep(-0.04, 0.05, albedo.b - albedo.r * 0.88);
+    float snowMask = smoothstep(0.15, 0.44, luma)
+      * (1.0 - smoothstep(0.16, 0.40, sat))
+      * (0.45 + 0.55 * coolBias)
+      * smoothstep(0.02, 0.22, uFrostSnow)
+      * (1.0 - waterSmooth * 0.55);
+    snowGlint = eval3DSnowGlitter(uv, ddx, ddy, T, B, normalW, V, L, snowMask, pomShadow);
+  }
+
+  SurfaceSample s;
+  s.albedo = albedo;
+  s.roughness = roughness;
+  s.ao = ao;
+  s.normalW = normalW;
+  s.pomShadow = pomShadow;
+  s.waterSmooth = waterSmooth;
+  s.snowGlint = snowGlint;
+  return s;
+}
+
+void main() {
+  vec3 Ngeom = normalize(vNormal);
+  vec3 V = normalize(uCamPos - vWorldPos);
+  vec3 L = normalize(uSunDir);
+
+  // Compute screen-space derivatives in uniform control flow for GLSL ES 3.00 compliance
+  vec2 ddxUv = dFdx(vUv);
+  vec2 ddyUv = dFdy(vUv);
+  float triScale = uRepeat * 0.48;
+  vec3 dPdx = dFdx(vObjPos) * triScale;
+  vec3 dPdy = dFdy(vObjPos) * triScale;
+
+  vec3 albedo = vec3(0.0);
+  float roughness = 0.7;
+  float ao = 1.0;
+  vec3 N = Ngeom;
+  float pomShadow = 1.0;
+  float waterSmooth = 0.0;
+  vec3 snowGlint = vec3(0.0);
+
+  if (uIsSphere > 0.5) {
+    // Seamless, pole-free triplanar projection across the equal-area spherified cube
+    vec3 triW = pow(abs(Ngeom), vec3(10.0));
+    triW /= max(0.0001, triW.x + triW.y + triW.z);
+
+    float sx = Ngeom.x >= 0.0 ? 1.0 : -1.0;
+    float sy = Ngeom.y >= 0.0 ? 1.0 : -1.0;
+    float sz = Ngeom.z >= 0.0 ? 1.0 : -1.0;
+
+    vec3 accAlbedo = vec3(0.0);
+    float accRough = 0.0;
+    float accAo = 0.0;
+    vec3 accN = vec3(0.0);
+    float accShadow = 0.0;
+    float accWater = 0.0;
+    vec3 accGlint = vec3(0.0);
+    float wSum = 0.0;
+
+    if (triW.x > 0.004) {
+      vec2 uvX = vec2(-sx * vObjPos.z, vObjPos.y) * triScale + 0.5;
+      vec2 ddxX = vec2(-sx * dPdx.z, dPdx.y);
+      vec2 ddyX = vec2(-sx * dPdy.z, dPdy.y);
+      vec3 rawTx = vec3(0.0, 0.0, -sx);
+      vec3 Tx = normalize(rawTx - dot(rawTx, Ngeom) * Ngeom);
+      vec3 Bx = cross(Ngeom, Tx);
+      SurfaceSample sX = evalPlanarSurface(uvX, ddxX, ddyX, Tx, Bx, Ngeom, V, L);
+      accAlbedo += sX.albedo * triW.x;
+      accRough += sX.roughness * triW.x;
+      accAo += sX.ao * triW.x;
+      accN += sX.normalW * triW.x;
+      accShadow += sX.pomShadow * triW.x;
+      accWater += sX.waterSmooth * triW.x;
+      accGlint += sX.snowGlint * triW.x;
+      wSum += triW.x;
+    }
+
+    if (triW.y > 0.004) {
+      vec2 uvY = vec2(vObjPos.x, -sy * vObjPos.z) * triScale + 0.5;
+      vec2 ddxY = vec2(dPdx.x, -sy * dPdx.z);
+      vec2 ddyY = vec2(dPdy.x, -sy * dPdy.z);
+      vec3 rawTy = vec3(1.0, 0.0, 0.0);
+      vec3 Ty = normalize(rawTy - dot(rawTy, Ngeom) * Ngeom);
+      vec3 By = cross(Ngeom, Ty);
+      SurfaceSample sY = evalPlanarSurface(uvY, ddxY, ddyY, Ty, By, Ngeom, V, L);
+      accAlbedo += sY.albedo * triW.y;
+      accRough += sY.roughness * triW.y;
+      accAo += sY.ao * triW.y;
+      accN += sY.normalW * triW.y;
+      accShadow += sY.pomShadow * triW.y;
+      accWater += sY.waterSmooth * triW.y;
+      accGlint += sY.snowGlint * triW.y;
+      wSum += triW.y;
+    }
+
+    if (triW.z > 0.004) {
+      vec2 uvZ = vec2(sz * vObjPos.x, vObjPos.y) * triScale + 0.5;
+      vec2 ddxZ = vec2(sz * dPdx.x, dPdx.y);
+      vec2 ddyZ = vec2(sz * dPdy.x, dPdy.y);
+      vec3 rawTz = vec3(sz, 0.0, 0.0);
+      vec3 Tz = normalize(rawTz - dot(rawTz, Ngeom) * Ngeom);
+      vec3 Bz = cross(Ngeom, Tz);
+      SurfaceSample sZ = evalPlanarSurface(uvZ, ddxZ, ddyZ, Tz, Bz, Ngeom, V, L);
+      accAlbedo += sZ.albedo * triW.z;
+      accRough += sZ.roughness * triW.z;
+      accAo += sZ.ao * triW.z;
+      accN += sZ.normalW * triW.z;
+      accShadow += sZ.pomShadow * triW.z;
+      accWater += sZ.waterSmooth * triW.z;
+      accGlint += sZ.snowGlint * triW.z;
+      wSum += triW.z;
+    }
+
+    float invW = 1.0 / max(wSum, 0.0001);
+    albedo = accAlbedo * invW;
+    roughness = accRough * invW;
+    ao = accAo * invW;
+    N = normalize(accN);
+    pomShadow = accShadow * invW;
+    waterSmooth = accWater * invW;
+    snowGlint = accGlint * invW;
+  } else {
+    vec3 T = normalize(vTangent - dot(vTangent, Ngeom) * Ngeom);
+    vec3 B = cross(Ngeom, T);
+    SurfaceSample s = evalPlanarSurface(vUv, ddxUv, ddyUv, T, B, Ngeom, V, L);
+    albedo = s.albedo;
+    roughness = s.roughness;
+    ao = s.ao;
+    N = s.normalW;
+    pomShadow = s.pomShadow;
+    waterSmooth = s.waterSmooth;
+    snowGlint = s.snowGlint;
   }
 
   vec3 H = normalize(V + L);
 
-  vec3 F0 = vec3(0.04);
+  // Frozen puddle ice (cool glossy dielectric) shares crisp Fresnel winter-sky reflection with liquid water
+  float iceSmooth = (1.0 - smoothstep(0.08, 0.34, roughness))
+    * smoothstep(0.06, 0.28, uFrostSnow)
+    * smoothstep(-0.02, 0.06, albedo.b - albedo.r * 0.90)
+    * (1.0 - waterSmooth);
+  float waterOrIce = clamp(waterSmooth + iceSmooth * 0.72, 0.0, 1.0);
+
+  // Physical dielectric water/ice F0 (~0.02) vs matte foliage/soil (0.04)
+  vec3 F0 = mix(vec3(0.04), vec3(0.02), waterOrIce);
   float NdotL = max(dot(N, L), 0.0);
   float NdotV = max(dot(N, V), 0.001);
 
@@ -441,28 +701,105 @@ void main() {
   vec3 kD = vec3(1.0) - F;
   vec3 direct = (kD * albedo / PI + spec) * uSunColor * NdotL * pomShadow;
 
-  // Soft wrap subsurface glow for foliage catching direct sun
+  // Soft wrap subsurface glow for foliage catching direct sun (suppressed on open standing water/ice)
+  float foliageMask = 1.0 - waterOrIce;
   float wrapNdotL = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
-  vec3 foliageScatter = albedo * uSunColor * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao;
+  vec3 foliageScatter = albedo * uSunColor * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao * foliageMask;
 
-  // Hemisphere sky / ground IBL approximation with crisp sky reflection on wet surfaces & rain puddles
+  // Hemisphere sky / ground IBL with physically grounded water & ice Fresnel sky, cloud & sun-glint reflection
   float hemi = N.y * 0.5 + 0.5;
   vec3 skyCol = vec3(0.46, 0.56, 0.68);
   vec3 groundCol = vec3(0.14, 0.16, 0.11);
   vec3 ambientIrr = mix(groundCol, skyCol, hemi) * 0.52;
-  float glossBoost = 1.0 + smoothstep(0.24, 0.05, roughness) * 2.4;
-  vec3 envFresnel = fresnelSchlick(NdotV, F0) * (1.0 - roughness) * 0.35 * glossBoost;
-  vec3 ambient = (ambientIrr * albedo + skyCol * envFresnel) * ao;
+
+  vec3 R = reflect(-V, N);
+  float rUp = clamp(R.y, 0.0, 1.0);
+  float rSun = max(dot(R, L), 0.0);
+  vec3 reflHorizon = vec3(0.68, 0.77, 0.84);
+  vec3 reflZenith = vec3(0.22, 0.38, 0.60);
+  vec3 reflSky = mix(reflHorizon, reflZenith, pow(rUp, 0.62));
+  // Subtle procedural drifting sky clouds reflected across calm puddles & frozen ice as camera orbits
+  float skyCloudBand = smoothstep(
+    0.12,
+    0.72,
+    0.5 + 0.28 * sin(R.x * 5.2 + R.z * 3.1) + 0.22 * cos(R.z * 4.4 - R.x * 2.8)
+  ) * smoothstep(0.06, 0.45, rUp);
+  reflSky = mix(reflSky, vec3(0.86, 0.90, 0.94), skyCloudBand * 0.34);
+  // Warm atmospheric sun halo & crisp solar reflection disc on grazing water/ice
+  reflSky += uSunColor * (pow(rSun, 7.0) * 0.42 + pow(rSun, 96.0) * 1.45 * pomShadow);
+
+  vec3 waterEnv = mix(groundCol * 0.45, reflSky, smoothstep(-0.08, 0.14, R.y));
+  vec3 envReflCol = mix(skyCol, waterEnv, waterOrIce);
+
+  vec3 viewFresnel = fresnelSchlick(NdotV, F0);
+  float dryGlossBoost = 1.0 + (1.0 - smoothstep(0.05, 0.24, roughness)) * 1.9;
+  vec3 dryEnvWeight = viewFresnel * (1.0 - roughness) * 0.34 * dryGlossBoost;
+  // Water & clear ice use true view-angle Fresnel (clear looking straight down, mirror-like at grazing angles)
+  vec3 waterEnvWeight = mix(vec3(0.06), vec3(0.92), clamp(viewFresnel.r * 1.35 + (1.0 - NdotV) * 0.28, 0.0, 1.0)) * (1.0 - roughness * 0.65);
+  vec3 envWeight = mix(dryEnvWeight, waterEnvWeight, waterOrIce);
+  // Attenuate diffuse bed slightly as grazing water/ice reflection takes over for energy conservation
+  vec3 baseAmbientBed = ambientIrr * albedo * mix(1.0, clamp(1.0 - waterEnvWeight.r * 0.65, 0.28, 1.0), waterOrIce);
+  vec3 ambient = (baseAmbientBed + envReflCol * envWeight) * mix(ao, mix(ao, 1.0, 0.65), waterOrIce);
 
   // Subtle cool rim light opposite the sun for 3D silhouette clarity
   vec3 rimL = normalize(vec3(-L.x, 0.45, -L.z));
   float rimNdotL = max(dot(N, rimL), 0.0);
-  vec3 rim = albedo * vec3(0.32, 0.44, 0.54) * rimNdotL * 0.18 * ao;
+  vec3 rim = albedo * vec3(0.32, 0.44, 0.54) * rimNdotL * 0.18 * ao * foliageMask;
 
-  vec3 hdr = ambient + direct * 2.15 + foliageScatter + rim;
+  vec3 hdr = ambient + direct * 2.15 + foliageScatter + rim + snowGlint;
   vec3 mapped = acesToneMap(hdr);
   vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
   fragColor = vec4(srgb, 1.0);
+}
+`;
+
+// Minimal flat unlit billboard shader for the orbiting sun position indicator
+const SUN_IND_VS = `#version 300 es
+precision highp float;
+
+uniform mat4 uViewProj;
+uniform vec3 uSunPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uSize;
+
+out vec2 vQuad;
+
+void main() {
+  vec2 corners[6] = vec2[6](
+    vec2(-1.0, -1.0),
+    vec2( 1.0, -1.0),
+    vec2(-1.0,  1.0),
+    vec2(-1.0,  1.0),
+    vec2( 1.0, -1.0),
+    vec2( 1.0,  1.0)
+  );
+  vec2 q = corners[gl_VertexID];
+  vQuad = q;
+  vec3 worldPos = uSunPos + (uCamRight * q.x + uCamUp * q.y) * uSize;
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+const SUN_IND_FS = `#version 300 es
+precision highp float;
+
+in vec2 vQuad;
+uniform vec3 uSunColor;
+out vec4 fragColor;
+
+void main() {
+  float r = length(vQuad);
+  float aa = max(fwidth(r), 0.03);
+  float disc = 1.0 - smoothstep(0.52 - aa, 0.52 + aa, r);
+  float ringOuter = 1.0 - smoothstep(0.86 - aa, 0.86 + aa, r);
+  float ringInner = smoothstep(0.72 - aa, 0.72 + aa, r);
+  float ring = ringOuter * ringInner * 0.78;
+  float alpha = clamp(max(disc, ring), 0.0, 1.0);
+  if (alpha < 0.01) discard;
+
+  vec3 col = clamp(uSunColor * 1.08, vec3(0.0), vec3(1.0));
+  fragColor = vec4(col, alpha);
 }
 `;
 
@@ -559,62 +896,93 @@ function buildGridGeometry(segs: number, size: number, rolling: boolean): {
   return { vertices, indices };
 }
 
-function buildSphereGeometry(lonSegs: number, latSegs: number, radius: number): {
+// Equal-area Spherified Cube geometry: uniform triangle density at poles & equator with zero pinching
+function buildSphereGeometry(faceSegs: number, radius: number): {
   vertices: Float32Array;
   indices: Uint32Array;
 } {
-  const cols = lonSegs + 1;
-  const vertices = new Float32Array((latSegs + 1) * cols * 11);
-  const indices = new Uint32Array(latSegs * lonSegs * 6);
+  const faces: Array<{
+    n: [number, number, number];
+    u: [number, number, number];
+    v: [number, number, number];
+  }> = [
+    { n: [1, 0, 0], u: [0, 0, -1], v: [0, 1, 0] },
+    { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0] },
+    { n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, -1] },
+    { n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, 1] },
+    { n: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0] },
+    { n: [0, 0, -1], u: [-1, 0, 0], v: [0, 1, 0] },
+  ];
+
+  const cols = faceSegs + 1;
+  const vertsPerFace = cols * cols;
+  const vertices = new Float32Array(faces.length * vertsPerFace * 11);
+  const indices = new Uint32Array(faces.length * faceSegs * faceSegs * 6);
 
   let vi = 0;
-  for (let iy = 0; iy <= latSegs; iy++) {
-    const v = iy / latSegs;
-    const phi = v * Math.PI;
-    const sinPhi = Math.sin(phi);
-    const cosPhi = Math.cos(phi);
-
-    for (let ix = 0; ix <= lonSegs; ix++) {
-      const u = ix / lonSegs;
-      const theta = -u * Math.PI * 2;
-      const sinTheta = Math.sin(theta);
-      const cosTheta = Math.cos(theta);
-
-      const nx = sinPhi * cosTheta;
-      const ny = cosPhi;
-      const nz = sinPhi * sinTheta;
-
-      const tx = sinTheta;
-      const ty = 0;
-      const tz = -cosTheta;
-
-      vertices[vi++] = nx * radius;
-      vertices[vi++] = ny * radius;
-      vertices[vi++] = nz * radius;
-      vertices[vi++] = nx;
-      vertices[vi++] = ny;
-      vertices[vi++] = nz;
-      vertices[vi++] = tx;
-      vertices[vi++] = ty;
-      vertices[vi++] = tz;
-      vertices[vi++] = u * 2.0;
-      vertices[vi++] = 1 - v;
-    }
-  }
-
   let ii = 0;
-  for (let iy = 0; iy < latSegs; iy++) {
-    for (let ix = 0; ix < lonSegs; ix++) {
-      const a = iy * cols + ix;
-      const b = a + 1;
-      const c = a + cols;
-      const d = c + 1;
-      indices[ii++] = a;
-      indices[ii++] = b;
-      indices[ii++] = c;
-      indices[ii++] = b;
-      indices[ii++] = d;
-      indices[ii++] = c;
+
+  for (let f = 0; f < faces.length; f++) {
+    const face = faces[f];
+    const baseVert = f * vertsPerFace;
+
+    for (let iv = 0; iv <= faceSegs; iv++) {
+      const vf = iv / faceSegs;
+      const sv = vf * 2 - 1;
+      for (let iu = 0; iu <= faceSegs; iu++) {
+        const uf = iu / faceSegs;
+        const su = uf * 2 - 1;
+
+        const cx = face.n[0] + su * face.u[0] + sv * face.v[0];
+        const cy = face.n[1] + su * face.u[1] + sv * face.v[1];
+        const cz = face.n[2] + su * face.u[2] + sv * face.v[2];
+
+        const x2 = cx * cx;
+        const y2 = cy * cy;
+        const z2 = cz * cz;
+
+        const sx = cx * Math.sqrt(Math.max(0, 1 - y2 * 0.5 - z2 * 0.5 + (y2 * z2) / 3));
+        const sy = cy * Math.sqrt(Math.max(0, 1 - z2 * 0.5 - x2 * 0.5 + (z2 * x2) / 3));
+        const sz = cz * Math.sqrt(Math.max(0, 1 - x2 * 0.5 - y2 * 0.5 + (x2 * y2) / 3));
+        const len = Math.hypot(sx, sy, sz) || 1;
+        const nx = sx / len;
+        const ny = sy / len;
+        const nz = sz / len;
+
+        // Orthogonalized face tangent (shader uses seamless triplanar basis on Sphere)
+        const dotUN = face.u[0] * nx + face.u[1] * ny + face.u[2] * nz;
+        const rtx = face.u[0] - dotUN * nx;
+        const rty = face.u[1] - dotUN * ny;
+        const rtz = face.u[2] - dotUN * nz;
+        const tLen = Math.hypot(rtx, rty, rtz) || 1;
+
+        vertices[vi++] = nx * radius;
+        vertices[vi++] = ny * radius;
+        vertices[vi++] = nz * radius;
+        vertices[vi++] = nx;
+        vertices[vi++] = ny;
+        vertices[vi++] = nz;
+        vertices[vi++] = rtx / tLen;
+        vertices[vi++] = rty / tLen;
+        vertices[vi++] = rtz / tLen;
+        vertices[vi++] = uf;
+        vertices[vi++] = vf;
+      }
+    }
+
+    for (let iv = 0; iv < faceSegs; iv++) {
+      for (let iu = 0; iu < faceSegs; iu++) {
+        const a = baseVert + iv * cols + iu;
+        const b = a + 1;
+        const c = a + cols;
+        const d = c + 1;
+        indices[ii++] = a;
+        indices[ii++] = b;
+        indices[ii++] = c;
+        indices[ii++] = b;
+        indices[ii++] = d;
+        indices[ii++] = c;
+      }
     }
   }
 
@@ -753,17 +1121,8 @@ function mat4Mul(a: Float32Array, b: Float32Array): Float32Array {
   return out;
 }
 
-const RELIEF_PRESETS = [
-  { label: 'Flat', disp: 0.0, normal: 0.75 },
-  { label: 'Subtle', disp: 0.05, normal: 1.0 },
-  { label: 'Deep', disp: 0.12, normal: 1.35 },
-] as const;
-
-const POM_PRESETS = [
-  { label: 'Off', depth: 0.0 },
-  { label: 'Med', depth: 0.045 },
-  { label: 'Deep', depth: 0.09 },
-] as const;
+const MAX_RELIEF_DISP = 0.18;
+const MAX_POM_DEPTH = 0.22;
 
 export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   maps,
@@ -772,15 +1131,24 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   pixelGridRes,
   sunAngle,
   sunElevation,
+  frostSnow = 0,
+  animFrames,
+  animFrameIndex = 0,
+  animActive = false,
+  hudOverlaySlot,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sunEdgeRef = useRef<HTMLDivElement | null>(null);
 
   const [meshType, setMeshType] = useState<PreviewMeshType>('terrain');
   const [repeat, setRepeat] = useState<1 | 2 | 3>(2);
-  const [reliefIdx, setReliefIdx] = useState<number>(1);
-  const [pomIdx, setPomIdx] = useState<number>(0);
+  const [reliefAmount, setReliefAmount] = useState<number>(36);
+  const [pomAmount, setPomAmount] = useState<number>(0);
   const [orbitSun, setOrbitSun] = useState<boolean>(false);
+
+  const lastReliefRef = useRef<number>(36);
+  const lastPomRef = useRef<number>(45);
 
   const cameraRef = useRef({
     yaw: 0.58,
@@ -789,37 +1157,51 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     sunOrbitPhase: 0,
   });
 
+  const activeFrameSample =
+    animActive && animFrames && animFrames.length > 0 ? animFrames[0] : maps;
+
   const resolvedVoxelGrid =
-    pixelated && maps
-      ? Math.min(2048, Math.max(16, pixelGridRes ?? maps.height.width))
+    pixelated && activeFrameSample
+      ? Math.min(2048, Math.max(16, pixelGridRes ?? activeFrameSample.height.width))
       : 0;
 
   const stateRef = useRef({
     meshType,
     repeat,
-    reliefIdx,
-    pomIdx,
+    reliefAmount,
+    pomAmount,
     orbitSun,
     sunAngle,
     sunElevation,
+    frostSnow,
     voxelGrid: resolvedVoxelGrid,
+    animActive,
+    animFrameIndex,
   });
   stateRef.current = {
     meshType,
     repeat,
-    reliefIdx,
-    pomIdx,
+    reliefAmount,
+    pomAmount,
     orbitSun,
     sunAngle,
     sunElevation,
+    frostSnow,
     voxelGrid: resolvedVoxelGrid,
+    animActive,
+    animFrameIndex,
   };
+
+  type PbrTexSet = Record<'albedo' | 'normal' | 'height' | 'roughness' | 'ao', WebGLTexture>;
 
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
+    sunProg: WebGLProgram;
+    emptyVao: WebGLVertexArrayObject;
     meshes: Record<PreviewMeshType, MeshBuffers>;
-    textures: Record<'albedo' | 'normal' | 'height' | 'roughness' | 'ao', WebGLTexture>;
+    textures: PbrTexSet;
+    animFrameTextures: PbrTexSet[];
     hasMaps: boolean;
     needsRedraw: boolean;
   } | null>(null);
@@ -840,21 +1222,32 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const container = containerRef.current;
     if (!canvas || !container) return;
 
-    const gl = canvas.getContext('webgl2', {
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-    });
+    const gl =
+      canvas.getContext('webgl2', {
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+      }) ||
+      canvas.getContext('webgl2', {
+        antialias: true,
+        alpha: false,
+      }) ||
+      canvas.getContext('webgl2');
     if (!gl) return;
 
     let prog: WebGLProgram;
+    let sunProg: WebGLProgram;
+    let emptyVao: WebGLVertexArrayObject | null;
     let meshes: Record<PreviewMeshType, MeshBuffers>;
     try {
       prog = compileProgram(gl, PBR_3D_VS, PBR_3D_FS);
+      sunProg = compileProgram(gl, SUN_IND_VS, SUN_IND_FS);
+      emptyVao = gl.createVertexArray();
+      if (!emptyVao) throw new Error('Failed to create sun indicator VAO');
       meshes = {
-        terrain: createMeshBuffers(gl, buildGridGeometry(72, 2.75, true)),
-        sphere: createMeshBuffers(gl, buildSphereGeometry(72, 48, 1.05)),
-        plane: createMeshBuffers(gl, buildGridGeometry(72, 2.55, false)),
+        terrain: createMeshBuffers(gl, buildGridGeometry(112, 2.75, true)),
+        sphere: createMeshBuffers(gl, buildSphereGeometry(44, 1.05)),
+        plane: createMeshBuffers(gl, buildGridGeometry(112, 2.55, false)),
       };
     } catch (err) {
       console.error(err);
@@ -890,8 +1283,11 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     glStateRef.current = {
       gl,
       prog,
+      sunProg,
+      emptyVao,
       meshes,
       textures,
+      animFrameTextures: [],
       hasMaps: false,
       needsRedraw: true,
     };
@@ -919,6 +1315,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uHeightMap = gl.getUniformLocation(prog, 'uHeightMap');
     const uRepeat = gl.getUniformLocation(prog, 'uRepeat');
     const uDispScale = gl.getUniformLocation(prog, 'uDispScale');
+    const uIsSphere = gl.getUniformLocation(prog, 'uIsSphere');
     const uAlbedoMap = gl.getUniformLocation(prog, 'uAlbedoMap');
     const uNormalMap = gl.getUniformLocation(prog, 'uNormalMap');
     const uRoughnessMap = gl.getUniformLocation(prog, 'uRoughnessMap');
@@ -929,6 +1326,14 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uNormalStrength = gl.getUniformLocation(prog, 'uNormalStrength');
     const uPomDepth = gl.getUniformLocation(prog, 'uPomDepth');
     const uVoxelGrid = gl.getUniformLocation(prog, 'uVoxelGrid');
+    const uFrostSnow = gl.getUniformLocation(prog, 'uFrostSnow');
+
+    const uSunViewProj = gl.getUniformLocation(sunProg, 'uViewProj');
+    const uSunIndPos = gl.getUniformLocation(sunProg, 'uSunPos');
+    const uSunCamRight = gl.getUniformLocation(sunProg, 'uCamRight');
+    const uSunCamUp = gl.getUniformLocation(sunProg, 'uCamUp');
+    const uSunIndSize = gl.getUniformLocation(sunProg, 'uSize');
+    const uSunIndColor = gl.getUniformLocation(sunProg, 'uSunColor');
 
     const renderLoop = (now: number) => {
       rafId = requestAnimationFrame(renderLoop);
@@ -979,49 +1384,111 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const sunG = 0.96 - lowFactor * 0.18;
       const sunB = 0.88 - lowFactor * 0.34;
 
-      const relief = RELIEF_PRESETS[cfg.reliefIdx] ?? RELIEF_PRESETS[1];
-      const pom = POM_PRESETS[cfg.pomIdx] ?? POM_PRESETS[0];
+      const reliefNorm = Math.min(1, Math.max(0, cfg.reliefAmount / 100));
+      const pomNorm = Math.min(1, Math.max(0, cfg.pomAmount / 100));
+      const effectiveDisp = reliefNorm * MAX_RELIEF_DISP;
+      const normalStrength = 0.55 + reliefNorm * 1.15;
+      const isSphere = cfg.meshType === 'sphere';
       const mesh = st.meshes[cfg.meshType];
-      const meshRepeat = cfg.meshType === 'sphere' ? Math.max(1, cfg.repeat * 0.75) : cfg.repeat;
       // Scale POM depth naturally with UV tiling so real-world grass depth stays consistent at 1x/2x/3x
-      const effectivePomDepth = pom.depth * (meshRepeat / 2.0);
-      // Soften raw vertex displacement slightly when POM is active so crisp pixel raymarching leads
-      const effectiveDisp = pom.depth > 0 ? relief.disp * 0.5 : relief.disp;
+      const effectivePomDepth = pomNorm * MAX_POM_DEPTH * (cfg.repeat / 2.0);
 
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
-      gl.uniform1f(uRepeat, meshRepeat);
+      gl.uniform1f(uRepeat, cfg.repeat);
       gl.uniform1f(uDispScale, effectiveDisp);
+      gl.uniform1f(uIsSphere, isSphere ? 1.0 : 0.0);
       gl.uniform3f(uCamPos, eye[0], eye[1], eye[2]);
       gl.uniform3f(uSunDir, sunX, sunY, sunZ);
       gl.uniform3f(uSunColor, sunR, sunG, sunB);
-      gl.uniform1f(uNormalStrength, relief.normal);
+      gl.uniform1f(uNormalStrength, normalStrength);
       gl.uniform1f(uPomDepth, effectivePomDepth);
       gl.uniform1f(uVoxelGrid, cfg.voxelGrid);
+      gl.uniform1f(uFrostSnow, cfg.frostSnow);
+
+      const useAnimTex = cfg.animActive && st.animFrameTextures.length > 0;
+      const frameCount = st.animFrameTextures.length;
+      const frameIdx = useAnimTex
+        ? ((Math.floor(cfg.animFrameIndex) % frameCount) + frameCount) % frameCount
+        : 0;
+      const activeTextures = useAnimTex ? st.animFrameTextures[frameIdx] : st.textures;
 
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, st.textures.albedo);
+      gl.bindTexture(gl.TEXTURE_2D, activeTextures.albedo);
       gl.uniform1i(uAlbedoMap, 0);
 
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, st.textures.normal);
+      gl.bindTexture(gl.TEXTURE_2D, activeTextures.normal);
       gl.uniform1i(uNormalMap, 1);
 
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, st.textures.height);
+      gl.bindTexture(gl.TEXTURE_2D, activeTextures.height);
       gl.uniform1i(uHeightMap, 2);
 
       gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, st.textures.roughness);
+      gl.bindTexture(gl.TEXTURE_2D, activeTextures.roughness);
       gl.uniform1i(uRoughnessMap, 3);
 
       gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, st.textures.ao);
+      gl.bindTexture(gl.TEXTURE_2D, activeTextures.ao);
       gl.uniform1i(uAoMap, 4);
 
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_INT, 0);
       gl.bindVertexArray(null);
+
+      // Flat simple orbiting sun indicator (3D depth-tested billboard + edge fallback when off-screen)
+      const edgeEl = sunEdgeRef.current;
+      if (cfg.orbitSun) {
+        const sunOrbitRadius = isSphere ? 1.56 : 1.78;
+        const sx = sunX * sunOrbitRadius;
+        const sy = sunY * sunOrbitRadius;
+        const sz = sunZ * sunOrbitRadius;
+
+        gl.useProgram(sunProg);
+        gl.uniformMatrix4fv(uSunViewProj, false, viewProj);
+        gl.uniform3f(uSunIndPos, sx, sy, sz);
+        gl.uniform3f(uSunCamRight, view[0], view[4], view[8]);
+        gl.uniform3f(uSunCamUp, view[1], view[5], view[9]);
+        gl.uniform1f(uSunIndSize, 0.105);
+        gl.uniform3f(uSunIndColor, sunR, sunG, sunB);
+
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.bindVertexArray(st.emptyVao);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.bindVertexArray(null);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+
+        if (edgeEl) {
+          const cx = viewProj[0] * sx + viewProj[4] * sy + viewProj[8] * sz + viewProj[12];
+          const cy = viewProj[1] * sx + viewProj[5] * sy + viewProj[9] * sz + viewProj[13];
+          const cw = viewProj[3] * sx + viewProj[7] * sy + viewProj[11] * sz + viewProj[15];
+          const invW = Math.abs(cw) > 1e-4 ? 1 / cw : 1e4;
+          const ndcX = cx * invW;
+          const ndcY = cy * invW;
+          const inView = cw > 0 && Math.abs(ndcX) <= 0.93 && Math.abs(ndcY) <= 0.89;
+
+          if (inView) {
+            edgeEl.style.opacity = '0';
+          } else {
+            let dirX = cw >= 0 ? ndcX : -ndcX;
+            let dirY = cw >= 0 ? ndcY : -ndcY;
+            const maxX = 0.91;
+            const maxY = 0.85;
+            const scale = Math.max(Math.abs(dirX) / maxX, Math.abs(dirY) / maxY, 1);
+            dirX /= scale;
+            dirY /= scale;
+            edgeEl.style.left = `${(dirX * 0.5 + 0.5) * 100}%`;
+            edgeEl.style.top = `${(0.5 - dirY * 0.5) * 100}%`;
+            edgeEl.style.opacity = '0.9';
+          }
+        }
+      } else if (edgeEl) {
+        edgeEl.style.opacity = '0';
+      }
     };
 
     rafId = requestAnimationFrame(renderLoop);
@@ -1039,13 +1506,20 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
         for (const t of Object.values(st.textures)) {
           gl.deleteTexture(t);
         }
+        for (const set of st.animFrameTextures) {
+          for (const t of Object.values(set)) {
+            gl.deleteTexture(t);
+          }
+        }
+        gl.deleteVertexArray(st.emptyVao);
+        gl.deleteProgram(st.sunProg);
         gl.deleteProgram(st.prog);
         glStateRef.current = null;
       }
     };
   }, []);
 
-  // Upload updated PBR texture maps whenever the generator updates
+  // Upload updated static PBR texture maps whenever the generator updates
   useEffect(() => {
     const st = glStateRef.current;
     if (!st || !maps) return;
@@ -1078,9 +1552,84 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     st.needsRedraw = true;
   }, [maps, tile, pixelated]);
 
+  // Upload pre-baked 5-map PBR animation loop frames ONCE into WebGL2 textures for zero-stutter 60fps 3D playback
   useEffect(() => {
+    const st = glStateRef.current;
+    if (!st) return;
+    const { gl } = st;
+
+    // Dispose any previous animated frame textures
+    if (st.animFrameTextures.length > 0 && !gl.isContextLost()) {
+      for (const set of st.animFrameTextures) {
+        for (const t of Object.values(set)) {
+          gl.deleteTexture(t);
+        }
+      }
+    }
+    st.animFrameTextures = [];
+
+    if (!animFrames || animFrames.length === 0 || gl.isContextLost()) {
+      st.needsRedraw = true;
+      return;
+    }
+
+    const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
+    const minFilter = pixelated ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR;
+    const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
+
+    const createUploadedTex = (source: HTMLCanvasElement): WebGLTexture => {
+      const tex = gl.createTexture();
+      if (!tex) throw new Error('3D anim texture alloc failed');
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
+      if (!pixelated) {
+        gl.generateMipmap(gl.TEXTURE_2D);
+      }
+      return tex;
+    };
+
+    try {
+      const uploaded: PbrTexSet[] = [];
+      for (const frame of animFrames) {
+        uploaded.push({
+          albedo: createUploadedTex(frame.albedo),
+          normal: createUploadedTex(frame.normal),
+          height: createUploadedTex(frame.height),
+          roughness: createUploadedTex(frame.roughness),
+          ao: createUploadedTex(frame.ao),
+        });
+      }
+      st.animFrameTextures = uploaded;
+      st.hasMaps = true;
+      st.needsRedraw = true;
+    } catch {
+      st.animFrameTextures = [];
+    }
+  }, [animFrames, tile, pixelated]);
+
+  useEffect(() => {
+    if (meshType !== 'sphere') {
+      cameraRef.current.pitch = Math.min(1.48, Math.max(0.12, cameraRef.current.pitch));
+    }
     requestRedraw();
-  }, [meshType, repeat, reliefIdx, pomIdx, orbitSun, sunAngle, sunElevation, resolvedVoxelGrid]);
+  }, [
+    meshType,
+    repeat,
+    reliefAmount,
+    pomAmount,
+    orbitSun,
+    sunAngle,
+    sunElevation,
+    frostSnow,
+    resolvedVoxelGrid,
+    animActive,
+    animFrameIndex,
+  ]);
 
   // Wheel zoom
   useEffect(() => {
@@ -1090,7 +1639,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       e.preventDefault();
       e.stopPropagation();
       const cam = cameraRef.current;
-      cam.distance = Math.min(5.8, Math.max(1.75, cam.distance * Math.exp(e.deltaY * 0.0014)));
+      cam.distance = Math.min(5.8, Math.max(1.65, cam.distance * Math.exp(e.deltaY * 0.0014)));
       requestRedraw();
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -1098,7 +1647,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, input, [data-hud-interactive]')) return;
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -1131,16 +1680,19 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
       cameraRef.current.distance = Math.min(
         5.8,
-        Math.max(1.75, pinchRef.current.distance * (pinchRef.current.dist / curDist))
+        Math.max(1.65, pinchRef.current.distance * (pinchRef.current.dist / curDist))
       );
       requestRedraw();
     } else if (pointersRef.current.size === 1 && dragRef.current) {
       const dx = e.clientX - dragRef.current.x;
       const dy = e.clientY - dragRef.current.y;
+      const isFreeSphere = stateRef.current.meshType === 'sphere';
+      const minPitch = isFreeSphere ? -1.52 : 0.12;
+      const maxPitch = isFreeSphere ? 1.52 : 1.48;
       cameraRef.current.yaw = dragRef.current.yaw - dx * 0.008;
       cameraRef.current.pitch = Math.min(
-        1.48,
-        Math.max(0.12, dragRef.current.pitch + dy * 0.007)
+        maxPitch,
+        Math.max(minPitch, dragRef.current.pitch + dy * 0.007)
       );
       requestRedraw();
     }
@@ -1172,16 +1724,33 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
       onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+        if ((e.target as HTMLElement).closest('button, input, [data-hud-interactive]')) return;
         resetCamera();
       }}
       className="absolute inset-0 z-10 cursor-grab touch-none select-none overflow-hidden bg-[#0a0e0b] active:cursor-grabbing"
     >
       <canvas ref={canvasRef} className="block h-full w-full" />
 
-      {/* Bottom Interactive 3D Material Studio HUD */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
-        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md">
+      {/* Flat edge-clamped sun direction marker when Orbit Sun moves outside the viewport frame */}
+      <div
+        ref={sunEdgeRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute z-15 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[#f2d084]/80 opacity-0 transition-opacity duration-150"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-[#f5d58e]" />
+      </div>
+
+      {/* Bottom Interactive 3D Material Studio HUD (+ optional Animation Transport bar stacked cleanly above) */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex flex-col items-center gap-2 px-3">
+        {hudOverlaySlot && (
+          <div data-hud-interactive="true" className="pointer-events-auto flex justify-center">
+            {hudOverlaySlot}
+          </div>
+        )}
+        <div
+          data-hud-interactive="true"
+          className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+        >
           {/* Mesh Switcher */}
           <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
             {(
@@ -1232,34 +1801,97 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
           <div className="mx-0.5 hidden h-4 w-px bg-[#223028] sm:block" />
 
-          {/* Displacement / Relief Depth */}
-          <button
-            type="button"
-            onClick={() => setReliefIdx((i) => (i + 1) % RELIEF_PRESETS.length)}
-            className={`${btnBase} border border-[#1f2b24] bg-[#131917] text-[#c7d6cc] hover:border-[#2d3e34] hover:text-[#e3ebe5]`}
-            title="Cycle 3D mesh displacement & normal strength"
+          {/* Continuous 3D Relief (Vertex Displacement + Normal Strength) Slider */}
+          <div
+            className="inline-flex items-center gap-1.5 rounded-[6px] border border-[#1f2b24] bg-[#131917] px-2 py-1"
+            title="Adjust 3D mesh displacement and normal relief strength"
           >
-            <span>Relief:</span>
-            <span className="font-mono text-[#82d474]">{RELIEF_PRESETS[reliefIdx].label}</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (reliefAmount > 0) {
+                  lastReliefRef.current = reliefAmount;
+                  setReliefAmount(0);
+                } else {
+                  setReliefAmount(lastReliefRef.current || 36);
+                }
+              }}
+              className="cursor-pointer text-[11px] font-medium text-[#b5c6bb] transition hover:text-[#e3ebe5]"
+              title="Click to toggle Relief on/off"
+            >
+              Relief
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={reliefAmount}
+              aria-label="3D Relief Amount"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (v > 0) lastReliefRef.current = v;
+                setReliefAmount(v);
+              }}
+              className="studio-range !w-14 sm:!w-16"
+            />
+            <span className="w-7 text-right font-mono text-[10px] tabular-nums text-[#82d474]">
+              {reliefAmount}%
+            </span>
+          </div>
 
-          {/* Parallax Occlusion Mapping (POM) Preview Toggle */}
-          <button
-            type="button"
-            onClick={() => setPomIdx((i) => (i + 1) % POM_PRESETS.length)}
+          {/* Continuous Parallax Occlusion Mapping (POM) Depth Slider */}
+          <div
             className={[
-              btnBase,
-              'border',
-              pomIdx > 0
-                ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#92e084]'
-                : 'border-[#1f2b24] bg-[#131917] text-[#9cb0a3] hover:border-[#2d3e34] hover:text-[#e3ebe5]',
+              'inline-flex items-center gap-1.5 rounded-[6px] border px-2 py-1 transition',
+              pomAmount > 0
+                ? 'border-[#66b858]/50 bg-[#66b858]/14'
+                : 'border-[#1f2b24] bg-[#131917]',
             ].join(' ')}
-            title="Parallax Occlusion Mapping + micro self-shadowing preview (uses the exported Height map)"
+            title="Adjust Parallax Occlusion Mapping depth and micro self-shadowing (uses the Height map)"
           >
-            <Layers className="h-3 w-3" />
-            <span>POM:</span>
-            <span className="font-mono">{POM_PRESETS[pomIdx].label}</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (pomAmount > 0) {
+                  lastPomRef.current = pomAmount;
+                  setPomAmount(0);
+                } else {
+                  setPomAmount(lastPomRef.current || 45);
+                }
+              }}
+              className={[
+                'inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium transition',
+                pomAmount > 0 ? 'text-[#92e084]' : 'text-[#9cb0a3] hover:text-[#e3ebe5]',
+              ].join(' ')}
+              title="Click to toggle POM on/off"
+            >
+              <Layers className="h-3 w-3" />
+              <span>POM</span>
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={pomAmount}
+              aria-label="POM Depth"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (v > 0) lastPomRef.current = v;
+                setPomAmount(v);
+              }}
+              className="studio-range !w-14 sm:!w-16"
+            />
+            <span
+              className={[
+                'w-7 text-right font-mono text-[10px] tabular-nums',
+                pomAmount > 0 ? 'text-[#92e084]' : 'text-[#7f9185]',
+              ].join(' ')}
+            >
+              {pomAmount === 0 ? 'Off' : `${pomAmount}%`}
+            </span>
+          </div>
 
           {/* Orbit Sun Light */}
           <button
@@ -1272,7 +1904,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
                 ? 'border-[#d4a858]/50 bg-[#d4a858]/16 text-[#f0cb7e]'
                 : 'border-[#1f2b24] bg-[#131917] text-[#9cb0a3] hover:border-[#2d3e34] hover:text-[#e3ebe5]',
             ].join(' ')}
-            title="Orbit sun light around material to inspect normal and roughness"
+            title="Orbit sun light around material with a live sun position indicator"
           >
             <Sun className="h-3 w-3" />
             <span>Orbit Sun</span>

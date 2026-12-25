@@ -32,7 +32,7 @@ export const PBR_MAP_CHANNELS: PbrMapChannelInfo[] = [
     label: 'Height',
     shortLabel: 'Height',
     fileSuffix: 'height',
-    description: 'Grayscale height map (for POM & displacement)',
+    description: 'Grayscale height map with level water puddles & emergent turf (for POM & displacement)',
   },
   {
     id: 'roughness',
