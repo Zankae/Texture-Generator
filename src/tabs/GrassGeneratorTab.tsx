@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Dices,
   Download,
   Grid2X2,
+  Layers,
   Play,
   SlidersHorizontal,
   Square,
@@ -10,9 +12,17 @@ import {
 import { StudioSidebar } from '../components/StudioSidebar';
 import { ZoomableCanvasViewport } from '../components/ZoomableCanvasViewport';
 import {
+  clampResolutionForLod,
   DEFAULT_PARAMS,
-  RESOLUTIONS,
+  DEFAULT_RESOLUTION_BY_LOD,
+  DETAIL_LEVEL_BY_KEY,
+  formatResolutionLabel,
+  getNextDetailLevel,
+  isValidDetailLevel,
+  isValidResolution,
+  RESOLUTIONS_BY_LOD,
   SLIDER_BY_KEY,
+  type DetailLevel,
   type GrassParams,
   type LayerDirtyScope,
   type ParamKey,
@@ -32,13 +42,15 @@ import {
   type UserPreset,
 } from '../presets/presetStore';
 
-const STORAGE_KEY = 'texture-generator-grass-v4';
-const LEGACY_STORAGE_KEY = 'texture-generator-grass-v3';
+const STORAGE_KEY = 'texture-generator-grass-v5';
+const LEGACY_STORAGE_KEYS = ['texture-generator-grass-v4', 'texture-generator-grass-v3'];
 
 interface SavedGrassWorkspace {
   params: GrassParams;
   activePresetId: string | null;
+  detailLevel: DetailLevel;
   resolution: TextureResolution;
+  resolutionsByLod: Record<DetailLevel, TextureResolution>;
   tile: boolean;
   seed: number;
 }
@@ -70,18 +82,53 @@ function mergeScopes(
 
 function loadSavedGrass(): SavedGrassWorkspace | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+    let raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      for (const k of LEGACY_STORAGE_KEYS) {
+        raw = localStorage.getItem(k);
+        if (raw) break;
+      }
+    }
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SavedGrassWorkspace>;
     if (!parsed.params || typeof parsed.seed !== 'number') return null;
+
     const mergedParams = { ...DEFAULT_PARAMS, ...parsed.params };
-    const validRes = [1024, 2048, 3072, 4096].includes(Number(parsed.resolution))
-      ? (parsed.resolution as TextureResolution)
-      : 1024;
+    const detailLevel: DetailLevel = isValidDetailLevel(parsed.detailLevel)
+      ? parsed.detailLevel
+      : 'high';
+
+    const savedByLod = parsed.resolutionsByLod;
+    const resolutionsByLod: Record<DetailLevel, TextureResolution> = {
+      low:
+        savedByLod && isValidResolution(savedByLod.low)
+          ? clampResolutionForLod(savedByLod.low, 'low')
+          : DEFAULT_RESOLUTION_BY_LOD.low,
+      medium:
+        savedByLod && isValidResolution(savedByLod.medium)
+          ? clampResolutionForLod(savedByLod.medium, 'medium')
+          : DEFAULT_RESOLUTION_BY_LOD.medium,
+      high:
+        savedByLod && isValidResolution(savedByLod.high)
+          ? clampResolutionForLod(savedByLod.high, 'high')
+          : DEFAULT_RESOLUTION_BY_LOD.high,
+      max:
+        savedByLod && isValidResolution(savedByLod.max)
+          ? clampResolutionForLod(savedByLod.max, 'max')
+          : DEFAULT_RESOLUTION_BY_LOD.max,
+    };
+
+    const validRes = isValidResolution(parsed.resolution)
+      ? clampResolutionForLod(parsed.resolution, detailLevel)
+      : resolutionsByLod[detailLevel];
+    resolutionsByLod[detailLevel] = validRes;
+
     return {
       params: mergedParams,
       activePresetId: parsed.activePresetId ?? null,
+      detailLevel,
       resolution: validRes,
+      resolutionsByLod,
       tile: Boolean(parsed.tile),
       seed: parsed.seed > 0 ? parsed.seed : 719341,
     };
@@ -91,14 +138,17 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
 }
 
 export interface GrassToolbarState {
+  detailLevel: DetailLevel;
   resolution: TextureResolution;
   tile: boolean;
   tileGrid: TileGridSize;
   showSeams: boolean;
   seedInput: string;
   isGenerating: boolean;
+  isExporting: boolean;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  onCycleDetailLevel: () => void;
   onSelectResolution: (res: TextureResolution) => void;
   onToggleTile: () => void;
   onCycleTileGrid: () => void;
@@ -127,8 +177,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [activePresetId, setActivePresetId] = useState<string | null>(
     () => initialSaved.current?.activePresetId ?? null
   );
+  const [detailLevel, setDetailLevel] = useState<DetailLevel>(
+    () => initialSaved.current?.detailLevel ?? 'high'
+  );
+  const [resolutionsByLod, setResolutionsByLod] = useState<
+    Record<DetailLevel, TextureResolution>
+  >(
+    () =>
+      initialSaved.current?.resolutionsByLod ?? {
+        ...DEFAULT_RESOLUTION_BY_LOD,
+      }
+  );
   const [resolution, setResolution] = useState<TextureResolution>(
-    () => initialSaved.current?.resolution ?? 1024
+    () => initialSaved.current?.resolution ?? DEFAULT_RESOLUTION_BY_LOD.high
   );
   const [tile, setTile] = useState<boolean>(() => initialSaved.current?.tile ?? false);
   const [tileGrid, setTileGrid] = useState<TileGridSize>(1);
@@ -141,6 +202,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
 
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [progress, setProgress] = useState<RenderProgress>({
     label: '',
@@ -158,23 +220,35 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const hideProgressTimerRef = useRef<number | null>(null);
   const pendingScopeRef = useRef<LayerDirtyScope | 'all' | null>(null);
 
-  // Latest state refs for zero-stale RAF/timer/context-recovery callbacks
   const latestRef = useRef({
     params,
+    detailLevel,
     resolution,
+    resolutionsByLod,
     seed,
     tile,
     tileGrid,
     showSeams,
   });
-  latestRef.current = { params, resolution, seed, tile, tileGrid, showSeams };
+  latestRef.current = {
+    params,
+    detailLevel,
+    resolution,
+    resolutionsByLod,
+    seed,
+    tile,
+    tileGrid,
+    showSeams,
+  };
 
   useEffect(() => {
     try {
       const payload: SavedGrassWorkspace = {
         params,
         activePresetId,
+        detailLevel,
         resolution,
+        resolutionsByLod,
         tile,
         seed,
       };
@@ -182,7 +256,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     } catch {
       // Ignore quota errors
     }
-  }, [params, activePresetId, resolution, tile, seed]);
+  }, [params, activePresetId, detailLevel, resolution, resolutionsByLod, tile, seed]);
 
   const clearScheduledWork = useCallback(() => {
     if (scrubRafRef.current !== null) {
@@ -203,6 +277,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const executeRender = useCallback(
     (opts: {
       scope: LayerDirtyScope | 'all';
+      detailLevel: DetailLevel;
       params: GrassParams;
       resolution: TextureResolution;
       workResolution?: number;
@@ -228,6 +303,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
       renderHandleRef.current = engine.renderDirty({
         scope: opts.scope,
+        detailLevel: opts.detailLevel,
         params: opts.params,
         resolution: opts.resolution,
         workResolution: opts.workResolution,
@@ -262,6 +338,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const runFullGenerate = useCallback(
     (opts: {
+      detailLevel: DetailLevel;
       params: GrassParams;
       resolution: TextureResolution;
       seed: number;
@@ -272,6 +349,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       clearScheduledWork();
       executeRender({
         scope: opts.scope ?? 'all',
+        detailLevel: opts.detailLevel,
         params: opts.params,
         resolution: opts.resolution,
         workResolution: opts.resolution,
@@ -289,6 +367,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     (
       key: ParamKey,
       nextParams: GrassParams,
+      curLod: DetailLevel,
       curRes: TextureResolution,
       curSeed: number,
       curTile: boolean
@@ -297,11 +376,15 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       if (!engine) return;
       const scope = SLIDER_BY_KEY[key].scope;
 
-      // Ultra-fast (<2ms even at full 4K!) single-layer GPU updates: run immediately at full current resolution!
+      // Ultra-fast (<2ms even at 4K!) single-layer GPU updates: run immediately!
       if (scope === 'composite' || scope === 'clover' || scope === 'ground') {
-        const curWorkRes = engine.getCurrentWorkResolution() || curRes;
+        const curWorkRes =
+          curLod === 'low'
+            ? engine.computeEffectivePixelGrid(curRes, nextParams)
+            : engine.getCurrentWorkResolution() || Math.min(curRes, engine.getMaxResolution());
         executeRender({
           scope,
+          detailLevel: curLod,
           params: nextParams,
           resolution: curRes,
           workResolution: curWorkRes,
@@ -313,8 +396,6 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       }
 
       // Grass / Lighting / Terrain updates: coalesce rapid drag ticks into 1 RAF pass.
-      // At 1K–2K, runs directly at native full resolution; at 3K–4K, runs crisp 1536px while scrubbing
-      // and auto-upgrades to full 3K/4K 140ms after you pause dragging!
       pendingScopeRef.current = mergeScopes(pendingScopeRef.current, scope);
 
       if (scrubRafRef.current === null) {
@@ -323,10 +404,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           const mergedScope = pendingScopeRef.current ?? 'grass';
           pendingScopeRef.current = null;
           const st = latestRef.current;
+          const maxGpuRes = engine.getMaxResolution();
+          const targetPreviewRes = Math.min(st.resolution, maxGpuRes);
 
-          const interactiveRes = st.resolution > 2048 ? 1536 : st.resolution;
+          let interactiveRes: number = targetPreviewRes;
+          if (st.detailLevel === 'max') {
+            interactiveRes = Math.min(targetPreviewRes, 1280);
+          } else if (st.detailLevel === 'high' || st.detailLevel === 'medium') {
+            interactiveRes = targetPreviewRes > 2048 ? 1536 : targetPreviewRes;
+          }
+
           executeRender({
             scope: mergedScope,
+            detailLevel: st.detailLevel,
             params: st.params,
             resolution: st.resolution,
             workResolution: interactiveRes,
@@ -335,16 +425,17 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             showProgressUi: false,
           });
 
-          // If scrubbing at 3K/4K, seamlessly refine to full resolution once finger/mouse pauses
-          if (interactiveRes < st.resolution) {
+          if (st.detailLevel !== 'low' && interactiveRes < targetPreviewRes) {
             if (fullResTimerRef.current !== null) {
               window.clearTimeout(fullResTimerRef.current);
             }
+            const refineDelay = st.detailLevel === 'max' ? 190 : 140;
             fullResTimerRef.current = window.setTimeout(() => {
               fullResTimerRef.current = null;
               const latest = latestRef.current;
               executeRender({
                 scope: 'all',
+                detailLevel: latest.detailLevel,
                 params: latest.params,
                 resolution: latest.resolution,
                 workResolution: latest.resolution,
@@ -352,7 +443,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 tile: latest.tile,
                 showProgressUi: true,
               });
-            }, 140);
+            }, refineDelay);
           }
         });
       }
@@ -374,6 +465,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         const st = latestRef.current;
         executeRender({
           scope: 'all',
+          detailLevel: st.detailLevel,
           params: st.params,
           resolution: st.resolution,
           workResolution: st.resolution,
@@ -390,7 +482,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      clearScheduledWork();
       renderHandleRef.current?.cancel();
+      setIsGenerating(false);
+      setProgressVisible(false);
+      setWebglError('Graphics context was paused by the browser. Recovering…');
     };
     const onContextRestored = () => {
       initEngine();
@@ -416,7 +512,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     const engine = engineRef.current;
     if (!engine || engine.getCurrentWorkResolution() === 0) return;
     const st = latestRef.current;
-    engine.compositeToCanvas(st.params, st.seed, st.tile, { tileGrid, showSeams });
+    engine.compositeToCanvas(st.detailLevel, st.params, st.resolution, st.seed, st.tile, {
+      tileGrid,
+      showSeams,
+    });
   }, [tileGrid, showSeams]);
 
   const handleChangeParam = useCallback(
@@ -426,12 +525,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         const next = { ...prev, [key]: value };
         latestRef.current.params = next;
         if (liveUpdate) {
-          scheduleIncrementalUpdate(key, next, resolution, seed, tile);
+          scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
         }
         return next;
       });
     },
-    [liveUpdate, scheduleIncrementalUpdate, resolution, seed, tile]
+    [liveUpdate, scheduleIncrementalUpdate, detailLevel, resolution, seed, tile]
   );
 
   const handleResetParam = useCallback(
@@ -441,22 +540,43 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         const next = { ...prev, [key]: DEFAULT_PARAMS[key] };
         latestRef.current.params = next;
         if (liveUpdate) {
-          scheduleIncrementalUpdate(key, next, resolution, seed, tile);
+          scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
         }
         return next;
       });
     },
-    [liveUpdate, scheduleIncrementalUpdate, resolution, seed, tile]
+    [liveUpdate, scheduleIncrementalUpdate, detailLevel, resolution, seed, tile]
   );
 
   const handleResetAll = useCallback(() => {
     const nextParams = { ...DEFAULT_PARAMS };
     setParams(nextParams);
     setActivePresetId(null);
-    runFullGenerate({ params: nextParams, resolution, seed, tile });
-  }, [resolution, seed, tile, runFullGenerate]);
+    runFullGenerate({ detailLevel, params: nextParams, resolution, seed, tile });
+  }, [detailLevel, resolution, seed, tile, runFullGenerate]);
 
-  // Custom User Preset handlers
+  // Cycle Detail Level: Low → Medium → High → Max → Low
+  const handleCycleDetailLevel = useCallback(() => {
+    const st = latestRef.current;
+    const nextLod = getNextDetailLevel(st.detailLevel);
+    const nextRes = clampResolutionForLod(st.resolutionsByLod[nextLod], nextLod);
+
+    latestRef.current.detailLevel = nextLod;
+    latestRef.current.resolution = nextRes;
+    setDetailLevel(nextLod);
+    setResolution(nextRes);
+    setActivePresetId(null);
+
+    runFullGenerate({
+      detailLevel: nextLod,
+      params: st.params,
+      resolution: nextRes,
+      seed: st.seed,
+      tile: st.tile,
+    });
+  }, [runFullGenerate]);
+
+  // Custom User Preset handlers (remember & restore Detail Level!)
   const handleSavePreset = useCallback(
     (name: string, favorite: boolean, thumbnail: string) => {
       const id = `preset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -470,6 +590,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         seed,
         tile,
         resolution,
+        detailLevel,
         createdAt: Date.now(),
       };
       setPresets((prev) => {
@@ -479,21 +600,36 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       });
       setActivePresetId(id);
     },
-    [params, seed, tile, resolution]
+    [params, seed, tile, resolution, detailLevel]
   );
 
   const handleSelectUserPreset = useCallback(
     (preset: UserPreset<GrassParams>) => {
       const mergedParams = { ...DEFAULT_PARAMS, ...preset.params };
+      const restoredLod: DetailLevel = isValidDetailLevel(preset.detailLevel)
+        ? preset.detailLevel
+        : 'high';
+      const restoredRes = clampResolutionForLod(preset.resolution, restoredLod);
+
+      latestRef.current.params = mergedParams;
+      latestRef.current.detailLevel = restoredLod;
+      latestRef.current.resolution = restoredRes;
+      latestRef.current.seed = preset.seed;
+      latestRef.current.tile = preset.tile;
+
       setParams(mergedParams);
+      setDetailLevel(restoredLod);
+      setResolution(restoredRes);
+      setResolutionsByLod((prev) => ({ ...prev, [restoredLod]: restoredRes }));
       setSeed(preset.seed);
       setSeedInput(String(preset.seed));
       setTile(preset.tile);
-      setResolution(preset.resolution);
       setActivePresetId(preset.id);
+
       runFullGenerate({
+        detailLevel: restoredLod,
         params: mergedParams,
-        resolution: preset.resolution,
+        resolution: restoredRes,
         seed: preset.seed,
         tile: preset.tile,
       });
@@ -524,30 +660,33 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     const engine = engineRef.current;
     if (!engine) return '';
     return engine.withSingleTileFrame(
+      detailLevel,
       params,
+      resolution,
       seed,
       tile,
       { tileGrid, showSeams },
-      (canvas) => captureCanvasThumbnail(canvas, 128)
+      (canvas) => captureCanvasThumbnail(canvas, 128, detailLevel === 'low')
     );
-  }, [params, seed, tile, tileGrid, showSeams]);
+  }, [detailLevel, params, resolution, seed, tile, tileGrid, showSeams]);
 
   const handleSelectResolution = useCallback(
     (nextRes: TextureResolution) => {
       if (nextRes === resolution) return;
       latestRef.current.resolution = nextRes;
       setResolution(nextRes);
-      runFullGenerate({ params, resolution: nextRes, seed, tile });
+      setResolutionsByLod((prev) => ({ ...prev, [detailLevel]: nextRes }));
+      runFullGenerate({ detailLevel, params, resolution: nextRes, seed, tile });
     },
-    [resolution, params, seed, tile, runFullGenerate]
+    [detailLevel, resolution, params, seed, tile, runFullGenerate]
   );
 
   const handleToggleTile = useCallback(() => {
     const nextTile = !tile;
     latestRef.current.tile = nextTile;
     setTile(nextTile);
-    runFullGenerate({ params, resolution, seed, tile: nextTile });
-  }, [tile, params, resolution, seed, runFullGenerate]);
+    runFullGenerate({ detailLevel, params, resolution, seed, tile: nextTile });
+  }, [detailLevel, tile, params, resolution, seed, runFullGenerate]);
 
   const handleCommitSeed = useCallback(() => {
     const parsed = parseInt(seedInput, 10);
@@ -555,16 +694,16 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     latestRef.current.seed = valid;
     setSeed(valid);
     setSeedInput(String(valid));
-    runFullGenerate({ params, resolution, seed: valid, tile });
-  }, [seedInput, params, resolution, tile, runFullGenerate]);
+    runFullGenerate({ detailLevel, params, resolution, seed: valid, tile });
+  }, [detailLevel, seedInput, params, resolution, tile, runFullGenerate]);
 
   const handleNewSeed = useCallback(() => {
     const nextSeed = Math.floor(Math.random() * 900000) + 100000;
     latestRef.current.seed = nextSeed;
     setSeed(nextSeed);
     setSeedInput(String(nextSeed));
-    runFullGenerate({ params, resolution, seed: nextSeed, tile });
-  }, [params, resolution, tile, runFullGenerate]);
+    runFullGenerate({ detailLevel, params, resolution, seed: nextSeed, tile });
+  }, [detailLevel, params, resolution, tile, runFullGenerate]);
 
   const handleStop = useCallback(() => {
     clearScheduledWork();
@@ -575,29 +714,71 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleDownload = useCallback(() => {
     const engine = engineRef.current;
-    if (!engine) return;
+    if (!engine || isExporting) return;
 
     const triggerBlobDownload = async () => {
-      const tileTag = tile ? '_tile' : '';
-      const filename = `grass_${resolution}${tileTag}_seed${seed}.png`;
-      const blob = await engine.exportPNGBlob(params, seed, tile, {
-        tileGrid: latestRef.current.tileGrid,
-        showSeams: latestRef.current.showSeams,
-      });
-      if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.download = filename;
-      link.href = url;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setIsExporting(true);
+      const isTiled8K = resolution > engine.getMaxResolution();
+      if (isTiled8K) {
+        setProgressVisible(true);
+        setProgress({
+          label: `Baking ${formatResolutionLabel(resolution)}`,
+          pct: 2,
+          renderedBlades: 0,
+          totalBlades: 0,
+        });
+      }
+
+      try {
+        const resTag = formatResolutionLabel(resolution);
+        const tileTag = tile ? '_tile' : '';
+        const filename = `grass_${detailLevel}_${resTag}${tileTag}_seed${seed}.png`;
+        const blob = await engine.exportPNGBlob(
+          detailLevel,
+          params,
+          resolution,
+          seed,
+          tile,
+          {
+            tileGrid: latestRef.current.tileGrid,
+            showSeams: latestRef.current.showSeams,
+          },
+          (pct) => {
+            setProgress({
+              label: `Baking ${resTag}`,
+              pct,
+              renderedBlades: 0,
+              totalBlades: 0,
+            });
+          }
+        );
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.download = filename;
+        link.href = url;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } finally {
+        setIsExporting(false);
+        if (isTiled8K) {
+          hideProgressTimerRef.current = window.setTimeout(() => {
+            setProgressVisible(false);
+          }, 400);
+        }
+      }
     };
 
-    // Ensure exported PNG is always full target resolution (even if user clicked PNG immediately after scrubbing 4K)
-    if (engine.getCurrentWorkResolution() < Math.min(resolution, engine.getMaxResolution())) {
+    const expectedWorkRes =
+      detailLevel === 'low'
+        ? engine.computeEffectivePixelGrid(resolution, params)
+        : Math.min(resolution, engine.getMaxResolution());
+
+    if (resolution <= engine.getMaxResolution() && engine.getCurrentWorkResolution() < expectedWorkRes) {
       runFullGenerate({
+        detailLevel,
         params,
         resolution,
         seed,
@@ -609,7 +790,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     } else {
       void triggerBlobDownload();
     }
-  }, [params, resolution, seed, tile, runFullGenerate]);
+  }, [detailLevel, params, resolution, seed, tile, isExporting, runFullGenerate]);
 
   const handleCycleTileGrid = useCallback(() => {
     setTileGrid((cur) => {
@@ -620,14 +801,17 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   }, []);
 
   const toolbarState: GrassToolbarState = {
+    detailLevel,
     resolution,
     tile,
     tileGrid,
     showSeams,
     seedInput,
     isGenerating,
+    isExporting,
     sidebarOpen,
     onToggleSidebar: () => setSidebarOpen((v) => !v),
+    onCycleDetailLevel: handleCycleDetailLevel,
     onSelectResolution: handleSelectResolution,
     onToggleTile: handleToggleTile,
     onCycleTileGrid: handleCycleTileGrid,
@@ -635,7 +819,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onChangeSeedInput: setSeedInput,
     onCommitSeed: handleCommitSeed,
     onNewSeed: handleNewSeed,
-    onGenerate: () => runFullGenerate({ params, resolution, seed, tile }),
+    onGenerate: () => runFullGenerate({ detailLevel, params, resolution, seed, tile }),
     onStop: handleStop,
     onDownload: handleDownload,
   };
@@ -644,13 +828,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     <>
       {renderToolbar(toolbarState)}
 
-      {/* Simultaneous split workspace:
-          Phone (<md): image on top, controls docked at bottom (flex-col-reverse)
-          Tablet & Desktop (md+): controls docked on left, image on right (md:flex-row) */}
       <div className="relative flex min-h-0 flex-1 flex-col-reverse overflow-hidden md:flex-row">
         <StudioSidebar
           open={sidebarOpen}
           onClose={() => setSidebarOpen(false)}
+          detailLevel={detailLevel}
           params={params}
           presets={presets}
           activePresetId={activePresetId}
@@ -686,6 +868,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 progressVisible ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
               ].join(' ')}
             >
+              {progress.label && !progress.label.endsWith('%') && (
+                <span className="text-[#c5d4c9]">{progress.label}</span>
+              )}
               <div className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-white/12">
                 <div
                   className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474]"
@@ -696,28 +881,111 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             </div>
           }
         >
-          {webglError ? (
-            <div className="flex h-full w-full items-center justify-center rounded border border-[#2d3e34] bg-[#0d1110] p-6 text-center text-xs text-[#f08a8a]">
-              {webglError}
-            </div>
-          ) : (
+          <div className="relative h-full w-full">
             <canvas
               ref={canvasRef}
               width={1024}
               height={1024}
-              className="block h-full w-full rounded border border-white/10 bg-[#0a1206] shadow-[0_22px_60px_rgba(0,0,0,0.72)]"
+              className={[
+                'block h-full w-full rounded border border-white/10 bg-[#0a1206] shadow-[0_22px_60px_rgba(0,0,0,0.72)]',
+                detailLevel === 'low' ? '[image-rendering:pixelated]' : '',
+              ].join(' ')}
             />
-          )}
+            {webglError && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded border border-[#2d3e34] bg-[#0d1110]/95 p-6 text-center text-xs text-[#f08a8a]">
+                <span>{webglError}</span>
+              </div>
+            )}
+          </div>
         </ZoomableCanvasViewport>
       </div>
     </>
   );
 };
 
+function renderResolutionControl(t: GrassToolbarState, compact = false) {
+  const options = RESOLUTIONS_BY_LOD[t.detailLevel];
+
+  // Low LOD has 11 progressive resolutions (32px .. 2K): use a crisp studio select dropdown
+  if (options.length > 4) {
+    return (
+      <div className="relative inline-flex shrink-0 items-center">
+        <select
+          value={t.resolution}
+          onChange={(e) => t.onSelectResolution(Number(e.target.value) as TextureResolution)}
+          aria-label="Resolution"
+          title="Pixel art texture resolution (32px to 2K)"
+          className="h-[30px] appearance-none rounded-[7px] border border-[#1f2b24] bg-[#131917] py-1 pr-6 pl-2.5 font-mono text-xs font-medium tabular-nums text-[#82d474] outline-none transition hover:border-[#2d3e34] hover:bg-[#19221e] focus:border-[#66b858]/60 cursor-pointer"
+        >
+          {options.map((r) => (
+            <option
+              key={r.value}
+              value={r.value}
+              className="bg-[#0d1110] text-[#e3ebe5]"
+            >
+              {r.label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown className="pointer-events-none absolute right-1.5 h-3.5 w-3.5 text-[#8a9b90]" />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="inline-flex shrink-0 gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] p-0.5"
+      role="group"
+      aria-label="Resolution"
+    >
+      {options.map((r) => (
+        <button
+          key={r.value}
+          type="button"
+          onClick={() => t.onSelectResolution(r.value)}
+          className={[
+            'rounded-[5px] px-2 py-1 text-xs font-medium transition whitespace-nowrap cursor-pointer',
+            t.resolution === r.value
+              ? 'bg-[#66b858]/15 text-[#82d474]'
+              : compact
+                ? 'text-[#8a9b90]'
+                : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+          ].join(' ')}
+        >
+          {r.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function renderGrassToolbarControls(t: GrassToolbarState) {
   const btnBase =
     'inline-flex items-center justify-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] transition hover:border-[#2d3e34] hover:bg-[#19221e] active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer';
   const btnActive = '!border-[#66b858]/45 !bg-[#66b858]/15 !text-[#82d474]';
+
+  const lodInfo = DETAIL_LEVEL_BY_KEY[t.detailLevel];
+  const lodAccent =
+    t.detailLevel === 'max'
+      ? '!border-[#82d474]/55 !bg-[#66b858]/20 !text-[#9be88e]'
+      : t.detailLevel === 'low'
+        ? '!border-[#66b858]/40 !bg-[#66b858]/12 !text-[#82d474]'
+        : t.detailLevel === 'medium'
+          ? '!border-[#d4a858]/45 !bg-[#d4a858]/14 !text-[#e8c67e]'
+          : '';
+
+  const lodButton = (
+    <button
+      type="button"
+      onClick={t.onCycleDetailLevel}
+      className={`${btnBase} ${lodAccent}`}
+      title={`Detail Level: ${lodInfo.label} (${lodInfo.subtitle}) — click to cycle Low → Medium → High → Max`}
+      aria-label={`Detail Level: ${lodInfo.label}`}
+    >
+      <Layers className="h-3.5 w-3.5" />
+      <span>{lodInfo.shortLabel}</span>
+    </button>
+  );
 
   return {
     mobileLeftButton: (
@@ -732,27 +1000,8 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
     ),
     desktopMiddle: (
       <div className="hidden items-center gap-1.5 lg:flex">
-        <div
-          className="inline-flex gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] p-0.5"
-          role="group"
-          aria-label="Resolution"
-        >
-          {RESOLUTIONS.map((r) => (
-            <button
-              key={r.value}
-              type="button"
-              onClick={() => t.onSelectResolution(r.value)}
-              className={[
-                'rounded-[5px] px-2 py-1 text-xs font-medium transition cursor-pointer',
-                t.resolution === r.value
-                  ? 'bg-[#66b858]/15 text-[#82d474]'
-                  : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
-              ].join(' ')}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
+        {lodButton}
+        {renderResolutionControl(t, false)}
 
         <button
           type="button"
@@ -836,38 +1085,20 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
         <button
           type="button"
           onClick={t.onDownload}
-          className={btnBase}
-          title="Download PNG"
+          disabled={t.isExporting}
+          className={`${btnBase} disabled:opacity-50`}
+          title={`Download ${formatResolutionLabel(t.resolution)} PNG`}
           aria-label="Download PNG"
         >
           <Download className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">PNG</span>
+          <span className="hidden sm:inline">{t.isExporting ? 'Saving…' : 'PNG'}</span>
         </button>
       </>
     ),
     mobileSubStrip: (
       <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-t border-[#1f2b24] px-3 py-1.5 lg:hidden">
-        <div
-          className="inline-flex shrink-0 gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] p-0.5"
-          role="group"
-          aria-label="Resolution"
-        >
-          {RESOLUTIONS.map((r) => (
-            <button
-              key={r.value}
-              type="button"
-              onClick={() => t.onSelectResolution(r.value)}
-              className={[
-                'rounded-[5px] px-2 py-1 text-xs font-medium transition cursor-pointer',
-                t.resolution === r.value
-                  ? 'bg-[#66b858]/15 text-[#82d474]'
-                  : 'text-[#8a9b90]',
-              ].join(' ')}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
+        {lodButton}
+        {renderResolutionControl(t, true)}
 
         <button
           type="button"

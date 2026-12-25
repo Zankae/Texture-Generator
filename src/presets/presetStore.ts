@@ -1,4 +1,4 @@
-import type { GrassParams, TextureResolution } from '../engine/schema';
+import type { DetailLevel, GrassParams, TextureResolution } from '../engine/schema';
 import type { TextureTabId } from '../tabs/registry';
 
 export interface UserPreset<TParams = GrassParams> {
@@ -11,6 +11,7 @@ export interface UserPreset<TParams = GrassParams> {
   seed: number;
   tile: boolean;
   resolution: TextureResolution;
+  detailLevel?: DetailLevel;
   createdAt: number;
 }
 
@@ -50,17 +51,21 @@ export function saveAllUserPresetsForTab<T = GrassParams>(
   }
 }
 
-export function captureCanvasThumbnail(source: HTMLCanvasElement | null, size = 128): string {
+export function captureCanvasThumbnail(
+  source: HTMLCanvasElement | null,
+  size = 128,
+  pixelated = false
+): string {
   if (!source || source.width === 0 || source.height === 0) return '';
   const thumb = document.createElement('canvas');
   thumb.width = size;
   thumb.height = size;
   const ctx = thumb.getContext('2d', { alpha: false });
   if (!ctx) return '';
-  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingEnabled = !pixelated;
   ctx.drawImage(source, 0, 0, size, size);
   try {
-    return thumb.toDataURL('image/jpeg', 0.82);
+    return pixelated ? thumb.toDataURL('image/png') : thumb.toDataURL('image/jpeg', 0.82);
   } catch {
     return '';
   }

@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, ChevronDown, Heart, Trash2, X } from 'lucide-react';
+import {
+  DETAIL_LEVEL_BY_KEY,
+  formatResolutionLabel,
+} from '../engine/schema';
 import type { UserPreset } from '../presets/presetStore';
 
 interface PresetDropdownProps<T> {
@@ -87,7 +91,10 @@ export function PresetDropdown<T>({
             <img
               src={activePreset.thumbnail}
               alt=""
-              className="h-5 w-5 shrink-0 rounded-[4px] border border-white/10 object-cover"
+              className={[
+                'h-5 w-5 shrink-0 rounded-[4px] border border-white/10 object-cover',
+                activePreset.detailLevel === 'low' ? '[image-rendering:pixelated]' : '',
+              ].join(' ')}
             />
           ) : (
             <span className="h-5 w-5 shrink-0 rounded-[4px] border border-dashed border-[#2d3e34] bg-[#0d1110]" />
@@ -160,6 +167,9 @@ export function PresetDropdown<T>({
               <div className="studio-scroll flex-1 overflow-y-auto p-1.5">
                 {presets.map((preset) => {
                   const isActive = preset.id === activePresetId;
+                  const lodInfo =
+                    DETAIL_LEVEL_BY_KEY[preset.detailLevel ?? 'high'] ??
+                    DETAIL_LEVEL_BY_KEY.high;
                   return (
                     <div
                       key={preset.id}
@@ -182,7 +192,10 @@ export function PresetDropdown<T>({
                           <img
                             src={preset.thumbnail}
                             alt=""
-                            className="h-11 w-11 shrink-0 rounded-md border border-white/10 object-cover"
+                            className={[
+                              'h-11 w-11 shrink-0 rounded-md border border-white/10 object-cover',
+                              preset.detailLevel === 'low' ? '[image-rendering:pixelated]' : '',
+                            ].join(' ')}
                           />
                         ) : (
                           <div className="h-11 w-11 shrink-0 rounded-md border border-[#1f2b24] bg-[#131917]" />
@@ -191,8 +204,10 @@ export function PresetDropdown<T>({
                           <div className="truncate text-xs font-medium text-[#e3ebe5]">
                             {preset.name}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[#7a8c80]">
-                            <span>{preset.resolution / 1024}K</span>
+                          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] tabular-nums text-[#7a8c80]">
+                            <span>{lodInfo.shortLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatResolutionLabel(preset.resolution)}</span>
                             {preset.tile && (
                               <span className="text-[#82d474]">· Tile</span>
                             )}

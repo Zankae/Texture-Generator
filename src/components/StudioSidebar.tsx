@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import {
   DEFAULT_PARAMS,
   SLIDER_SECTIONS,
+  type DetailLevel,
   type GrassParams,
   type ParamKey,
 } from '../engine/schema';
@@ -12,6 +13,7 @@ import { PresetDropdown } from './PresetDropdown';
 interface StudioSidebarProps {
   open: boolean;
   onClose: () => void;
+  detailLevel: DetailLevel;
   params: GrassParams;
   presets: UserPreset<GrassParams>[];
   activePresetId: string | null;
@@ -30,6 +32,7 @@ interface StudioSidebarProps {
 export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   open,
   onClose,
+  detailLevel,
   params,
   presets,
   activePresetId,
@@ -57,13 +60,15 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
   if (!open) return null;
 
+  const visibleSections = SLIDER_SECTIONS.filter(
+    (sec) => !sec.lods || sec.lods.includes(detailLevel)
+  );
+
   return (
     <aside
       className={[
         'z-20 flex shrink-0 flex-col bg-[#0d1110]',
-        // Phone (<md): docked bottom split panel so the live image stays 100% visible above with zero blur
         'h-[52%] w-full border-t border-[#1f2b24]',
-        // Tablet & Desktop (md+): docked left split panel side-by-side with the live image
         'md:h-full md:w-[296px] md:border-t-0 md:border-r lg:w-[328px]',
       ].join(' ')}
       aria-label="Grass Parameters"
@@ -116,8 +121,13 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
       {/* Collapsible Parameter Sections */}
       <div className="studio-scroll flex-1 overflow-y-auto px-2.5 pt-2 pb-4">
-        {SLIDER_SECTIONS.map((sec) => {
+        {visibleSections.map((sec) => {
           const isOpen = !!openSections[sec.id];
+          const visibleSliders = sec.sliders.filter(
+            (s) => !s.lods || s.lods.includes(detailLevel)
+          );
+          if (visibleSliders.length === 0) return null;
+
           return (
             <div
               key={sec.id}
@@ -139,7 +149,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
               {isOpen && (
                 <div className="border-t border-[#1f2b24] px-2.5 pt-1 pb-3">
-                  {sec.sliders.map((s) => {
+                  {visibleSliders.map((s) => {
                     const val = params[s.key];
                     const isModified = Math.abs(val - DEFAULT_PARAMS[s.key]) > 0.0001;
                     return (
@@ -167,15 +177,43 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                             </span>
                           </div>
                         </div>
-                        <input
-                          type="range"
-                          className="studio-range"
-                          min={s.min}
-                          max={s.max}
-                          step={s.step}
-                          value={val}
-                          onChange={(e) => onChangeParam(s.key, parseFloat(e.target.value))}
-                        />
+
+                        {s.options ? (
+                          <div
+                            className="flex flex-wrap gap-1 pt-0.5"
+                            role="group"
+                            aria-label={s.label}
+                          >
+                            {s.options.map((optLabel, idx) => {
+                              const active = Math.round(val) === idx;
+                              return (
+                                <button
+                                  key={optLabel}
+                                  type="button"
+                                  onClick={() => onChangeParam(s.key, idx)}
+                                  className={[
+                                    'rounded-[5px] border px-2 py-1 text-[11px] font-medium transition whitespace-nowrap cursor-pointer',
+                                    active
+                                      ? 'border-[#66b858]/50 bg-[#66b858]/16 text-[#82d474]'
+                                      : 'border-[#1f2b24] bg-[#0d1110] text-[#8a9b90] hover:border-[#2d3e34] hover:text-[#e3ebe5]',
+                                  ].join(' ')}
+                                >
+                                  {optLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <input
+                            type="range"
+                            className="studio-range"
+                            min={s.min}
+                            max={s.max}
+                            step={s.step}
+                            value={val}
+                            onChange={(e) => onChangeParam(s.key, parseFloat(e.target.value))}
+                          />
+                        )}
                       </div>
                     );
                   })}
