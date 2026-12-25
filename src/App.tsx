@@ -77,7 +77,7 @@ export default function App() {
                     </nav>
                   </div>
 
-                  {/* Right: Active Tab Controls + Generate + PNG + Install */}
+                  {/* Right: Active Tab Controls + Generate + Export + Install */}
                   <div className="flex items-center gap-1.5">
                     {controls.desktopMiddle}
                     {controls.primaryActions}

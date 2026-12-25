@@ -1,6 +1,6 @@
 {
   "name": "Texture Generator — Meadow Studio",
-  "description": "Procedural grass texture generator PWA with 36 botanical parameters, exact seamless tiling, 4K PNG export, and full offline support.",
+  "description": "GPU-accelerated procedural grass texture generator PWA with 4 LOD art styles, 80 parameters, real-time weather & surface effects, 5 PBR maps, interactive 3D preview, split-screen compare, seamless tiling, and up to 8K PNG & Multi-LOD ZIP export.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

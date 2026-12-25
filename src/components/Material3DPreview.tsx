@@ -402,7 +402,7 @@ void main() {
     (uVoxelGrid > 1.0 && uPomDepth > 0.0005)
       ? textureLod(uRoughnessMap, uv, 0.0).r
       : textureGrad(uRoughnessMap, uv, ddx, ddy).r,
-    0.14,
+    0.04,
     0.98
   );
   float ao = clamp(
@@ -445,12 +445,13 @@ void main() {
   float wrapNdotL = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   vec3 foliageScatter = albedo * uSunColor * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao;
 
-  // Hemisphere sky / ground IBL approximation
+  // Hemisphere sky / ground IBL approximation with crisp sky reflection on wet surfaces & rain puddles
   float hemi = N.y * 0.5 + 0.5;
   vec3 skyCol = vec3(0.46, 0.56, 0.68);
   vec3 groundCol = vec3(0.14, 0.16, 0.11);
   vec3 ambientIrr = mix(groundCol, skyCol, hemi) * 0.52;
-  vec3 envFresnel = fresnelSchlick(NdotV, F0) * (1.0 - roughness) * 0.35;
+  float glossBoost = 1.0 + smoothstep(0.24, 0.05, roughness) * 2.4;
+  vec3 envFresnel = fresnelSchlick(NdotV, F0) * (1.0 - roughness) * 0.35 * glossBoost;
   vec3 ambient = (ambientIrr * albedo + skyCol * envFresnel) * ao;
 
   // Subtle cool rim light opposite the sun for 3D silhouette clarity

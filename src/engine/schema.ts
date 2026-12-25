@@ -175,16 +175,22 @@ export type ParamKey =
   | 'shadowLength'
   | 'rootAO'
   | 'tipSpecular'
-  | 'macroShade';
+  | 'macroShade'
+  // Weather & Surface Conditions
+  | 'wetness'
+  | 'rainPuddles'
+  | 'puddleRipples'
+  | 'dewDrops'
+  | 'frostSnow';
 
 /**
  * Exact minimal GPU layer set invalidated when a parameter changes:
- * - 'composite': <0.5ms fullscreen shader only (hue/sat/bri/tipClamp/macroShade/pixel post/oil post)
- * - 'clover':    <1ms clover FBO + composite only (zero grass/ground redraw!)
- * - 'ground':    ~1ms ground/dirt FBO + composite only (zero grass/clover redraw!)
+ * - 'composite': <0.5ms fullscreen shader only (color grading, cloud shade, weather/surface, pixel art & oil post)
+ * - 'clover':    <1ms other-plants FBO (clovers, weeds & wildflowers) + composite only (zero grass/ground redraw!)
+ * - 'ground':    ~1ms ground/soil FBO + composite only (zero grass/plants redraw!)
  * - 'grass':     GPU instanced grass FBO + composite (reuses cached terrain & ground!)
- * - 'all-lit':   ground + grass + clover (reuses cached terrain heightmap!)
- * - 'terrain':   terrain heightmap + ground + grass + clover
+ * - 'all-lit':   ground + grass + other-plants (reuses cached terrain heightmap!)
+ * - 'terrain':   terrain heightmap + ground + grass + other-plants
  */
 export type LayerDirtyScope =
   | 'composite'
@@ -287,9 +293,6 @@ export const DEFAULT_RESOLUTION_BY_LOD: Record<DetailLevel, TextureResolution> =
   high: 1024,
   max: 2048,
 };
-
-/** Legacy alias for High/Medium 1K-4K resolution list */
-export const RESOLUTIONS: ResolutionOption[] = RESOLUTIONS_BY_LOD.high;
 
 export function isValidResolution(v: unknown): v is TextureResolution {
   return ALL_RESOLUTIONS.includes(Number(v) as TextureResolution);
@@ -727,6 +730,18 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'rootAO', label: 'Root AO', min: 0, max: 100, step: 1, def: 62, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'tipSpecular', label: 'Tip Sheen', min: 0, max: 100, step: 1, def: 8, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'macroShade', label: 'Cloud Shade', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'weather',
+    title: 'Weather & Surface',
+    defaultOpen: false,
+    sliders: [
+      { key: 'wetness', label: 'Surface Wetness', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'rainPuddles', label: 'Rain Puddles', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'puddleRipples', label: 'Rain Ripples', min: 0, max: 100, step: 1, def: 35, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'dewDrops', label: 'Morning Dew', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'frostSnow', label: 'Frost & Snow', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
     ],
   },
 ];

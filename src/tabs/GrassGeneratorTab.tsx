@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Box,
+  Camera,
   ChevronDown,
+  Columns2,
   Dices,
   Grid2X2,
+  GripVertical,
   Layers,
   Play,
   SlidersHorizontal,
   Square,
+  X,
 } from 'lucide-react';
 import { DownloadMenu, type BatchExportTarget } from '../components/DownloadMenu';
 import { Material3DPreview } from '../components/Material3DPreview';
@@ -22,6 +26,7 @@ import {
   getNextDetailLevel,
   isValidDetailLevel,
   isValidResolution,
+  PBR_MAP_CHANNEL_BY_ID,
   PBR_MAP_CHANNELS,
   RESOLUTIONS_BY_LOD,
   SLIDER_BY_KEY,
@@ -52,8 +57,17 @@ import {
 } from '../presets/presetStore';
 import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
 
+// Storage key retained as v5 for backwards compatibility with existing user workspaces
 const STORAGE_KEY = 'texture-generator-grass-v5';
 const LEGACY_STORAGE_KEYS = ['texture-generator-grass-v4', 'texture-generator-grass-v3'];
+
+type CompareMode = 'off' | 'pbr' | 'snapshot';
+
+interface PinnedSnapshotA {
+  dataUrl: string;
+  label: string;
+  pixelated: boolean;
+}
 
 interface SavedGrassWorkspace {
   params: GrassParams;
@@ -209,6 +223,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [showSeams, setShowSeams] = useState(true);
   const [mapChannel, setMapChannel] = useState<PbrMapChannel>('albedo');
   const [view3D, setView3D] = useState<boolean>(false);
+  const [compareMode, setCompareMode] = useState<CompareMode>('off');
+  const [compareChannel, setCompareChannel] = useState<PbrMapChannel>('normal');
+  const [splitPos, setSplitPos] = useState<number>(0.5);
+  const [snapshotA, setSnapshotA] = useState<PinnedSnapshotA | null>(null);
   const [pbrSnapshots, setPbrSnapshots] = useState<PbrSnapshotSet | null>(null);
   const [seed, setSeed] = useState<number>(() => initialSaved.current?.seed ?? 719341);
   const [seedInput, setSeedInput] = useState<string>(() =>
@@ -229,6 +247,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [progressVisible, setProgressVisible] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<WebGLGrassEngine | null>(null);
   const renderHandleRef = useRef<RenderHandle | null>(null);
   const scrubRafRef = useRef<number | null>(null);
@@ -249,6 +268,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     showSeams,
     mapChannel,
     view3D,
+    compareMode,
+    compareChannel,
+    splitPos,
   });
   latestRef.current = {
     params,
@@ -261,6 +283,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     showSeams,
     mapChannel,
     view3D,
+    compareMode,
+    compareChannel,
+    splitPos,
   };
 
   useEffect(() => {
@@ -359,10 +384,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       }
 
       let showedProgress = false;
+      const curView = latestRef.current;
       const view = {
-        tileGrid: latestRef.current.tileGrid,
-        showSeams: latestRef.current.showSeams,
-        mapChannel: latestRef.current.mapChannel,
+        tileGrid: curView.tileGrid,
+        showSeams: curView.showSeams,
+        mapChannel: curView.mapChannel,
+        splitChannel: curView.compareMode === 'pbr' ? curView.compareChannel : null,
+        splitPos: curView.splitPos,
       };
 
       renderHandleRef.current = engine.renderDirty({
@@ -574,7 +602,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Instant <0.5ms GPU composite update when cycling grid, seams, or PBR map channel
+  // Instant <0.5ms GPU composite update when cycling grid, seams, PBR map channel, or live split compare
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || engine.getCurrentWorkResolution() === 0) return;
@@ -583,8 +611,87 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       tileGrid,
       showSeams,
       mapChannel,
+      splitChannel: compareMode === 'pbr' ? compareChannel : null,
+      splitPos,
     });
-  }, [tileGrid, showSeams, mapChannel]);
+  }, [tileGrid, showSeams, mapChannel, compareMode, compareChannel, splitPos]);
+
+  const pinCurrentAsSnapshotA = useCallback(() => {
+    const engine = engineRef.current;
+    const canvas = canvasRef.current;
+    if (!engine || !canvas || engine.getCurrentWorkResolution() === 0) return;
+    const st = latestRef.current;
+    // Composite without GPU split so the pinned snapshot is a clean full-frame A reference
+    engine.compositeToCanvas(st.detailLevel, st.params, st.resolution, st.seed, st.tile, {
+      tileGrid: st.tileGrid,
+      showSeams: st.showSeams,
+      mapChannel: st.mapChannel,
+      splitChannel: null,
+      splitPos: 0.5,
+    });
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      const lodInfo = DETAIL_LEVEL_BY_KEY[st.detailLevel];
+      const chInfo = PBR_MAP_CHANNEL_BY_ID[st.mapChannel];
+      setSnapshotA({
+        dataUrl,
+        label: `${lodInfo.shortLabel} · ${formatResolutionLabel(st.resolution)} · ${chInfo.shortLabel}`,
+        pixelated: st.detailLevel === 'low',
+      });
+    } catch {
+      // Ignore canvas readback errors
+    }
+  }, []);
+
+  const handleToggleCompare = useCallback(() => {
+    setView3D(false);
+    setCompareMode((cur) => {
+      if (cur !== 'off') return 'off';
+      if (compareChannel === mapChannel) {
+        setCompareChannel(mapChannel === 'albedo' ? 'normal' : 'albedo');
+      }
+      return 'pbr';
+    });
+  }, [compareChannel, mapChannel]);
+
+  const handleSelectCompareMode = useCallback(
+    (nextMode: CompareMode) => {
+      setCompareMode(nextMode);
+      if (nextMode === 'snapshot' && !snapshotA) {
+        pinCurrentAsSnapshotA();
+      } else if (nextMode === 'pbr' && compareChannel === mapChannel) {
+        setCompareChannel(mapChannel === 'albedo' ? 'normal' : 'albedo');
+      }
+    },
+    [snapshotA, pinCurrentAsSnapshotA, compareChannel, mapChannel]
+  );
+
+  const handleSplitPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const target = e.currentTarget;
+    target.setPointerCapture(e.pointerId);
+
+    const updateFromClientX = (clientX: number) => {
+      const rect = stageWrapRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const pct = Math.max(0.02, Math.min(0.98, (clientX - rect.left) / rect.width));
+      setSplitPos(pct);
+    };
+    updateFromClientX(e.clientX);
+
+    const onMove = (ev: PointerEvent) => {
+      updateFromClientX(ev.clientX);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
 
   // Capture fresh 5-map PBR set immediately when entering 3D preview mode
   useEffect(() => {
@@ -748,10 +855,28 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       resolution,
       seed,
       tile,
-      { tileGrid, showSeams, mapChannel },
+      {
+        tileGrid,
+        showSeams,
+        mapChannel,
+        splitChannel: compareMode === 'pbr' ? compareChannel : null,
+        splitPos,
+      },
       (canvas) => captureCanvasThumbnail(canvas, 128, detailLevel === 'low')
     );
-  }, [detailLevel, params, resolution, seed, tile, tileGrid, showSeams, mapChannel]);
+  }, [
+    detailLevel,
+    params,
+    resolution,
+    seed,
+    tile,
+    tileGrid,
+    showSeams,
+    mapChannel,
+    compareMode,
+    compareChannel,
+    splitPos,
+  ]);
 
   const handleSelectResolution = useCallback(
     (nextRes: TextureResolution) => {
@@ -828,6 +953,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             tileGrid: latestRef.current.tileGrid,
             showSeams: latestRef.current.showSeams,
             mapChannel: activeCh,
+            splitChannel:
+              latestRef.current.compareMode === 'pbr'
+                ? latestRef.current.compareChannel
+                : null,
+            splitPos: latestRef.current.splitPos,
           },
           (pct) => {
             setProgress({
@@ -1122,7 +1252,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 <div className="mx-0.5 h-3.5 w-px shrink-0 bg-[#223028]" />
                 <button
                   type="button"
-                  onClick={() => setView3D((v) => !v)}
+                  onClick={() => {
+                    setCompareMode('off');
+                    setView3D((v) => !v);
+                  }}
                   title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement & lighting)"
                   className={[
                     'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
@@ -1133,6 +1266,20 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 >
                   <Box className="h-3 w-3" />
                   <span>3D</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleCompare}
+                  title="Split-Screen Material Compare (Live PBR Channel Wipe or Pinned A/B Snapshot)"
+                  className={[
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    !view3D && compareMode !== 'off'
+                      ? 'bg-[#66b858] text-[#081207]'
+                      : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                  ].join(' ')}
+                >
+                  <Columns2 className="h-3 w-3" />
+                  <span className="hidden sm:inline">Compare</span>
                 </button>
               </div>
             </div>
@@ -1153,27 +1300,120 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             ) : null
           }
           bottomSlot={
-            <div
-              className={[
-                'pointer-events-none absolute left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
-                view3D ? 'bottom-16' : 'bottom-2.5',
-                progressVisible ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
-              ].join(' ')}
-            >
-              {progress.label && !progress.label.endsWith('%') && (
-                <span className="text-[#c5d4c9]">{progress.label}</span>
-              )}
-              <div className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-white/12">
+            <>
+              {/* Floating Split-Screen Compare Control Bar */}
+              {!view3D && compareMode !== 'off' && (
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474]"
-                  style={{ width: `${progress.pct}%` }}
-                />
+                  data-no-pan="true"
+                  className="pointer-events-auto absolute bottom-3 left-1/2 z-25 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+                >
+                  <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCompareMode('pbr')}
+                      className={[
+                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                        compareMode === 'pbr'
+                          ? 'bg-[#66b858]/20 text-[#92e084]'
+                          : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                      ].join(' ')}
+                    >
+                      PBR Split
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCompareMode('snapshot')}
+                      className={[
+                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                        compareMode === 'snapshot'
+                          ? 'bg-[#66b858]/20 text-[#92e084]'
+                          : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                      ].join(' ')}
+                    >
+                      A/B Snapshot
+                    </button>
+                  </div>
+
+                  <div className="hidden h-4 w-px bg-[#223028] sm:block" />
+
+                  {compareMode === 'pbr' ? (
+                    <div className="inline-flex items-center gap-1">
+                      <span className="hidden text-[11px] text-[#7f9286] sm:inline">Right:</span>
+                      <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
+                        {PBR_MAP_CHANNELS.map((ch) => {
+                          const isRight = compareChannel === ch.id;
+                          return (
+                            <button
+                              key={ch.id}
+                              type="button"
+                              onClick={() => setCompareChannel(ch.id)}
+                              className={[
+                                'cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[11px] font-medium transition',
+                                isRight
+                                  ? 'bg-[#66b858]/20 text-[#92e084]'
+                                  : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                              ].join(' ')}
+                            >
+                              {ch.shortLabel}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={pinCurrentAsSnapshotA}
+                        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] border border-[#66b858]/45 bg-[#66b858]/15 px-2 py-1 text-[11px] font-medium text-[#92e084] transition hover:bg-[#66b858]/25"
+                        title="Capture current texture as Left (A) reference"
+                      >
+                        <Camera className="h-3 w-3" />
+                        <span>Pin A</span>
+                      </button>
+                      {snapshotA && (
+                        <span className="hidden font-mono text-[10.5px] tabular-nums text-[#8a9b90] sm:inline">
+                          A: {snapshotA.label}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setCompareMode('off')}
+                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+                    title="Close Compare"
+                    aria-label="Close Compare"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Render & Export Progress Indicator */}
+              <div
+                className={[
+                  'pointer-events-none absolute left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
+                  view3D || compareMode !== 'off' ? 'bottom-16' : 'bottom-2.5',
+                  progressVisible ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
+                ].join(' ')}
+              >
+                {progress.label && !progress.label.endsWith('%') && (
+                  <span className="text-[#c5d4c9]">{progress.label}</span>
+                )}
+                <div className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-white/12">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#4b8f40] to-[#82d474]"
+                    style={{ width: `${progress.pct}%` }}
+                  />
+                </div>
+                <span className="font-mono tabular-nums text-[#82d474]">{progress.pct}%</span>
               </div>
-              <span className="font-mono tabular-nums text-[#82d474]">{progress.pct}%</span>
-            </div>
+            </>
           }
         >
-          <div className="relative h-full w-full">
+          <div ref={stageWrapRef} className="relative h-full w-full">
             <canvas
               ref={canvasRef}
               width={1024}
@@ -1183,6 +1423,65 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 detailLevel === 'low' ? '[image-rendering:pixelated]' : '',
               ].join(' ')}
             />
+
+            {/* Pinned A/B Snapshot Left Overlay (inherits exact stage zoom & pan) */}
+            {!view3D && compareMode === 'snapshot' && snapshotA && (
+              <img
+                src={snapshotA.dataUrl}
+                alt="Pinned reference A"
+                draggable={false}
+                className={[
+                  'pointer-events-none absolute inset-0 h-full w-full rounded object-fill select-none',
+                  snapshotA.pixelated ? '[image-rendering:pixelated]' : '',
+                ].join(' ')}
+                style={{
+                  clipPath: `inset(0 ${(1 - splitPos) * 100}% 0 0)`,
+                }}
+              />
+            )}
+
+            {/* Interactive Split-Screen Wipe Divider & Side Labels */}
+            {!view3D && compareMode !== 'off' && (
+              <>
+                <div className="pointer-events-none absolute top-2 left-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#d5e3d9] backdrop-blur-xs">
+                  {compareMode === 'pbr'
+                    ? PBR_MAP_CHANNEL_BY_ID[mapChannel].label
+                    : 'A · Pinned'}
+                </div>
+                <div className="pointer-events-none absolute top-2 right-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#92e084] backdrop-blur-xs">
+                  {compareMode === 'pbr'
+                    ? PBR_MAP_CHANNEL_BY_ID[compareChannel].label
+                    : 'B · Live'}
+                </div>
+
+                <div
+                  data-no-pan="true"
+                  role="slider"
+                  tabIndex={0}
+                  aria-label="Split compare divider"
+                  aria-valuemin={2}
+                  aria-valuemax={98}
+                  aria-valuenow={Math.round(splitPos * 100)}
+                  onPointerDown={handleSplitPointerDown}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setSplitPos(0.5);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowLeft') setSplitPos((p) => Math.max(0.02, p - 0.03));
+                    if (e.key === 'ArrowRight') setSplitPos((p) => Math.min(0.98, p + 0.03));
+                  }}
+                  style={{ left: `${splitPos * 100}%` }}
+                  className="group absolute inset-y-0 z-20 flex w-7 -translate-x-1/2 cursor-ew-resize touch-none items-center justify-center outline-none"
+                >
+                  <div className="h-full w-[1.5px] bg-[#82d474]/90 shadow-[0_0_8px_rgba(0,0,0,0.95)]" />
+                  <div className="absolute flex h-7 w-5 items-center justify-center rounded-md border border-[#82d474]/80 bg-[#0d1410]/95 text-[#92e084] shadow-[0_4px_14px_rgba(0,0,0,0.75)] transition group-hover:scale-110">
+                    <GripVertical className="h-3.5 w-3.5" />
+                  </div>
+                </div>
+              </>
+            )}
+
             {webglError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded border border-[#2d3e34] bg-[#0d1110]/95 p-6 text-center text-xs text-[#f08a8a]">
                 <span>{webglError}</span>

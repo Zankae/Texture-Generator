@@ -30,7 +30,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   const viewportRef = useRef<HTMLElement | null>(null);
 
   // Measure the viewport so the displayed square canvas frame has an explicit pixel size
-  // completely independent of internal canvas.width / canvas.height (384px preview vs 4096px bake).
+  // independent of internal canvas.width / canvas.height (32px pixel art up to 4096px live / 8192px export).
   const [fitSide, setFitSide] = useState<number>(320);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -137,7 +137,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   }, [zoomAtPoint]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if ((e.target as HTMLElement).closest('button, label, input')) return;
+    if ((e.target as HTMLElement).closest('button, label, input, [data-no-pan]')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -222,7 +222,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    if ((e.target as HTMLElement).closest('button, label, input')) return;
+    if ((e.target as HTMLElement).closest('button, label, input, [data-no-pan]')) return;
     if (Math.abs(cameraRef.current.zoom - 1) > 0.15) {
       resetFit();
     } else {
@@ -295,7 +295,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
         </div>
       )}
 
-      {/* Deterministic Square Stage: locked display size regardless of 384px preview or 4096px bake */}
+      {/* Deterministic Square Stage: locked display size across 32px–8K resolutions */}
       <div
         className="relative shrink-0 will-change-transform"
         style={{

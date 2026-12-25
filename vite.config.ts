@@ -21,7 +21,7 @@ export default defineConfig(() => {
           name: 'Texture Generator',
           short_name: 'TextureGen',
           description:
-            'Procedural texture generator PWA with seamless tiling, terrain heightmaps, 4K PNG export, and offline support.',
+            'GPU-accelerated procedural texture generator PWA with 4 LOD art styles, 5 PBR maps, weather & surface simulation, interactive 3D preview, seamless tiling, up to 8K PNG & Multi-LOD ZIP export, and offline support.',
           theme_color: '#090c0b',
           background_color: '#090c0b',
           display: 'standalone',
