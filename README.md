@@ -1,6 +1,6 @@
 # Texture Generator (v6)
 
-GPU-accelerated procedural texture generator Progressive Web App built for **PC Desktop**, **iPad Pro**, and **Android Phone**.
+GPU-accelerated procedural texture generator Progressive Web App built for **PC Desktop**, **Tablet**, and **Phone**.
 
 - **Original standalone HTML:** `original/texture-generator.html`
 - **Live PWA:** `https://zankae.github.io/Texture-Generator/`
