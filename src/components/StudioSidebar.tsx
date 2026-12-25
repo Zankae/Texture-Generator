@@ -1,5 +1,12 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
+  RotateCcw,
+} from 'lucide-react';
 import {
   DEFAULT_PARAMS,
   SLIDER_SECTIONS,
@@ -9,7 +16,25 @@ import {
 } from '../engine/schema';
 import { getTimeOfDayPhase } from '../engine/timeOfDay';
 import type { UserPreset } from '../presets/presetStore';
+import { formatFrameIndex } from '../utils/animationExport';
 import { PresetDropdown } from './PresetDropdown';
+
+export interface SidebarAnimationControls {
+  active: boolean;
+  playing: boolean;
+  phase: number;
+  frameCount: number;
+  previewFps: number | 'smooth';
+  onTogglePlay: () => void;
+  onScrubPhase: (phase: number) => void;
+  onStepFrame: (delta: number) => void;
+  onChangeFrameCount: (count: number) => void;
+  onChangePreviewFps: (fps: number | 'smooth') => void;
+  onResetPose: () => void;
+}
+
+const SIDEBAR_FRAME_OPTIONS = [8, 12, 16, 24] as const;
+const SIDEBAR_FPS_OPTIONS: readonly (number | 'smooth')[] = ['smooth', 12, 16, 24];
 
 interface StudioSidebarProps {
   open: boolean;
@@ -19,6 +44,7 @@ interface StudioSidebarProps {
   presets: UserPreset<GrassParams>[];
   activePresetId: string | null;
   liveUpdate: boolean;
+  animationControls?: SidebarAnimationControls;
   onToggleLiveUpdate: (checked: boolean) => void;
   onSelectPreset: (preset: UserPreset<GrassParams>) => void;
   onToggleFavoritePreset: (id: string) => void;
@@ -38,6 +64,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   presets,
   activePresetId,
   liveUpdate,
+  animationControls,
   onToggleLiveUpdate,
   onSelectPreset,
   onToggleFavoritePreset,
@@ -129,6 +156,16 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
           );
           if (visibleSliders.length === 0) return null;
 
+          const isAnimSec = sec.id === 'animation';
+          const curFrameIdx = animationControls
+            ? Math.min(
+                animationControls.frameCount - 1,
+                Math.floor(
+                  (((animationControls.phase % 1) + 1) % 1) * animationControls.frameCount
+                )
+              )
+            : 0;
+
           return (
             <div
               key={sec.id}
@@ -139,7 +176,14 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                 onClick={() => toggleSection(sec.id)}
                 className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold text-[#e3ebe5] transition hover:bg-white/[0.03] cursor-pointer"
               >
-                <span>{sec.title}</span>
+                <span className="flex items-center gap-2">
+                  <span>{sec.title}</span>
+                  {isAnimSec && animationControls?.active && (
+                    <span className="font-mono text-[10px] font-medium text-[#82d474]">
+                      {animationControls.playing ? 'Playing' : 'Paused'}
+                    </span>
+                  )}
+                </span>
                 <ChevronRight
                   className={[
                     'h-3.5 w-3.5 text-[#8a9b90] transition-transform duration-150',
@@ -150,6 +194,145 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
               {isOpen && (
                 <div className="touch-slider-gutter border-t border-[#1f2b24] pl-6 pr-2.5 pt-1 pb-3 lg:px-2.5">
+                  {/* Inline Animation Playback & Loop Controls */}
+                  {isAnimSec && animationControls && (
+                    <div className="mt-2 mb-3 border-b border-[#1f2b24] pb-3">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <button
+                          type="button"
+                          onClick={animationControls.onTogglePlay}
+                          className={[
+                            'inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 text-[11.5px] font-semibold transition whitespace-nowrap',
+                            animationControls.playing
+                              ? 'border-[#66b858]/55 bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/28'
+                              : 'border-[#82d474] bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
+                          ].join(' ')}
+                        >
+                          {animationControls.playing ? (
+                            <>
+                              <Pause className="h-3 w-3 fill-current" />
+                              <span>Pause Loop</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="h-3 w-3 fill-current" />
+                              <span>Play Loop</span>
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => animationControls.onStepFrame(-1)}
+                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                          title="Previous frame"
+                          aria-label="Previous frame"
+                        >
+                          <ChevronLeft className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => animationControls.onStepFrame(1)}
+                          className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#98a89d] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                          title="Next frame"
+                          aria-label="Next frame"
+                        >
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+
+                        {animationControls.active && (
+                          <button
+                            type="button"
+                            onClick={animationControls.onResetPose}
+                            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-[#1f2b24] bg-[#0d1110] text-[#8a9b90] transition hover:border-[#2d3e34] hover:text-[#e3ebe5]"
+                            title="Return to static neutral pose"
+                            aria-label="Reset animation pose"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Loop Phase / Frame Scrubber */}
+                      <div className="mt-2.5">
+                        <div className="mb-1 flex items-center justify-between text-[11px]">
+                          <span className="text-[#8a9b90]">Loop Frame</span>
+                          <span className="font-mono tabular-nums text-[#82d474]">
+                            {animationControls.active
+                              ? `${formatFrameIndex(curFrameIdx, animationControls.frameCount)} / ${animationControls.frameCount}`
+                              : 'Static Pose'}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          className="studio-range"
+                          min={0}
+                          max={Math.max(1, animationControls.frameCount - 1)}
+                          step={1}
+                          value={curFrameIdx}
+                          onChange={(e) => {
+                            const f = parseInt(e.target.value, 10);
+                            animationControls.onScrubPhase(
+                              f / Math.max(1, animationControls.frameCount)
+                            );
+                          }}
+                          aria-label="Animation loop frame"
+                        />
+                      </div>
+
+                      {/* Preview Frame Count & Cadence */}
+                      <div className="mt-2.5 flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#8a9b90]">Frames</span>
+                          <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
+                            {SIDEBAR_FRAME_OPTIONS.map((cnt) => {
+                              const active = animationControls.frameCount === cnt;
+                              return (
+                                <button
+                                  key={cnt}
+                                  type="button"
+                                  onClick={() => animationControls.onChangeFrameCount(cnt)}
+                                  className={[
+                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap',
+                                    active
+                                      ? 'bg-[#66b858]/20 text-[#92e084]'
+                                      : 'text-[#8a9b90] hover:text-[#e3ebe5]',
+                                  ].join(' ')}
+                                >
+                                  {cnt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#8a9b90]">Preview</span>
+                          <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
+                            {SIDEBAR_FPS_OPTIONS.map((opt) => {
+                              const active = animationControls.previewFps === opt;
+                              return (
+                                <button
+                                  key={String(opt)}
+                                  type="button"
+                                  onClick={() => animationControls.onChangePreviewFps(opt)}
+                                  className={[
+                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap',
+                                    active
+                                      ? 'bg-[#66b858]/20 text-[#92e084]'
+                                      : 'text-[#8a9b90] hover:text-[#e3ebe5]',
+                                  ].join(' ')}
+                                >
+                                  {opt === 'smooth' ? 'Smooth' : `${opt}fps`}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {visibleSliders.map((s) => {
                     const val = params[s.key];
                     const isModified = Math.abs(val - DEFAULT_PARAMS[s.key]) > 0.0001;

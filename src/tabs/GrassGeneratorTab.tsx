@@ -3,14 +3,19 @@ import {
   Box,
   Camera,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Dices,
   Grid2X2,
   GripVertical,
   Layers,
+  Pause,
   Play,
+  RotateCcw,
   SlidersHorizontal,
   Square,
+  Wind,
   X,
 } from 'lucide-react';
 import { DownloadMenu, type BatchExportTarget } from '../components/DownloadMenu';
@@ -44,6 +49,7 @@ import {
 } from '../engine/timeOfDay';
 import {
   WebGLGrassEngine,
+  type AnimationRenderState,
   type PbrSnapshotSet,
   type RenderHandle,
   type RenderProgress,
@@ -55,6 +61,15 @@ import {
   sortUserPresets,
   type UserPreset,
 } from '../presets/presetStore';
+import {
+  computeFlipbookGrid,
+  FlipbookSheetAssembler,
+  formatFlipbookPath,
+  formatFrameIndex,
+  formatLodFolderName,
+  formatSequenceFramePath,
+  type AnimationExportOptions,
+} from '../utils/animationExport';
 import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
 
 // Storage key retained as v5 for backwards compatibility with existing user workspaces
@@ -102,6 +117,41 @@ function mergeScopes(
     return 'all-lit';
   }
   return SCOPE_PRIORITY[a] >= SCOPE_PRIORITY[b] ? a : b;
+}
+
+const ANIM_PARAM_KEYS = new Set<ParamKey>([
+  'animWindGust',
+  'animBladeFlutter',
+  'animWindSwirl',
+  'animWaveScale',
+  'animPlantSway',
+  'animCloudDrift',
+  'animRippleLoop',
+  'animSpeed',
+]);
+
+function getAnimationTickScope(p: GrassParams): LayerDirtyScope {
+  if ((p.animWindGust ?? 0) > 0 || (p.animBladeFlutter ?? 0) > 0 || (p.animWindSwirl ?? 0) > 0) {
+    return 'grass';
+  }
+  if (
+    (p.animPlantSway ?? 0) > 0 &&
+    (p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0)
+  ) {
+    return 'clover';
+  }
+  return 'composite';
+}
+
+function getAnimPreviewWorkRes(
+  lod: DetailLevel,
+  res: TextureResolution,
+  maxGpuRes: number
+): number {
+  const capped = Math.min(res, maxGpuRes);
+  if (lod === 'low') return capped;
+  if (lod === 'max') return Math.min(capped, 768);
+  return Math.min(capped, 1024);
 }
 
 function loadSavedGrass(): SavedGrassWorkspace | null {
@@ -172,6 +222,9 @@ export interface GrassToolbarState {
   isGenerating: boolean;
   isExporting: boolean;
   sidebarOpen: boolean;
+  animFrameCount: number;
+  animFps: number;
+  animActive: boolean;
   onToggleSidebar: () => void;
   onCycleDetailLevel: () => void;
   onSelectResolution: (res: TextureResolution) => void;
@@ -184,7 +237,12 @@ export interface GrassToolbarState {
   onGenerate: () => void;
   onStop: () => void;
   onDownload: () => void;
-  onDownloadZip: (targets: BatchExportTarget[], channels: PbrMapChannel[]) => void;
+  onDownloadFlipbook: (frameCount: number, fps: number) => void;
+  onDownloadZip: (
+    targets: BatchExportTarget[],
+    channels: PbrMapChannel[],
+    animation: AnimationExportOptions
+  ) => void;
   onCancelExport: () => void;
 }
 
@@ -228,6 +286,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [splitPos, setSplitPos] = useState<number>(0.5);
   const [snapshotA, setSnapshotA] = useState<PinnedSnapshotA | null>(null);
   const [pbrSnapshots, setPbrSnapshots] = useState<PbrSnapshotSet | null>(null);
+  const [animActive, setAnimActive] = useState<boolean>(false);
+  const [animPlaying, setAnimPlaying] = useState<boolean>(false);
+  const [animPhase, setAnimPhase] = useState<number>(0);
+  const [animFrameCount, setAnimFrameCount] = useState<number>(16);
+  const [animPreviewFps, setAnimPreviewFps] = useState<number | 'smooth'>('smooth');
   const [seed, setSeed] = useState<number>(() => initialSaved.current?.seed ?? 719341);
   const [seedInput, setSeedInput] = useState<string>(() =>
     String(initialSaved.current?.seed ?? 719341)
@@ -256,6 +319,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const snapshot3DTimerRef = useRef<number | null>(null);
   const pendingScopeRef = useRef<LayerDirtyScope | 'all' | null>(null);
   const exportCancelledRef = useRef<boolean>(false);
+  const animPhaseRef = useRef<number>(0);
+  const animBusyRef = useRef<boolean>(false);
+  const animDirtyScopeRef = useRef<LayerDirtyScope | 'all' | null>(null);
+  const animRefineTimerRef = useRef<number | null>(null);
 
   const latestRef = useRef({
     params,
@@ -271,6 +338,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     compareMode,
     compareChannel,
     splitPos,
+    animActive,
+    animPlaying,
+    animPhase,
+    animFrameCount,
+    animPreviewFps,
   });
   latestRef.current = {
     params,
@@ -286,6 +358,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     compareMode,
     compareChannel,
     splitPos,
+    animActive,
+    animPlaying,
+    animPhase,
+    animFrameCount,
+    animPreviewFps,
   };
 
   useEffect(() => {
@@ -322,7 +399,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       window.clearTimeout(snapshot3DTimerRef.current);
       snapshot3DTimerRef.current = null;
     }
+    if (animRefineTimerRef.current !== null) {
+      window.clearTimeout(animRefineTimerRef.current);
+      animRefineTimerRef.current = null;
+    }
     pendingScopeRef.current = null;
+    animBusyRef.current = false;
   }, []);
 
   const refresh3DSnapshots = useCallback((immediate = false) => {
@@ -342,6 +424,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           tileGrid: st.tileGrid,
           showSeams: st.showSeams,
           mapChannel: st.mapChannel,
+          anim: { active: st.animActive, phase: animPhaseRef.current },
         },
         previewCap
       );
@@ -371,6 +454,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       workResolution?: number;
       seed: number;
       tile: boolean;
+      anim?: AnimationRenderState;
       showProgressUi?: boolean;
       onDone?: () => void;
     }) => {
@@ -378,6 +462,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       if (!engine) return;
 
       renderHandleRef.current?.cancel();
+      animBusyRef.current = false;
       if (hideProgressTimerRef.current !== null) {
         window.clearTimeout(hideProgressTimerRef.current);
         hideProgressTimerRef.current = null;
@@ -391,6 +476,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         mapChannel: curView.mapChannel,
         splitChannel: curView.compareMode === 'pbr' ? curView.compareChannel : null,
         splitPos: curView.splitPos,
+        anim: opts.anim ?? { active: curView.animActive, phase: animPhaseRef.current },
       };
 
       renderHandleRef.current = engine.renderDirty({
@@ -613,8 +699,243 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       mapChannel,
       splitChannel: compareMode === 'pbr' ? compareChannel : null,
       splitPos,
+      anim: { active: st.animActive, phase: animPhaseRef.current },
     });
   }, [tileGrid, showSeams, mapChannel, compareMode, compareChannel, splitPos]);
+
+  // Self-throttling real-time WebGL2 animation loop (seamless periodic wind, plants, clouds & rain ripples)
+  useEffect(() => {
+    if (!animPlaying || view3D || isExporting) {
+      animBusyRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastUiSyncTs = 0;
+    let lastSteppedFrame = -1;
+    animBusyRef.current = false;
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      if (engine && !st.view3D) {
+        const speed = Math.max(0.25, st.params.animSpeed ?? 1.0);
+        const loopSec =
+          st.animPreviewFps === 'smooth'
+            ? 2.6 / speed
+            : Math.max(0.2, st.animFrameCount / (st.animPreviewFps * speed));
+
+        animPhaseRef.current = (animPhaseRef.current + dt / loopSec) % 1;
+
+        const isStepped = st.animPreviewFps !== 'smooth';
+        const frameIdx = Math.floor(animPhaseRef.current * st.animFrameCount) % st.animFrameCount;
+        const displayPhase = isStepped
+          ? frameIdx / Math.max(1, st.animFrameCount)
+          : animPhaseRef.current;
+
+        const hasExternalDirty = animDirtyScopeRef.current !== null;
+        const shouldDraw =
+          !animBusyRef.current && (!isStepped || frameIdx !== lastSteppedFrame || hasExternalDirty);
+
+        if (shouldDraw) {
+          lastSteppedFrame = frameIdx;
+          const baseScope = getAnimationTickScope(st.params);
+          const mergedScope = animDirtyScopeRef.current
+            ? mergeScopes(animDirtyScopeRef.current, baseScope)
+            : baseScope;
+          animDirtyScopeRef.current = null;
+
+          const workRes = getAnimPreviewWorkRes(
+            st.detailLevel,
+            st.resolution,
+            engine.getMaxResolution()
+          );
+
+          renderHandleRef.current?.cancel();
+          animBusyRef.current = true;
+          renderHandleRef.current = engine.renderDirty({
+            scope: mergedScope,
+            detailLevel: st.detailLevel,
+            params: st.params,
+            resolution: st.resolution,
+            workResolution: workRes,
+            seed: st.seed,
+            tile: st.tile,
+            view: {
+              tileGrid: st.tileGrid,
+              showSeams: st.showSeams,
+              mapChannel: st.mapChannel,
+              splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
+              splitPos: st.splitPos,
+              anim: { active: true, phase: displayPhase },
+            },
+            onComplete: () => {
+              animBusyRef.current = false;
+            },
+          });
+        }
+
+        if ((isStepped && shouldDraw) || (!isStepped && now - lastUiSyncTs >= 55)) {
+          lastUiSyncTs = now;
+          setAnimPhase(displayPhase);
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+      animBusyRef.current = false;
+    };
+  }, [animPlaying, view3D, isExporting]);
+
+  // Refine back to full crisp resolution whenever live playback pauses on a posed frame
+  const prevAnimPlayingRef = useRef(false);
+  useEffect(() => {
+    const wasPlaying = prevAnimPlayingRef.current;
+    prevAnimPlayingRef.current = animPlaying;
+    if (wasPlaying && !animPlaying && !isExporting && !view3D) {
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      if (!engine) return;
+      const targetRes = Math.min(st.resolution, engine.getMaxResolution());
+      if (st.detailLevel !== 'low' && engine.getCurrentWorkResolution() < targetRes) {
+        executeRender({
+          scope: 'all',
+          detailLevel: st.detailLevel,
+          params: st.params,
+          resolution: st.resolution,
+          workResolution: st.resolution,
+          seed: st.seed,
+          tile: st.tile,
+          anim: { active: st.animActive, phase: animPhaseRef.current },
+          showProgressUi: true,
+        });
+      }
+    }
+  }, [animPlaying, isExporting, view3D, executeRender]);
+
+  const renderSingleAnimPose = useCallback(
+    (phase: number, active: boolean, immediateFullRes = false) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const st = latestRef.current;
+      const maxGpu = engine.getMaxResolution();
+      const targetPreview = Math.min(st.resolution, maxGpu);
+      const fastWorkRes = immediateFullRes
+        ? st.resolution
+        : getAnimPreviewWorkRes(st.detailLevel, st.resolution, maxGpu);
+
+      executeRender({
+        scope: getAnimationTickScope(st.params),
+        detailLevel: st.detailLevel,
+        params: st.params,
+        resolution: st.resolution,
+        workResolution: fastWorkRes,
+        seed: st.seed,
+        tile: st.tile,
+        anim: { active, phase },
+        showProgressUi: immediateFullRes,
+      });
+
+      if (!immediateFullRes && st.detailLevel !== 'low' && fastWorkRes < targetPreview) {
+        if (animRefineTimerRef.current !== null) {
+          window.clearTimeout(animRefineTimerRef.current);
+        }
+        animRefineTimerRef.current = window.setTimeout(() => {
+          animRefineTimerRef.current = null;
+          const latest = latestRef.current;
+          if (latest.animPlaying) return;
+          executeRender({
+            scope: 'all',
+            detailLevel: latest.detailLevel,
+            params: latest.params,
+            resolution: latest.resolution,
+            workResolution: latest.resolution,
+            seed: latest.seed,
+            tile: latest.tile,
+            anim: { active: latest.animActive, phase: animPhaseRef.current },
+            showProgressUi: true,
+          });
+        }, 160);
+      }
+    },
+    [executeRender]
+  );
+
+  const handleToggleAnimPlay = useCallback(() => {
+    setView3D(false);
+    setAnimPlaying((prev) => {
+      const next = !prev;
+      if (next) {
+        setAnimActive(true);
+        latestRef.current.animActive = true;
+      }
+      latestRef.current.animPlaying = next;
+      return next;
+    });
+  }, []);
+
+  const handleScrubAnimPhase = useCallback(
+    (nextPhase: number) => {
+      const wrapped = ((nextPhase % 1) + 1) % 1;
+      setView3D(false);
+      setAnimPlaying(false);
+      setAnimActive(true);
+      setAnimPhase(wrapped);
+      animPhaseRef.current = wrapped;
+      latestRef.current.animPlaying = false;
+      latestRef.current.animActive = true;
+      latestRef.current.animPhase = wrapped;
+      renderSingleAnimPose(wrapped, true, false);
+    },
+    [renderSingleAnimPose]
+  );
+
+  const handleStepAnimFrame = useCallback(
+    (delta: number) => {
+      const st = latestRef.current;
+      const count = Math.max(1, st.animFrameCount);
+      const curIdx = st.animActive
+        ? Math.floor((((animPhaseRef.current % 1) + 1) % 1) * count)
+        : delta > 0
+          ? -1
+          : 0;
+      const nextIdx = (((curIdx + delta) % count) + count) % count;
+      const nextPhase = nextIdx / count;
+      setView3D(false);
+      setAnimPlaying(false);
+      setAnimActive(true);
+      setAnimPhase(nextPhase);
+      animPhaseRef.current = nextPhase;
+      latestRef.current.animPlaying = false;
+      latestRef.current.animActive = true;
+      latestRef.current.animPhase = nextPhase;
+      renderSingleAnimPose(nextPhase, true, false);
+    },
+    [renderSingleAnimPose]
+  );
+
+  const handleResetAnimPose = useCallback(() => {
+    setAnimPlaying(false);
+    setAnimActive(false);
+    setAnimPhase(0);
+    animPhaseRef.current = 0;
+    latestRef.current.animPlaying = false;
+    latestRef.current.animActive = false;
+    latestRef.current.animPhase = 0;
+    renderSingleAnimPose(0, false, true);
+  }, [renderSingleAnimPose]);
 
   const pinCurrentAsSnapshotA = useCallback(() => {
     const engine = engineRef.current;
@@ -628,6 +949,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       mapChannel: st.mapChannel,
       splitChannel: null,
       splitPos: 0.5,
+      anim: { active: st.animActive, phase: animPhaseRef.current },
     });
     try {
       const dataUrl = canvas.toDataURL('image/png');
@@ -709,6 +1031,25 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             ? { ...prev, timeOfDay: value, ...computeTimeOfDayOverrides(value) }
             : { ...prev, [key]: value };
         latestRef.current.params = next;
+
+        const isAnimSlider = ANIM_PARAM_KEYS.has(key);
+        if (isAnimSlider && key !== 'animSpeed' && liveUpdate && !latestRef.current.animActive) {
+          latestRef.current.animActive = true;
+          latestRef.current.animPlaying = true;
+          setView3D(false);
+          setAnimActive(true);
+          setAnimPlaying(true);
+          return next;
+        }
+
+        if (latestRef.current.animPlaying) {
+          animDirtyScopeRef.current = mergeScopes(
+            animDirtyScopeRef.current,
+            SLIDER_BY_KEY[key].scope
+          );
+          return next;
+        }
+
         if (liveUpdate) {
           scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
         }
@@ -729,6 +1070,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           }
         }
         latestRef.current.params = next;
+        if (latestRef.current.animPlaying) {
+          animDirtyScopeRef.current = mergeScopes(
+            animDirtyScopeRef.current,
+            SLIDER_BY_KEY[key].scope
+          );
+          return next;
+        }
         if (liveUpdate) {
           scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
         }
@@ -861,6 +1209,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         mapChannel,
         splitChannel: compareMode === 'pbr' ? compareChannel : null,
         splitPos,
+        anim: { active: animActive, phase: animPhaseRef.current },
       },
       (canvas) => captureCanvasThumbnail(canvas, 128, detailLevel === 'low')
     );
@@ -876,6 +1225,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     compareMode,
     compareChannel,
     splitPos,
+    animActive,
   ]);
 
   const handleSelectResolution = useCallback(
@@ -958,6 +1308,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 ? latestRef.current.compareChannel
                 : null,
             splitPos: latestRef.current.splitPos,
+            anim: { active: latestRef.current.animActive, phase: animPhaseRef.current },
           },
           (pct) => {
             setProgress({
@@ -1013,8 +1364,141 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     renderHandleRef.current?.cancel();
   }, []);
 
+  const handleDownloadFlipbook = useCallback(
+    async (frameCount: number, _fps: number) => {
+      const engine = engineRef.current;
+      if (!engine || isExporting) return;
+
+      const totalFrames = Math.max(2, Math.round(frameCount));
+      setAnimPlaying(false);
+      latestRef.current.animPlaying = false;
+      clearScheduledWork();
+      renderHandleRef.current?.cancel();
+      exportCancelledRef.current = false;
+      setIsExporting(true);
+      setProgressVisible(true);
+
+      const snap = {
+        params: { ...latestRef.current.params },
+        detailLevel: latestRef.current.detailLevel,
+        resolution: latestRef.current.resolution,
+        seed: latestRef.current.seed,
+        tile: latestRef.current.tile,
+        mapChannel: latestRef.current.mapChannel,
+      };
+      const resTag = formatResolutionLabel(snap.resolution);
+      const tileTag = snap.tile ? '_tile' : '';
+      const chTag = snap.mapChannel === 'albedo' ? '' : `_${snap.mapChannel}`;
+
+      let assembler: FlipbookSheetAssembler | null = null;
+      try {
+        assembler = new FlipbookSheetAssembler(
+          snap.resolution,
+          totalFrames,
+          snap.detailLevel === 'low'
+        );
+        const { cols, rows } = assembler.layout;
+
+        for (let f = 0; f < totalFrames; f++) {
+          if (exportCancelledRef.current) break;
+          const phase = f / totalFrames;
+          const label = `Flipbook ${f + 1}/${totalFrames} · ${DETAIL_LEVEL_BY_KEY[snap.detailLevel].shortLabel} ${resTag}`;
+          setProgress({
+            label,
+            pct: Math.round((f / totalFrames) * 95),
+            renderedBlades: 0,
+            totalBlades: 0,
+          });
+
+          const maps = await engine.renderAndExportPbrMaps(
+            snap.detailLevel,
+            snap.params,
+            snap.resolution,
+            snap.seed,
+            snap.tile,
+            [snap.mapChannel],
+            (itemPct) => {
+              const overall = Math.min(
+                96,
+                Math.round(((f + itemPct / 100) / totalFrames) * 95)
+              );
+              setProgress({
+                label,
+                pct: overall,
+                renderedBlades: 0,
+                totalBlades: 0,
+              });
+            },
+            () => exportCancelledRef.current,
+            { active: true, phase },
+            f > 0
+          );
+
+          if (exportCancelledRef.current) break;
+          const frameBlob = maps[snap.mapChannel];
+          if (frameBlob) {
+            await assembler.drawFrameBlob(f, frameBlob);
+          }
+        }
+
+        if (!exportCancelledRef.current) {
+          setProgress({
+            label: `Encoding ${cols}×${rows} flipbook…`,
+            pct: 98,
+            renderedBlades: 0,
+            totalBlades: 0,
+          });
+          const sheetBlob = await assembler.toPngBlob();
+          if (sheetBlob) {
+            const filename = `grass_${snap.detailLevel}_${resTag}_flipbook_${cols}x${rows}_${totalFrames}f${chTag}${tileTag}_seed${snap.seed}.png`;
+            const url = URL.createObjectURL(sheetBlob);
+            const link = document.createElement('a');
+            link.download = filename;
+            link.href = url;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+            setProgress({
+              label: `Saved ${cols}×${rows} flipbook`,
+              pct: 100,
+              renderedBlades: 0,
+              totalBlades: 0,
+            });
+          }
+        }
+      } finally {
+        assembler?.dispose();
+        setIsExporting(false);
+        exportCancelledRef.current = false;
+        const cur = latestRef.current;
+        executeRender({
+          scope: 'all',
+          detailLevel: cur.detailLevel,
+          params: cur.params,
+          resolution: cur.resolution,
+          workResolution: cur.resolution,
+          seed: cur.seed,
+          tile: cur.tile,
+          anim: { active: cur.animActive, phase: animPhaseRef.current },
+          showProgressUi: false,
+          onDone: () => {
+            hideProgressTimerRef.current = window.setTimeout(() => {
+              setProgressVisible(false);
+            }, 500);
+          },
+        });
+      }
+    },
+    [isExporting, clearScheduledWork, executeRender]
+  );
+
   const handleDownloadZip = useCallback(
-    async (targets: BatchExportTarget[], channels: PbrMapChannel[]) => {
+    async (
+      targets: BatchExportTarget[],
+      channels: PbrMapChannel[],
+      animation: AnimationExportOptions
+    ) => {
       const engine = engineRef.current;
       if (!engine || isExporting || targets.length === 0) return;
 
@@ -1023,6 +1507,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const includeMapSuffix =
         exportChannels.length > 1 || exportChannels[0] !== 'albedo';
 
+      setAnimPlaying(false);
+      latestRef.current.animPlaying = false;
       clearScheduledWork();
       renderHandleRef.current?.cancel();
       exportCancelledRef.current = false;
@@ -1040,66 +1526,251 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const entries: ZipEntryInput[] = [];
 
       try {
-        for (let i = 0; i < targets.length; i++) {
-          if (exportCancelledRef.current) break;
-          const t = targets[i];
-          const resTag = formatResolutionLabel(t.resolution);
-          const lodInfo = DETAIL_LEVEL_BY_KEY[t.detailLevel];
-          const mapTag =
-            exportChannels.length > 1 ? ` (${exportChannels.length} maps)` : '';
-          const itemPrefix = `ZIP ${i + 1}/${targets.length} · ${lodInfo.shortLabel} ${resTag}${mapTag}`;
+        if (!animation.enabled) {
+          // Static Multi-LOD PBR ZIP export
+          for (let i = 0; i < targets.length; i++) {
+            if (exportCancelledRef.current) break;
+            const t = targets[i];
+            const resTag = formatResolutionLabel(t.resolution);
+            const lodInfo = DETAIL_LEVEL_BY_KEY[t.detailLevel];
+            const mapTag =
+              exportChannels.length > 1 ? ` (${exportChannels.length} maps)` : '';
+            const itemPrefix = `ZIP ${i + 1}/${targets.length} · ${lodInfo.shortLabel} ${resTag}${mapTag}`;
 
-          setProgress({
-            label: itemPrefix,
-            pct: Math.round((i / targets.length) * 100),
-            renderedBlades: 0,
-            totalBlades: 0,
-          });
+            setProgress({
+              label: itemPrefix,
+              pct: Math.round((i / targets.length) * 100),
+              renderedBlades: 0,
+              totalBlades: 0,
+            });
 
-          const mapBlobs = await engine.renderAndExportPbrMaps(
-            t.detailLevel,
-            snapshot.params,
-            t.resolution,
-            snapshot.seed,
-            snapshot.tile,
-            exportChannels,
-            (itemPct) => {
-              const overall = Math.min(
-                99,
-                Math.round(((i + itemPct / 100) / targets.length) * 100)
-              );
-              setProgress({
-                label: itemPrefix,
-                pct: overall,
-                renderedBlades: 0,
-                totalBlades: 0,
-              });
-            },
-            () => exportCancelledRef.current
-          );
+            const mapBlobs = await engine.renderAndExportPbrMaps(
+              t.detailLevel,
+              snapshot.params,
+              t.resolution,
+              snapshot.seed,
+              snapshot.tile,
+              exportChannels,
+              (itemPct) => {
+                const overall = Math.min(
+                  99,
+                  Math.round(((i + itemPct / 100) / targets.length) * 100)
+                );
+                setProgress({
+                  label: itemPrefix,
+                  pct: overall,
+                  renderedBlades: 0,
+                  totalBlades: 0,
+                });
+              },
+              () => exportCancelledRef.current
+            );
 
-          if (exportCancelledRef.current) break;
+            if (exportCancelledRef.current) break;
 
-          for (const ch of exportChannels) {
-            const blob = mapBlobs[ch];
-            if (!blob) continue;
-            const bytes = new Uint8Array(await blob.arrayBuffer());
-            const chSuffix = includeMapSuffix ? `_${ch}` : '';
-            const filename = `LOD${i}_grass_${t.detailLevel}_${resTag}${chSuffix}${tileTag}_seed${snapshot.seed}.png`;
-            entries.push({ name: filename, data: bytes });
+            for (const ch of exportChannels) {
+              const blob = mapBlobs[ch];
+              if (!blob) continue;
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              const chSuffix = includeMapSuffix ? `_${ch}` : '';
+              const filename = `LOD${i}_grass_${t.detailLevel}_${resTag}${chSuffix}${tileTag}_seed${snapshot.seed}.png`;
+              entries.push({ name: filename, data: bytes });
+            }
+          }
+        } else {
+          // Animated Multi-LOD ZIP export: clean per-LOD folders with numbered frames and/or flipbook sheets
+          const totalFrames = Math.max(2, Math.round(animation.frameCount));
+          const wantSequence = animation.format === 'sequence' || animation.format === 'both';
+          const wantFlipbook = animation.format === 'flipbook' || animation.format === 'both';
+          const grid = computeFlipbookGrid(totalFrames);
+          const totalSteps = targets.length * totalFrames;
+          let completedSteps = 0;
+
+          const manifestLods: Array<{
+            folder: string;
+            detailLevel: DetailLevel;
+            resolution: TextureResolution;
+            frameCount: number;
+            flipbook?: {
+              cols: number;
+              rows: number;
+              frameSize: number;
+              sheetWidth: number;
+              sheetHeight: number;
+              files: Record<string, string>;
+            };
+            sequence?: Record<string, string[]>;
+          }> = [];
+
+          for (let i = 0; i < targets.length; i++) {
+            if (exportCancelledRef.current) break;
+            const t = targets[i];
+            const resTag = formatResolutionLabel(t.resolution);
+            const lodInfo = DETAIL_LEVEL_BY_KEY[t.detailLevel];
+            const lodFolder = formatLodFolderName(i, t.detailLevel, t.resolution);
+
+            const assemblers: Partial<Record<PbrMapChannel, FlipbookSheetAssembler>> = {};
+            const seqFilesByChannel: Record<string, string[]> = {};
+            for (const ch of exportChannels) {
+              if (wantSequence) seqFilesByChannel[ch] = [];
+              if (wantFlipbook) {
+                assemblers[ch] = new FlipbookSheetAssembler(
+                  t.resolution,
+                  totalFrames,
+                  t.detailLevel === 'low'
+                );
+              }
+            }
+
+            try {
+              for (let f = 0; f < totalFrames; f++) {
+                if (exportCancelledRef.current) break;
+                const phase = f / totalFrames;
+                const stepLabel = `LOD ${i + 1}/${targets.length} (${lodInfo.shortLabel} ${resTag}) · Frame ${f + 1}/${totalFrames}`;
+
+                setProgress({
+                  label: stepLabel,
+                  pct: Math.min(98, Math.round((completedSteps / totalSteps) * 97)),
+                  renderedBlades: 0,
+                  totalBlades: 0,
+                });
+
+                const mapBlobs = await engine.renderAndExportPbrMaps(
+                  t.detailLevel,
+                  snapshot.params,
+                  t.resolution,
+                  snapshot.seed,
+                  snapshot.tile,
+                  exportChannels,
+                  (itemPct) => {
+                    const overall = Math.min(
+                      98,
+                      Math.round(((completedSteps + itemPct / 100) / totalSteps) * 97)
+                    );
+                    setProgress({
+                      label: stepLabel,
+                      pct: overall,
+                      renderedBlades: 0,
+                      totalBlades: 0,
+                    });
+                  },
+                  () => exportCancelledRef.current,
+                  { active: true, phase },
+                  f > 0
+                );
+
+                if (exportCancelledRef.current) break;
+
+                for (const ch of exportChannels) {
+                  const blob = mapBlobs[ch];
+                  if (!blob) continue;
+
+                  if (wantSequence) {
+                    const bytes = new Uint8Array(await blob.arrayBuffer());
+                    const framePath = formatSequenceFramePath({
+                      lodFolder,
+                      channel: ch,
+                      includeChannelSubfolder: exportChannels.length > 1,
+                      frameIndex: f,
+                      totalFrames,
+                    });
+                    entries.push({ name: framePath, data: bytes });
+                    seqFilesByChannel[ch].push(framePath);
+                  }
+
+                  if (wantFlipbook && assemblers[ch]) {
+                    await assemblers[ch]!.drawFrameBlob(f, blob);
+                  }
+                }
+
+                completedSteps++;
+              }
+
+              if (!exportCancelledRef.current) {
+                const flipbookFiles: Record<string, string> = {};
+                let sampleLayout: FlipbookSheetAssembler['layout'] | null = null;
+
+                if (wantFlipbook) {
+                  for (const ch of exportChannels) {
+                    const asm = assemblers[ch];
+                    if (!asm) continue;
+                    sampleLayout = asm.layout;
+                    const sheetBlob = await asm.toPngBlob();
+                    if (!sheetBlob) continue;
+                    const sheetBytes = new Uint8Array(await sheetBlob.arrayBuffer());
+                    const sheetPath = formatFlipbookPath({
+                      lodFolder,
+                      channel: ch,
+                      includeChannelSuffix: includeMapSuffix,
+                      cols: asm.layout.cols,
+                      rows: asm.layout.rows,
+                    });
+                    entries.push({ name: sheetPath, data: sheetBytes });
+                    flipbookFiles[ch] = sheetPath;
+                  }
+                }
+
+                manifestLods.push({
+                  folder: lodFolder,
+                  detailLevel: t.detailLevel,
+                  resolution: t.resolution,
+                  frameCount: totalFrames,
+                  ...(wantFlipbook && sampleLayout
+                    ? {
+                        flipbook: {
+                          cols: sampleLayout.cols,
+                          rows: sampleLayout.rows,
+                          frameSize: sampleLayout.frameSize,
+                          sheetWidth: sampleLayout.sheetWidth,
+                          sheetHeight: sampleLayout.sheetHeight,
+                          files: flipbookFiles,
+                        },
+                      }
+                    : {}),
+                  ...(wantSequence ? { sequence: seqFilesByChannel } : {}),
+                });
+              }
+            } finally {
+              for (const ch of exportChannels) {
+                assemblers[ch]?.dispose();
+              }
+            }
+          }
+
+          if (!exportCancelledRef.current && entries.length > 0) {
+            const manifest = {
+              generator: 'Texture Generator — Meadow Studio',
+              type: 'grass-wind-animation',
+              seamlessLoop: true,
+              tileable: snapshot.tile,
+              seed: snapshot.seed,
+              frames: totalFrames,
+              fps: animation.fps,
+              format: animation.format,
+              grid,
+              pbrMaps: exportChannels,
+              lods: manifestLods,
+            };
+            const manifestBytes = new TextEncoder().encode(
+              `${JSON.stringify(manifest, null, 2)}\n`
+            );
+            entries.unshift({ name: 'manifest.json', data: manifestBytes });
           }
         }
 
         if (!exportCancelledRef.current && entries.length > 0) {
+          const pngCount = animation.enabled ? entries.length - 1 : entries.length;
           setProgress({
-            label: `Packing ${entries.length} PNGs…`,
+            label: `Packing ${pngCount} PNGs…`,
             pct: 99,
             renderedBlades: 0,
             totalBlades: 0,
           });
           const zipBlob = createZipBlob(entries);
           const pbrTag = exportChannels.length > 1 ? '_PBR' : '';
-          const zipName = `grass_LOD${pbrTag}_${entries.length}x${tileTag}_seed${snapshot.seed}.zip`;
+          const zipName = animation.enabled
+            ? `grass_anim_${animation.frameCount}f${pbrTag}_${targets.length}LODs${tileTag}_seed${snapshot.seed}.zip`
+            : `grass_LOD${pbrTag}_${pngCount}x${tileTag}_seed${snapshot.seed}.zip`;
           const url = URL.createObjectURL(zipBlob);
           const link = document.createElement('a');
           link.download = zipName;
@@ -1109,7 +1780,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           link.remove();
           window.setTimeout(() => URL.revokeObjectURL(url), 10000);
           setProgress({
-            label: `Saved ${entries.length} textures`,
+            label: animation.enabled
+              ? `Saved ${pngCount} animated PNGs`
+              : `Saved ${pngCount} textures`,
             pct: 100,
             renderedBlades: 0,
             totalBlades: 0,
@@ -1128,6 +1801,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           workResolution: cur.resolution,
           seed: cur.seed,
           tile: cur.tile,
+          anim: { active: cur.animActive, phase: animPhaseRef.current },
           showProgressUi: false,
           onDone: () => {
             hideProgressTimerRef.current = window.setTimeout(() => {
@@ -1148,6 +1822,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     });
   }, []);
 
+  const animFpsNum = animPreviewFps === 'smooth' ? 16 : animPreviewFps;
+
   const toolbarState: GrassToolbarState = {
     detailLevel,
     resolution,
@@ -1159,6 +1835,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     isGenerating,
     isExporting,
     sidebarOpen,
+    animFrameCount,
+    animFps: animFpsNum,
+    animActive,
     onToggleSidebar: () => setSidebarOpen((v) => !v),
     onCycleDetailLevel: handleCycleDetailLevel,
     onSelectResolution: handleSelectResolution,
@@ -1171,8 +1850,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onGenerate: () => runFullGenerate({ detailLevel, params, resolution, seed, tile }),
     onStop: handleStop,
     onDownload: handleDownload,
-    onDownloadZip: (targets, channels) => {
-      void handleDownloadZip(targets, channels);
+    onDownloadFlipbook: (frameCount, fps) => {
+      void handleDownloadFlipbook(frameCount, fps);
+    },
+    onDownloadZip: (targets, channels, animation) => {
+      void handleDownloadZip(targets, channels, animation);
     },
     onCancelExport: handleCancelExport,
   };
@@ -1190,6 +1872,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           presets={presets}
           activePresetId={activePresetId}
           liveUpdate={liveUpdate}
+          animationControls={{
+            active: animActive,
+            playing: animPlaying,
+            phase: animPhase,
+            frameCount: animFrameCount,
+            previewFps: animPreviewFps,
+            onTogglePlay: handleToggleAnimPlay,
+            onScrubPhase: handleScrubAnimPhase,
+            onStepFrame: handleStepAnimFrame,
+            onChangeFrameCount: setAnimFrameCount,
+            onChangePreviewFps: setAnimPreviewFps,
+            onResetPose: handleResetAnimPose,
+          }}
           onToggleLiveUpdate={setLiveUpdate}
           onSelectPreset={handleSelectUserPreset}
           onToggleFavoritePreset={handleToggleFavoritePreset}
@@ -1254,6 +1949,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   type="button"
                   onClick={() => {
                     setCompareMode('off');
+                    setAnimPlaying(false);
                     setView3D((v) => !v);
                   }}
                   title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement & lighting)"
@@ -1281,6 +1977,30 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   <Columns2 className="h-3 w-3" />
                   <span className="hidden sm:inline">Compare</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleToggleAnimPlay}
+                  title={
+                    animPlaying
+                      ? 'Pause real-time wind animation'
+                      : 'Play real-time looping wind animation'
+                  }
+                  className={[
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    !view3D && animPlaying
+                      ? 'bg-[#66b858] text-[#081207]'
+                      : !view3D && animActive
+                        ? 'bg-[#66b858]/20 text-[#92e084]'
+                        : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                  ].join(' ')}
+                >
+                  {animPlaying ? (
+                    <Pause className="h-3 w-3 fill-current" />
+                  ) : (
+                    <Wind className="h-3 w-3" />
+                  )}
+                  <span className="hidden sm:inline">Anim</span>
+                </button>
               </div>
             </div>
           }
@@ -1301,93 +2021,181 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           }
           bottomSlot={
             <>
-              {/* Floating Split-Screen Compare Control Bar */}
-              {!view3D && compareMode !== 'off' && (
-                <div
-                  data-no-pan="true"
-                  className="pointer-events-auto absolute bottom-3 left-1/2 z-25 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
-                >
-                  <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => handleSelectCompareMode('pbr')}
-                      className={[
-                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
-                        compareMode === 'pbr'
-                          ? 'bg-[#66b858]/20 text-[#92e084]'
-                          : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
-                      ].join(' ')}
+              {/* Floating Bottom Control Stack (Compare + Animation Transport, zero overlap) */}
+              {!view3D && (compareMode !== 'off' || animActive) && (
+                <div className="pointer-events-none absolute bottom-3 left-1/2 z-25 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-col items-center gap-1.5">
+                  {compareMode !== 'off' && (
+                    <div
+                      data-no-pan="true"
+                      className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
                     >
-                      PBR Split
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSelectCompareMode('snapshot')}
-                      className={[
-                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
-                        compareMode === 'snapshot'
-                          ? 'bg-[#66b858]/20 text-[#92e084]'
-                          : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
-                      ].join(' ')}
-                    >
-                      A/B Snapshot
-                    </button>
-                  </div>
-
-                  <div className="hidden h-4 w-px bg-[#223028] sm:block" />
-
-                  {compareMode === 'pbr' ? (
-                    <div className="inline-flex items-center gap-1">
-                      <span className="hidden text-[11px] text-[#7f9286] sm:inline">Right:</span>
                       <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
-                        {PBR_MAP_CHANNELS.map((ch) => {
-                          const isRight = compareChannel === ch.id;
-                          return (
-                            <button
-                              key={ch.id}
-                              type="button"
-                              onClick={() => setCompareChannel(ch.id)}
-                              className={[
-                                'cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[11px] font-medium transition',
-                                isRight
-                                  ? 'bg-[#66b858]/20 text-[#92e084]'
-                                  : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
-                              ].join(' ')}
-                            >
-                              {ch.shortLabel}
-                            </button>
-                          );
-                        })}
+                        <button
+                          type="button"
+                          onClick={() => handleSelectCompareMode('pbr')}
+                          className={[
+                            'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                            compareMode === 'pbr'
+                              ? 'bg-[#66b858]/20 text-[#92e084]'
+                              : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                          ].join(' ')}
+                        >
+                          PBR Split
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectCompareMode('snapshot')}
+                          className={[
+                            'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                            compareMode === 'snapshot'
+                              ? 'bg-[#66b858]/20 text-[#92e084]'
+                              : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                          ].join(' ')}
+                        >
+                          A/B Snapshot
+                        </button>
                       </div>
-                    </div>
-                  ) : (
-                    <div className="inline-flex items-center gap-1.5">
+
+                      <div className="hidden h-4 w-px bg-[#223028] sm:block" />
+
+                      {compareMode === 'pbr' ? (
+                        <div className="inline-flex items-center gap-1">
+                          <span className="hidden text-[11px] text-[#7f9286] sm:inline">Right:</span>
+                          <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
+                            {PBR_MAP_CHANNELS.map((ch) => {
+                              const isRight = compareChannel === ch.id;
+                              return (
+                                <button
+                                  key={ch.id}
+                                  type="button"
+                                  onClick={() => setCompareChannel(ch.id)}
+                                  className={[
+                                    'cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[11px] font-medium transition',
+                                    isRight
+                                      ? 'bg-[#66b858]/20 text-[#92e084]'
+                                      : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                                  ].join(' ')}
+                                >
+                                  {ch.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={pinCurrentAsSnapshotA}
+                            className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] border border-[#66b858]/45 bg-[#66b858]/15 px-2 py-1 text-[11px] font-medium text-[#92e084] transition hover:bg-[#66b858]/25"
+                            title="Capture current texture as Left (A) reference"
+                          >
+                            <Camera className="h-3 w-3" />
+                            <span>Pin A</span>
+                          </button>
+                          {snapshotA && (
+                            <span className="hidden font-mono text-[10.5px] tabular-nums text-[#8a9b90] sm:inline">
+                              A: {snapshotA.label}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={pinCurrentAsSnapshotA}
-                        className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] border border-[#66b858]/45 bg-[#66b858]/15 px-2 py-1 text-[11px] font-medium text-[#92e084] transition hover:bg-[#66b858]/25"
-                        title="Capture current texture as Left (A) reference"
+                        onClick={() => setCompareMode('off')}
+                        className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+                        title="Close Compare"
+                        aria-label="Close Compare"
                       >
-                        <Camera className="h-3 w-3" />
-                        <span>Pin A</span>
+                        <X className="h-3.5 w-3.5" />
                       </button>
-                      {snapshotA && (
-                        <span className="hidden font-mono text-[10.5px] tabular-nums text-[#8a9b90] sm:inline">
-                          A: {snapshotA.label}
-                        </span>
-                      )}
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => setCompareMode('off')}
-                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
-                    title="Close Compare"
-                    aria-label="Close Compare"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
+                  {animActive && (
+                    <div
+                      data-no-pan="true"
+                      className="pointer-events-auto flex items-center gap-1.5 rounded-[9px] border border-[#223028] bg-[#0e1411]/92 px-2 py-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+                    >
+                      <button
+                        type="button"
+                        onClick={handleToggleAnimPlay}
+                        className={[
+                          'inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-semibold transition whitespace-nowrap',
+                          animPlaying
+                            ? 'bg-[#66b858]/20 text-[#92e084] hover:bg-[#66b858]/30'
+                            : 'bg-[#66b858] text-[#081207] hover:bg-[#82d474]',
+                        ].join(' ')}
+                        title={animPlaying ? 'Pause loop' : 'Play loop'}
+                      >
+                        {animPlaying ? (
+                          <Pause className="h-3 w-3 fill-current" />
+                        ) : (
+                          <Play className="h-3 w-3 fill-current" />
+                        )}
+                        <span className="hidden sm:inline">{animPlaying ? 'Pause' : 'Play'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleStepAnimFrame(-1)}
+                        className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+                        title="Previous frame"
+                        aria-label="Previous frame"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(1, animFrameCount - 1)}
+                        step={1}
+                        value={Math.min(
+                          animFrameCount - 1,
+                          Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
+                        )}
+                        onChange={(e) => {
+                          const f = parseInt(e.target.value, 10);
+                          handleScrubAnimPhase(f / Math.max(1, animFrameCount));
+                        }}
+                        aria-label="Scrub animation frame"
+                        className="studio-range w-24 sm:w-32"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => handleStepAnimFrame(1)}
+                        className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#98a89d] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+                        title="Next frame"
+                        aria-label="Next frame"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+
+                      <span className="min-w-[44px] text-center font-mono text-[10.5px] tabular-nums text-[#82d474]">
+                        {formatFrameIndex(
+                          Math.min(
+                            animFrameCount - 1,
+                            Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
+                          ),
+                          animFrameCount
+                        )}
+                        /{animFrameCount}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={handleResetAnimPose}
+                        className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.06] hover:text-[#e3ebe5]"
+                        title="Stop animation & return to static pose"
+                        aria-label="Reset animation pose"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1395,7 +2203,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
               <div
                 className={[
                   'pointer-events-none absolute left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
-                  view3D || compareMode !== 'off' ? 'bottom-16' : 'bottom-2.5',
+                  !view3D && compareMode !== 'off' && animActive
+                    ? 'bottom-28'
+                    : view3D || compareMode !== 'off' || animActive
+                      ? 'bottom-16'
+                      : 'bottom-2.5',
                   progressVisible ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
                 ].join(' ')}
               >
@@ -1677,8 +2489,12 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           activeDetailLevel={t.detailLevel}
           activeResolution={t.resolution}
           activeMapChannel={t.mapChannel}
+          animFrameCount={t.animFrameCount}
+          animFps={t.animFps}
+          animActive={t.animActive}
           isExporting={t.isExporting}
           onDownloadActive={t.onDownload}
+          onDownloadFlipbook={t.onDownloadFlipbook}
           onDownloadZip={t.onDownloadZip}
           onCancelExport={t.onCancelExport}
         />

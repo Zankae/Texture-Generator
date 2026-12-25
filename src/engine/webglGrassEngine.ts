@@ -18,6 +18,13 @@ export interface RenderHandle {
   cancel: () => void;
 }
 
+export interface AnimationRenderState {
+  /** When false, zero animation displacement is applied (exact static neutral pose). */
+  active: boolean;
+  /** Normalized loop phase in [0, 1); 0 and 1 produce bit-identical seamless frames. */
+  phase: number;
+}
+
 export interface RenderViewOptions {
   tileGrid: TileGridSize;
   showSeams: boolean;
@@ -26,6 +33,8 @@ export interface RenderViewOptions {
   splitChannel?: PbrMapChannel | null;
   /** Normalized horizontal split wipe position in [0..1] */
   splitPos?: number;
+  /** Optional animation loop state applied across grass, plants, clouds & rain ripples */
+  anim?: AnimationRenderState;
 }
 
 export interface PbrSnapshotSet {
@@ -183,6 +192,44 @@ vec2 getWrapOffset(uint idx) {
   if (idx == 6u) return vec2(-1.0,  1.0);
   if (idx == 7u) return vec2( 1.0, -1.0);
   return vec2(-1.0, -1.0);
+}
+
+// Seamlessly looping AND tile-seamless periodic traveling wind wave field
+// Returns vec4(gustWave [-1..1], swirlOsc [-1..1], tuftSway [-1..1], bladeVib [-1..1])
+vec4 evalPeriodicWindField(
+  vec2 pos,
+  float windRad,
+  float waveScale,
+  float animPhase,
+  bool tile,
+  float tuftPhase,
+  float bladePhase
+) {
+  const float TAU = 6.28318530718;
+  vec2 wDir = vec2(cos(windRad), sin(windRad));
+  vec2 wPerp = vec2(-wDir.y, wDir.x);
+  float ws = max(1.0, floor(waveScale + 0.5));
+  vec2 rawK1 = wDir * ws;
+  vec2 k1 = tile ? vec2(floor(rawK1.x + 0.5), floor(rawK1.y + 0.5)) : rawK1;
+  if (tile && dot(k1, k1) < 0.5) {
+    k1 = abs(wDir.x) >= abs(wDir.y)
+      ? vec2(wDir.x >= 0.0 ? 1.0 : -1.0, 0.0)
+      : vec2(0.0, wDir.y >= 0.0 ? 1.0 : -1.0);
+  }
+  vec2 rawK2 = wDir * (ws + 1.0) + wPerp;
+  vec2 k2 = tile ? vec2(floor(rawK2.x + 0.5), floor(rawK2.y + 0.5)) : rawK2;
+
+  float t1 = animPhase * TAU;
+  float t2 = t1 * 2.0;
+
+  float g1 = sin(dot(pos, k1) * TAU - t1);
+  float g2 = sin(dot(pos, k2) * TAU - t2 + 1.17);
+  float gustWave = g1 * 0.68 + g2 * 0.32;
+
+  float swirlOsc = sin(t1 - dot(pos, k1) * TAU + 0.72) * 0.55 + cos(t1 + tuftPhase) * 0.45;
+  float tuftSway = sin(t1 + tuftPhase);
+  float bladeVib = sin(t2 + bladePhase) * 0.55 + sin(t1 + bladePhase * 1.7 + 0.8) * 0.45;
+  return vec4(gustWave, swirlOsc, tuftSway, bladeVib);
 }
 `;
 
@@ -541,6 +588,13 @@ uniform float uTerrainShadow;
 uniform float uHeightCoupling;
 uniform bool uUseTerrain;
 
+uniform float uAnimPhase;
+uniform float uAnimActive;
+uniform float uAnimGust;
+uniform float uAnimFlutter;
+uniform float uAnimSwirl;
+uniform float uAnimWaveScale;
+
 out vec4 vColor;
 out float vAcross;
 out float vIsShadow;
@@ -642,9 +696,26 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
-  if (uWindStr > 0.001) {
-    float diff = atan(sin(uWindRad - azimuth), cos(uWindRad - azimuth));
-    azimuth += diff * uWindStr * (1.0 - uChaos * 0.35);
+  vec4 windAnim = vec4(0.0);
+  if (uAnimActive > 0.5) {
+    windAnim = evalPeriodicWindField(
+      pos,
+      uWindRad,
+      uAnimWaveScale,
+      uAnimPhase,
+      uTile,
+      localTint * 11.42,
+      hashToFloat(h6) * PI2
+    );
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+  }
+
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
+  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  if (effWindStr > 0.001) {
+    float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
+    azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
   }
 
   float terrainShadeMul = 1.0;
@@ -694,7 +765,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  inclDeg = min(82.0, inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + terrainTiltBoost * (1.0 - uHigh * 0.5));
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
+  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.3 * uLenVar) * uLenMul * localScale * terrainHeightScale;
@@ -704,6 +776,10 @@ void main() {
 
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 1.0) * (1.0 - uHigh * 0.55);
   float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * (1.0 - uHigh * 0.45);
+  if (uAnimActive > 0.5) {
+    curveAmt += windAnim.x * uAnimGust * 0.30 + windAnim.w * uAnimFlutter * 0.22;
+    sBendAmt += windAnim.w * uAnimFlutter * 0.24 + windAnim.y * uAnimSwirl * 0.14;
+  }
 
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
   vec2 perp = vec2(-dir.y, dir.x);
@@ -889,6 +965,13 @@ uniform float uTerrainShadow;
 uniform float uHeightCoupling;
 uniform bool uUseTerrain;
 
+uniform float uAnimPhase;
+uniform float uAnimActive;
+uniform float uAnimGust;
+uniform float uAnimFlutter;
+uniform float uAnimSwirl;
+uniform float uAnimWaveScale;
+
 out vec3 vColBase;
 out vec3 vColMid;
 out vec3 vColTip;
@@ -1032,9 +1115,26 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
-  if (uWindStr > 0.001) {
-    float diff = atan(sin(uWindRad - azimuth), cos(uWindRad - azimuth));
-    azimuth += diff * uWindStr * (1.0 - uChaos * 0.35);
+  vec4 windAnim = vec4(0.0);
+  if (uAnimActive > 0.5) {
+    windAnim = evalPeriodicWindField(
+      pos,
+      uWindRad,
+      uAnimWaveScale,
+      uAnimPhase,
+      uTile,
+      localTint * 11.42,
+      hashToFloat(h6) * PI2
+    );
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+  }
+
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
+  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  if (effWindStr > 0.001) {
+    float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
+    azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
   }
 
   float terrainShadeMul = 1.0;
@@ -1086,7 +1186,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  inclDeg = min(82.0, inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + terrainTiltBoost * (1.0 - uHigh * 0.5));
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
+  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.35 * uLenVar) * uLenMul * localScale * terrainHeightScale;
@@ -1096,8 +1197,12 @@ void main() {
 
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.52 : 1.08) * (1.0 - uHigh * 0.55);
   float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * 1.15 * (1.0 - uHigh * 0.45);
+  if (uAnimActive > 0.5) {
+    curveAmt += windAnim.x * uAnimGust * 0.32 + windAnim.w * uAnimFlutter * 0.24;
+    sBendAmt += windAnim.w * uAnimFlutter * 0.26 + windAnim.y * uAnimSwirl * 0.16;
+  }
   float droop = 0.25 + hashToFloat(h16) * 0.75;
-  float twistPhase = hashToFloat(h17) * PI2;
+  float twistPhase = hashToFloat(h17) * PI2 + windAnim.w * uAnimFlutter * 0.45 * uAnimActive;
   float twistRate = 0.8 + hashToFloat(pcgHash(baseHash + 18u)) * 1.6;
 
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
@@ -1359,6 +1464,13 @@ uniform float uTerrainShadow;
 uniform float uHeightCoupling;
 uniform bool uUseTerrain;
 
+uniform float uAnimPhase;
+uniform float uAnimActive;
+uniform float uAnimGust;
+uniform float uAnimFlutter;
+uniform float uAnimSwirl;
+uniform float uAnimWaveScale;
+
 out vec4 vColor;
 out float vAcross;
 out float vAlong;
@@ -1472,9 +1584,26 @@ void main() {
     azimuth += fDiff * uFlowStr;
   }
 
-  if (uWindStr > 0.001) {
-    float diff = atan(sin(uWindRad - azimuth), cos(uWindRad - azimuth));
-    azimuth += diff * uWindStr * (1.0 - uChaos * 0.35);
+  vec4 windAnim = vec4(0.0);
+  if (uAnimActive > 0.5) {
+    windAnim = evalPeriodicWindField(
+      pos,
+      uWindRad,
+      uAnimWaveScale,
+      uAnimPhase,
+      uTile,
+      localTint * 11.42,
+      hashToFloat(h6) * PI2
+    );
+    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter);
+  }
+
+  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive;
+  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive;
+  float effWindStr = clamp(uWindStr + gustPull, 0.0, 1.0);
+  if (effWindStr > 0.001) {
+    float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
+    azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
   }
 
   float terrainShadeMul = 1.0;
@@ -1523,7 +1652,8 @@ void main() {
   float inclDeg = isSteep
     ? (steepMin + hashToFloat(h8) * steepSpan)
     : (flatMin + hashToFloat(h8) * flatSpan);
-  inclDeg = min(82.0, inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + terrainTiltBoost * (1.0 - uHigh * 0.5));
+  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive;
+  inclDeg = clamp(inclDeg + uWindStr * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 1.0, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
   float pxUnit = 1.0 / max(16.0, uPixelGridRes);
@@ -1563,6 +1693,9 @@ void main() {
 
   float brushCurveMul = (uLod == 1 && uOilBrushType == 2) ? 0.35 : 1.0;
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 0.95) * (1.0 - uHigh * 0.55) * brushCurveMul;
+  if (uAnimActive > 0.5) {
+    curveAmt += (windAnim.x * uAnimGust * 0.28 + windAnim.w * uAnimFlutter * 0.20) * brushCurveMul;
+  }
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
   vec2 perp = vec2(-dir.y, dir.x);
   float bend = projLen * curveAmt;
@@ -1828,6 +1961,13 @@ uniform int uPlantKind;
 uniform int uWeedVariety;
 uniform int uFlowerPalette;
 
+uniform float uWindRad;
+uniform float uAnimPhase;
+uniform float uAnimActive;
+uniform float uAnimGust;
+uniform float uAnimWaveScale;
+uniform float uAnimPlantSway;
+
 out vec2 vLocal;
 out float vAngle;
 out vec4 vColor;
@@ -1995,15 +2135,35 @@ void main() {
   float shLen = plantHeightZ * uShadowScale * terrainShMul;
   if (uLod == 0) shLen = max((1.0 / max(16.0, uPixelGridRes)) * 0.9, shLen);
 
-  vec2 centerPos = pos + wrapOffset + (isShadow ? uSunShadowDir * shLen : vec2(0.0));
-  float margin = r * 1.8 + shLen;
+  vec2 animShift = vec2(0.0);
+  float animRot = 0.0;
+  if (uAnimActive > 0.5 && uAnimPlantSway > 0.005) {
+    vec4 wfAnim = evalPeriodicWindField(
+      pos,
+      uWindRad,
+      uAnimWaveScale,
+      uAnimPhase,
+      uTile,
+      r7 * 6.2831853,
+      r8 * 6.2831853
+    );
+    vec2 wDir = vec2(cos(uWindRad), sin(uWindRad));
+    vec2 wPerp = vec2(-wDir.y, wDir.x);
+    float swayScale = r * (0.42 + heightFactor * 0.36) * uAnimPlantSway;
+    float gustPush = (wfAnim.x * 0.5 + 0.5) * max(0.32, uAnimGust);
+    animShift = (wDir * gustPush * 0.85 + wPerp * wfAnim.w * 0.42) * swayScale;
+    animRot = (wfAnim.x * 0.22 + wfAnim.w * 0.16) * uAnimPlantSway;
+  }
+
+  vec2 centerPos = pos + animShift + wrapOffset + (isShadow ? uSunShadowDir * shLen : vec2(0.0));
+  float margin = r * 1.8 + shLen + length(animShift);
   if (centerPos.x + margin < uUvRect.x || centerPos.x - margin > uUvRect.x + uUvRect.z ||
       centerPos.y + margin < uUvRect.y || centerPos.y - margin > uUvRect.y + uUvRect.w) {
     gl_Position = vec4(2.0);
     return;
   }
 
-  vAngle = r4 * 6.2831853;
+  vAngle = r4 * 6.2831853 + animRot;
   float tint = (r6 - 0.5) * 24.0 * (0.45 + uColorVar * 0.85);
 
   if (isShadow) {
@@ -2522,6 +2682,12 @@ uniform float uFrostSnow;
 uniform int uSplitChannel;
 uniform float uSplitPos;
 
+// Real-time looping animation uniforms
+uniform float uAnimPhase;
+uniform float uAnimActive;
+uniform float uAnimCloudDrift;
+uniform float uAnimRippleLoop;
+
 uniform int uTileGrid;
 uniform bool uShowSeams;
 uniform float uCanvasSize;
@@ -2591,10 +2757,24 @@ vec3 composeBasePixel(vec2 uv, mat3 hueMat, bool hasHue) {
 }
 
 vec3 applyMacroShade(vec3 col, vec2 uv) {
-  if (uMacroShade > 0.001) {
-    vec2 worldUv = uUvRect.xy + uv * uUvRect.zw;
+  float effCloud = uMacroShade;
+  vec2 driftOffset = vec2(0.0);
+  if (uAnimActive > 0.5 && uAnimCloudDrift > 0.005) {
+    effCloud = max(effCloud, uAnimCloudDrift * 0.55);
+    vec2 wDir = vec2(cos(uWindRad), sin(uWindRad));
+    vec2 stepVec = uTile ? vec2(floor(wDir.x + 0.5), floor(wDir.y + 0.5)) : wDir;
+    if (uTile && dot(stepVec, stepVec) < 0.5) {
+      stepVec = abs(wDir.x) >= abs(wDir.y)
+        ? vec2(wDir.x >= 0.0 ? 1.0 : -1.0, 0.0)
+        : vec2(0.0, wDir.y >= 0.0 ? 1.0 : -1.0);
+    }
+    driftOffset = -stepVec * uAnimPhase;
+  }
+  if (effCloud > 0.001) {
+    vec2 worldUv = uUvRect.xy + uv * uUvRect.zw + driftOffset;
+    if (uTile) worldUv = fract(worldUv);
     float cloud = fbm2(worldUv + vec2(0.37, 0.19), 3.0, 2, uTile, uSeed + 503u);
-    col *= 1.0 - uMacroShade * 0.50 * (1.0 - cloud);
+    col *= 1.0 - effCloud * 0.50 * (1.0 - cloud);
   }
   return clamp(col, 0.0, 1.0);
 }
@@ -2647,10 +2827,19 @@ vec3 evalRainRipples(vec2 worldUv) {
       vec2 delta = gp - center;
       float d = length(delta);
       float ringRad = 0.22 + hashToFloat(h3) * 0.58;
-      if (d > 0.002 && d < ringRad) {
+      float lifeFade = 1.0;
+      float phaseShift = 0.0;
+      if (uAnimActive > 0.5 && uAnimRippleLoop > 0.005) {
+        float cycles = max(1.0, floor(0.5 + uAnimRippleLoop * 2.0));
+        float age = fract(hashToFloat(h3) + uAnimPhase * cycles);
+        ringRad = 0.12 + age * 0.72;
+        lifeFade = smoothstep(0.0, 0.14, age) * (1.0 - smoothstep(0.62, 1.0, age));
+        phaseShift = age * 12.5663706;
+      }
+      if (d > 0.002 && d < ringRad && lifeFade > 0.005) {
         float normD = d / ringRad;
-        float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD);
-        float phase = (d - ringRad * 0.35) * 28.0;
+        float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD) * lifeFade;
+        float phase = (d - ringRad * 0.35) * 28.0 - phaseShift;
         float wave = cos(phase) * env;
         vec2 radDir = delta / d;
         grad += radDir * wave;
@@ -3877,7 +4066,8 @@ export class WebGLGrassEngine {
     tile: boolean,
     detailLevel: DetailLevel,
     pixelGridRes: number,
-    uvRect: [number, number, number, number] = [0, 0, 1, 1]
+    uvRect: [number, number, number, number] = [0, 0, 1, 1],
+    anim?: AnimationRenderState
   ): void {
     const gl = this.gl;
     if (!this.cloverRT || !this.terrainRT) return;
@@ -3944,6 +4134,14 @@ export class WebGLGrassEngine {
     gl.uniform1i(this.getLoc(this.cloverProg, 'uWeedVariety'), Math.round(p.weedVariety));
     gl.uniform1i(this.getLoc(this.cloverProg, 'uFlowerPalette'), Math.round(p.flowerPalette));
 
+    const windRad = (-p.windDir * Math.PI) / 180;
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uWindRad'), windRad);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimPhase'), anim?.phase ?? 0);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimActive'), anim?.active ? 1 : 0);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimGust'), (p.animWindGust ?? 50) / 100);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimWaveScale'), p.animWaveScale ?? 2);
+    gl.uniform1f(this.getLoc(this.cloverProg, 'uAnimPlantSway'), (p.animPlantSway ?? 36) / 100);
+
     gl.bindVertexArray(this.emptyVao);
     const wrapMultiplier = tile ? 9 : 1;
     const locKind = this.getLoc(this.cloverProg, 'uPlantKind');
@@ -3998,7 +4196,8 @@ export class WebGLGrassEngine {
     tile: boolean,
     detailLevel: DetailLevel,
     pixelGridRes: number,
-    uvRect: [number, number, number, number]
+    uvRect: [number, number, number, number],
+    anim?: AnimationRenderState
   ): void {
     const gl = this.gl;
     if (!this.grassRT || !this.terrainRT) return;
@@ -4074,6 +4273,13 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(prog, 'uTerrainShadow'), p.terrainShadow / 100);
     gl.uniform1f(this.getLoc(prog, 'uHeightCoupling'), heightCoupling);
     gl.uniform1i(this.getLoc(prog, 'uUseTerrain'), useTerrain ? 1 : 0);
+
+    gl.uniform1f(this.getLoc(prog, 'uAnimPhase'), anim?.phase ?? 0);
+    gl.uniform1f(this.getLoc(prog, 'uAnimActive'), anim?.active ? 1 : 0);
+    gl.uniform1f(this.getLoc(prog, 'uAnimGust'), (p.animWindGust ?? 50) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uAnimFlutter'), (p.animBladeFlutter ?? 38) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uAnimSwirl'), (p.animWindSwirl ?? 22) / 100);
+    gl.uniform1f(this.getLoc(prog, 'uAnimWaveScale'), p.animWaveScale ?? 2);
 
     if (detailLevel === 'max') {
       gl.uniform1f(this.getLoc(prog, 'uMaxSubsurface'), p.maxSubsurface / 100);
@@ -4201,6 +4407,11 @@ export class WebGLGrassEngine {
     );
     gl.uniform1f(this.getLoc(this.compositeProg, 'uSplitPos'), view.splitPos ?? 0.5);
 
+    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimPhase'), view.anim?.phase ?? 0);
+    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimActive'), view.anim?.active ? 1 : 0);
+    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimCloudDrift'), (p.animCloudDrift ?? 0) / 100);
+    gl.uniform1f(this.getLoc(this.compositeProg, 'uAnimRippleLoop'), (p.animRippleLoop ?? 60) / 100);
+
     gl.uniform1i(this.getLoc(this.compositeProg, 'uTileGrid'), view.tileGrid);
     gl.uniform1i(this.getLoc(this.compositeProg, 'uShowSeams'), view.showSeams ? 1 : 0);
     gl.uniform1f(this.getLoc(this.compositeProg, 'uCanvasSize'), targetSize);
@@ -4275,7 +4486,7 @@ export class WebGLGrassEngine {
       this.renderGroundPass(p, seed, tile, detailLevel, pixelGridRes);
     }
     if (needClover && !needGrass) {
-      this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes);
+      this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, [0, 0, 1, 1], view.anim);
     }
 
     if (!needGrass) {
@@ -4334,7 +4545,7 @@ export class WebGLGrassEngine {
       (this.currentWorkRes <= 1024 || detailLevel === 'low');
 
     if (runSync) {
-      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect);
+      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
       for (let s = 0; s < slices.length; s++) {
         const L = slices[s];
         gl.uniform1ui(locSliceIdx, s >>> 0);
@@ -4356,7 +4567,7 @@ export class WebGLGrassEngine {
 
       this.hasGrass = true;
       if (needClover) {
-        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes);
+        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
       }
       this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
       onComplete?.(performance.now() - tStart, totalBlades);
@@ -4382,7 +4593,7 @@ export class WebGLGrassEngine {
       if (cancelled || this.disposed || gl.isContextLost()) return;
       frameTick++;
 
-      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect);
+      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
       let dispatchedThisFrame = 0;
 
       while (sliceIdx < slices.length && dispatchedThisFrame < bladesPerFrame) {
@@ -4435,7 +4646,7 @@ export class WebGLGrassEngine {
       } else {
         this.hasGrass = true;
         if (needClover) {
-          this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes);
+          this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
         }
         this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
         gl.flush();
@@ -4468,7 +4679,9 @@ export class WebGLGrassEngine {
     fn: (canvas: HTMLCanvasElement) => T
   ): T {
     const needsSwitch =
-      currentView.tileGrid > 1 || (currentView.mapChannel && currentView.mapChannel !== 'albedo');
+      currentView.tileGrid > 1 ||
+      (currentView.mapChannel && currentView.mapChannel !== 'albedo') ||
+      Boolean(currentView.splitChannel);
     if (needsSwitch) {
       this.compositeToCanvas(
         detailLevel,
@@ -4476,7 +4689,7 @@ export class WebGLGrassEngine {
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: 'albedo' },
+        { tileGrid: 1, showSeams: false, mapChannel: 'albedo', anim: currentView.anim },
         detailLevel === 'low' ? resolution : this.currentWorkRes
       );
       this.gl.finish();
@@ -4526,7 +4739,7 @@ export class WebGLGrassEngine {
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: ch },
+        { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
         size
       );
       this.gl.finish();
@@ -4581,14 +4794,14 @@ export class WebGLGrassEngine {
     }
 
     const singleSize = detailLevel === 'low' ? resolution : this.currentWorkRes;
-    if (currentView.tileGrid > 1 || this.canvas.width !== singleSize) {
+    if (currentView.tileGrid > 1 || Boolean(currentView.splitChannel) || this.canvas.width !== singleSize) {
       this.compositeToCanvas(
         detailLevel,
         p,
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: ch },
+        { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
         singleSize
       );
       this.gl.finish();
@@ -4611,7 +4824,7 @@ export class WebGLGrassEngine {
   /**
    * Render a fresh (detailLevel, resolution) variant ONCE and extract all requested PBR map
    * channels (Albedo, Normal, Height, Roughness, AO) as single-tile PNG Blobs.
-   * Used by the Multi-LOD PBR ZIP exporter so 5 PBR maps share a single GPU geometry pass!
+   * Supports optional animation frame state and reusing cached terrain/ground FBOs across frames.
    */
   public async renderAndExportPbrMaps(
     detailLevel: DetailLevel,
@@ -4621,7 +4834,9 @@ export class WebGLGrassEngine {
     tile: boolean,
     channels: PbrMapChannel[],
     onExportProgress?: (pct: number) => void,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    anim?: AnimationRenderState,
+    reuseTerrainGround = false
   ): Promise<Partial<Record<PbrMapChannel, Blob>>> {
     if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
     const uniqueChannels: PbrMapChannel[] =
@@ -4635,7 +4850,7 @@ export class WebGLGrassEngine {
         seed,
         tile,
         uniqueChannels,
-        { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0] },
+        { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
         onExportProgress,
         false,
         isCancelled
@@ -4652,14 +4867,14 @@ export class WebGLGrassEngine {
         }
       };
       const handle = this.renderDirty({
-        scope: 'all',
+        scope: reuseTerrainGround ? 'grass' : 'all',
         detailLevel,
         params: p,
         resolution,
         workResolution: resolution,
         seed,
         tile,
-        view: { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0] },
+        view: { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
         onProgress: (prog) => {
           if (isCancelled?.()) {
             handle.cancel();
@@ -4686,7 +4901,7 @@ export class WebGLGrassEngine {
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: ch },
+        { tileGrid: 1, showSeams: false, mapChannel: ch, anim },
         singleSize
       );
       this.gl.finish();
@@ -4811,7 +5026,7 @@ export class WebGLGrassEngine {
         }
 
         let dispatchedSinceYield = 0;
-        this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect);
+        this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
         for (let s = 0; s < slices.length; s++) {
           const L = slices[s];
           gl.uniform1ui(locSliceIdx, s >>> 0);
@@ -4842,7 +5057,7 @@ export class WebGLGrassEngine {
               onExportProgress?.(pct);
               await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
               if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-              this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect);
+              this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
               gl.uniform1ui(locSliceIdx, s >>> 0);
               gl.uniform1f(locSliceZ, L.z);
               gl.uniform1f(locTBase, L.tBase);
@@ -4856,7 +5071,7 @@ export class WebGLGrassEngine {
           }
         }
 
-        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, uvRect);
+        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
 
         // Composite every requested PBR channel for this quadrant in <0.5ms each!
         for (const entry of stitchEntries) {
@@ -4866,7 +5081,7 @@ export class WebGLGrassEngine {
             resolution,
             seed,
             tile,
-            { tileGrid: 1, showSeams: false, mapChannel: entry.channel },
+            { tileGrid: 1, showSeams: false, mapChannel: entry.channel, anim: currentView.anim },
             tileRes,
             uvRect
           );

@@ -181,7 +181,16 @@ export type ParamKey =
   | 'rainPuddles'
   | 'puddleRipples'
   | 'dewDrops'
-  | 'frostSnow';
+  | 'frostSnow'
+  // Animation & Wind Modulation
+  | 'animWindGust'
+  | 'animBladeFlutter'
+  | 'animWindSwirl'
+  | 'animWaveScale'
+  | 'animPlantSway'
+  | 'animCloudDrift'
+  | 'animRippleLoop'
+  | 'animSpeed';
 
 /**
  * Exact minimal GPU layer set invalidated when a parameter changes:
@@ -742,6 +751,21 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'puddleRipples', label: 'Rain Ripples', min: 0, max: 100, step: 1, def: 35, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'dewDrops', label: 'Morning Dew', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'frostSnow', label: 'Frost & Snow', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'animation',
+    title: 'Animation',
+    defaultOpen: false,
+    sliders: [
+      { key: 'animWindGust', label: 'Wind Gusts', min: 0, max: 100, step: 1, def: 50, scope: 'grass', fmt: (v) => `${v}%` },
+      { key: 'animBladeFlutter', label: 'Blade Flutter', min: 0, max: 100, step: 1, def: 38, scope: 'grass', fmt: (v) => `${v}%` },
+      { key: 'animWindSwirl', label: 'Wind Swirl', min: 0, max: 100, step: 1, def: 22, scope: 'grass', fmt: (v) => `${v}%` },
+      { key: 'animWaveScale', label: 'Gust Waves', min: 1, max: 4, step: 1, def: 2, scope: 'grass', fmt: (v) => `${v}×` },
+      { key: 'animPlantSway', label: 'Plant Sway', min: 0, max: 100, step: 1, def: 36, scope: 'clover', fmt: (v) => `${v}%` },
+      { key: 'animCloudDrift', label: 'Cloud Drift', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'animRippleLoop', label: 'Rain Ripple Motion', min: 0, max: 100, step: 1, def: 60, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'animSpeed', label: 'Playback Speed', min: 0.25, max: 3.0, step: 0.05, def: 1.0, scope: 'composite', fmt: (v) => `${v.toFixed(2)}×` },
     ],
   },
 ];
