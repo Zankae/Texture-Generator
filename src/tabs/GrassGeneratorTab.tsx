@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Box,
   ChevronDown,
   Dices,
-  Download,
   Grid2X2,
   Layers,
   Play,
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
+import { DownloadMenu, type BatchExportTarget } from '../components/DownloadMenu';
+import { Material3DPreview } from '../components/Material3DPreview';
 import { StudioSidebar } from '../components/StudioSidebar';
 import { ZoomableCanvasViewport } from '../components/ZoomableCanvasViewport';
 import {
@@ -20,17 +22,24 @@ import {
   getNextDetailLevel,
   isValidDetailLevel,
   isValidResolution,
+  PBR_MAP_CHANNELS,
   RESOLUTIONS_BY_LOD,
   SLIDER_BY_KEY,
   type DetailLevel,
   type GrassParams,
   type LayerDirtyScope,
   type ParamKey,
+  type PbrMapChannel,
   type TextureResolution,
   type TileGridSize,
 } from '../engine/schema';
 import {
+  computeTimeOfDayOverrides,
+  TIME_OF_DAY_CONTROLLED_KEYS,
+} from '../engine/timeOfDay';
+import {
   WebGLGrassEngine,
+  type PbrSnapshotSet,
   type RenderHandle,
   type RenderProgress,
 } from '../engine/webglGrassEngine';
@@ -41,6 +50,7 @@ import {
   sortUserPresets,
   type UserPreset,
 } from '../presets/presetStore';
+import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
 
 const STORAGE_KEY = 'texture-generator-grass-v5';
 const LEGACY_STORAGE_KEYS = ['texture-generator-grass-v4', 'texture-generator-grass-v3'];
@@ -140,6 +150,7 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
 export interface GrassToolbarState {
   detailLevel: DetailLevel;
   resolution: TextureResolution;
+  mapChannel: PbrMapChannel;
   tile: boolean;
   tileGrid: TileGridSize;
   showSeams: boolean;
@@ -159,6 +170,8 @@ export interface GrassToolbarState {
   onGenerate: () => void;
   onStop: () => void;
   onDownload: () => void;
+  onDownloadZip: (targets: BatchExportTarget[], channels: PbrMapChannel[]) => void;
+  onCancelExport: () => void;
 }
 
 interface GrassGeneratorTabProps {
@@ -194,6 +207,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [tile, setTile] = useState<boolean>(() => initialSaved.current?.tile ?? false);
   const [tileGrid, setTileGrid] = useState<TileGridSize>(1);
   const [showSeams, setShowSeams] = useState(true);
+  const [mapChannel, setMapChannel] = useState<PbrMapChannel>('albedo');
+  const [view3D, setView3D] = useState<boolean>(false);
+  const [pbrSnapshots, setPbrSnapshots] = useState<PbrSnapshotSet | null>(null);
   const [seed, setSeed] = useState<number>(() => initialSaved.current?.seed ?? 719341);
   const [seedInput, setSeedInput] = useState<string>(() =>
     String(initialSaved.current?.seed ?? 719341)
@@ -218,7 +234,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const scrubRafRef = useRef<number | null>(null);
   const fullResTimerRef = useRef<number | null>(null);
   const hideProgressTimerRef = useRef<number | null>(null);
+  const snapshot3DTimerRef = useRef<number | null>(null);
   const pendingScopeRef = useRef<LayerDirtyScope | 'all' | null>(null);
+  const exportCancelledRef = useRef<boolean>(false);
 
   const latestRef = useRef({
     params,
@@ -229,6 +247,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     tile,
     tileGrid,
     showSeams,
+    mapChannel,
+    view3D,
   });
   latestRef.current = {
     params,
@@ -239,6 +259,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     tile,
     tileGrid,
     showSeams,
+    mapChannel,
+    view3D,
   };
 
   useEffect(() => {
@@ -271,7 +293,46 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       window.clearTimeout(hideProgressTimerRef.current);
       hideProgressTimerRef.current = null;
     }
+    if (snapshot3DTimerRef.current !== null) {
+      window.clearTimeout(snapshot3DTimerRef.current);
+      snapshot3DTimerRef.current = null;
+    }
     pendingScopeRef.current = null;
+  }, []);
+
+  const refresh3DSnapshots = useCallback((immediate = false) => {
+    const captureNow = () => {
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      if (!engine || !st.view3D || engine.getCurrentWorkResolution() === 0) return;
+      const snaps = engine.capturePbrMapsFor3D(
+        st.detailLevel,
+        st.params,
+        st.resolution,
+        st.seed,
+        st.tile,
+        {
+          tileGrid: st.tileGrid,
+          showSeams: st.showSeams,
+          mapChannel: st.mapChannel,
+        },
+        1024
+      );
+      if (snaps) setPbrSnapshots(snaps);
+    };
+
+    if (snapshot3DTimerRef.current !== null) {
+      window.clearTimeout(snapshot3DTimerRef.current);
+      snapshot3DTimerRef.current = null;
+    }
+    if (immediate) {
+      captureNow();
+    } else {
+      snapshot3DTimerRef.current = window.setTimeout(() => {
+        snapshot3DTimerRef.current = null;
+        captureNow();
+      }, 65);
+    }
   }, []);
 
   const executeRender = useCallback(
@@ -299,6 +360,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const view = {
         tileGrid: latestRef.current.tileGrid,
         showSeams: latestRef.current.showSeams,
+        mapChannel: latestRef.current.mapChannel,
       };
 
       renderHandleRef.current = engine.renderDirty({
@@ -329,11 +391,14 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           } else {
             setProgressVisible(false);
           }
+          if (latestRef.current.view3D) {
+            refresh3DSnapshots(false);
+          }
           opts.onDone?.();
         },
       });
     },
-    []
+    [refresh3DSnapshots]
   );
 
   const runFullGenerate = useCallback(
@@ -507,7 +572,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Instant <0.5ms GPU composite update when cycling 1×1 / 2×2 / 3×3 / 4×4 grid or seam lines
+  // Instant <0.5ms GPU composite update when cycling grid, seams, or PBR map channel
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || engine.getCurrentWorkResolution() === 0) return;
@@ -515,14 +580,25 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     engine.compositeToCanvas(st.detailLevel, st.params, st.resolution, st.seed, st.tile, {
       tileGrid,
       showSeams,
+      mapChannel,
     });
-  }, [tileGrid, showSeams]);
+  }, [tileGrid, showSeams, mapChannel]);
+
+  // Capture fresh 5-map PBR set immediately when entering 3D preview mode
+  useEffect(() => {
+    if (view3D) {
+      refresh3DSnapshots(true);
+    }
+  }, [view3D, refresh3DSnapshots]);
 
   const handleChangeParam = useCallback(
     (key: ParamKey, value: number) => {
       setActivePresetId(null);
       setParams((prev) => {
-        const next = { ...prev, [key]: value };
+        const next: GrassParams =
+          key === 'timeOfDay'
+            ? { ...prev, timeOfDay: value, ...computeTimeOfDayOverrides(value) }
+            : { ...prev, [key]: value };
         latestRef.current.params = next;
         if (liveUpdate) {
           scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
@@ -537,7 +613,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     (key: ParamKey) => {
       setActivePresetId(null);
       setParams((prev) => {
-        const next = { ...prev, [key]: DEFAULT_PARAMS[key] };
+        const next: GrassParams = { ...prev, [key]: DEFAULT_PARAMS[key] };
+        if (key === 'timeOfDay') {
+          for (const k of TIME_OF_DAY_CONTROLLED_KEYS) {
+            next[k] = DEFAULT_PARAMS[k];
+          }
+        }
         latestRef.current.params = next;
         if (liveUpdate) {
           scheduleIncrementalUpdate(key, next, detailLevel, resolution, seed, tile);
@@ -665,10 +746,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       resolution,
       seed,
       tile,
-      { tileGrid, showSeams },
+      { tileGrid, showSeams, mapChannel },
       (canvas) => captureCanvasThumbnail(canvas, 128, detailLevel === 'low')
     );
-  }, [detailLevel, params, resolution, seed, tile, tileGrid, showSeams]);
+  }, [detailLevel, params, resolution, seed, tile, tileGrid, showSeams, mapChannel]);
 
   const handleSelectResolution = useCallback(
     (nextRes: TextureResolution) => {
@@ -719,6 +800,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     const triggerBlobDownload = async () => {
       setIsExporting(true);
       const isTiled8K = resolution > engine.getMaxResolution();
+      const activeCh = latestRef.current.mapChannel;
       if (isTiled8K) {
         setProgressVisible(true);
         setProgress({
@@ -732,7 +814,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       try {
         const resTag = formatResolutionLabel(resolution);
         const tileTag = tile ? '_tile' : '';
-        const filename = `grass_${detailLevel}_${resTag}${tileTag}_seed${seed}.png`;
+        const chTag = activeCh === 'albedo' ? '' : `_${activeCh}`;
+        const filename = `grass_${detailLevel}_${resTag}${chTag}${tileTag}_seed${seed}.png`;
         const blob = await engine.exportPNGBlob(
           detailLevel,
           params,
@@ -742,6 +825,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           {
             tileGrid: latestRef.current.tileGrid,
             showSeams: latestRef.current.showSeams,
+            mapChannel: activeCh,
           },
           (pct) => {
             setProgress({
@@ -792,6 +876,138 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     }
   }, [detailLevel, params, resolution, seed, tile, isExporting, runFullGenerate]);
 
+  const handleCancelExport = useCallback(() => {
+    exportCancelledRef.current = true;
+    renderHandleRef.current?.cancel();
+  }, []);
+
+  const handleDownloadZip = useCallback(
+    async (targets: BatchExportTarget[], channels: PbrMapChannel[]) => {
+      const engine = engineRef.current;
+      if (!engine || isExporting || targets.length === 0) return;
+
+      const exportChannels: PbrMapChannel[] =
+        channels.length > 0 ? channels : ['albedo'];
+      const includeMapSuffix =
+        exportChannels.length > 1 || exportChannels[0] !== 'albedo';
+
+      clearScheduledWork();
+      renderHandleRef.current?.cancel();
+      exportCancelledRef.current = false;
+      setIsExporting(true);
+      setProgressVisible(true);
+
+      const snapshot = {
+        params: { ...latestRef.current.params },
+        detailLevel: latestRef.current.detailLevel,
+        resolution: latestRef.current.resolution,
+        seed: latestRef.current.seed,
+        tile: latestRef.current.tile,
+      };
+      const tileTag = snapshot.tile ? '_tile' : '';
+      const entries: ZipEntryInput[] = [];
+
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          if (exportCancelledRef.current) break;
+          const t = targets[i];
+          const resTag = formatResolutionLabel(t.resolution);
+          const lodInfo = DETAIL_LEVEL_BY_KEY[t.detailLevel];
+          const mapTag =
+            exportChannels.length > 1 ? ` (${exportChannels.length} maps)` : '';
+          const itemPrefix = `ZIP ${i + 1}/${targets.length} · ${lodInfo.shortLabel} ${resTag}${mapTag}`;
+
+          setProgress({
+            label: itemPrefix,
+            pct: Math.round((i / targets.length) * 100),
+            renderedBlades: 0,
+            totalBlades: 0,
+          });
+
+          const mapBlobs = await engine.renderAndExportPbrMaps(
+            t.detailLevel,
+            snapshot.params,
+            t.resolution,
+            snapshot.seed,
+            snapshot.tile,
+            exportChannels,
+            (itemPct) => {
+              const overall = Math.min(
+                99,
+                Math.round(((i + itemPct / 100) / targets.length) * 100)
+              );
+              setProgress({
+                label: itemPrefix,
+                pct: overall,
+                renderedBlades: 0,
+                totalBlades: 0,
+              });
+            },
+            () => exportCancelledRef.current
+          );
+
+          if (exportCancelledRef.current) break;
+
+          for (const ch of exportChannels) {
+            const blob = mapBlobs[ch];
+            if (!blob) continue;
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const chSuffix = includeMapSuffix ? `_${ch}` : '';
+            const filename = `LOD${i}_grass_${t.detailLevel}_${resTag}${chSuffix}${tileTag}_seed${snapshot.seed}.png`;
+            entries.push({ name: filename, data: bytes });
+          }
+        }
+
+        if (!exportCancelledRef.current && entries.length > 0) {
+          setProgress({
+            label: `Packing ${entries.length} PNGs…`,
+            pct: 99,
+            renderedBlades: 0,
+            totalBlades: 0,
+          });
+          const zipBlob = createZipBlob(entries);
+          const pbrTag = exportChannels.length > 1 ? '_PBR' : '';
+          const zipName = `grass_LOD${pbrTag}_${entries.length}x${tileTag}_seed${snapshot.seed}.zip`;
+          const url = URL.createObjectURL(zipBlob);
+          const link = document.createElement('a');
+          link.download = zipName;
+          link.href = url;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+          setProgress({
+            label: `Saved ${entries.length} textures`,
+            pct: 100,
+            renderedBlades: 0,
+            totalBlades: 0,
+          });
+        }
+      } finally {
+        setIsExporting(false);
+        exportCancelledRef.current = false;
+        // Restore active preview workspace cleanly after batch bake
+        const cur = latestRef.current;
+        executeRender({
+          scope: 'all',
+          detailLevel: cur.detailLevel,
+          params: cur.params,
+          resolution: cur.resolution,
+          workResolution: cur.resolution,
+          seed: cur.seed,
+          tile: cur.tile,
+          showProgressUi: false,
+          onDone: () => {
+            hideProgressTimerRef.current = window.setTimeout(() => {
+              setProgressVisible(false);
+            }, 500);
+          },
+        });
+      }
+    },
+    [isExporting, clearScheduledWork, executeRender]
+  );
+
   const handleCycleTileGrid = useCallback(() => {
     setTileGrid((cur) => {
       const next: TileGridSize = cur === 1 ? 2 : cur === 2 ? 3 : cur === 3 ? 4 : 1;
@@ -803,6 +1019,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const toolbarState: GrassToolbarState = {
     detailLevel,
     resolution,
+    mapChannel,
     tile,
     tileGrid,
     showSeams,
@@ -822,6 +1039,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onGenerate: () => runFullGenerate({ detailLevel, params, resolution, seed, tile }),
     onStop: handleStop,
     onDownload: handleDownload,
+    onDownloadZip: (targets, channels) => {
+      void handleDownloadZip(targets, channels);
+    },
+    onCancelExport: handleCancelExport,
   };
 
   return (
@@ -850,21 +1071,86 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
         <ZoomableCanvasViewport
           textureResolution={resolution}
+          hideZoomHud={view3D}
           topLeftSlot={
             <button
               type="button"
               onClick={() => setSidebarOpen((v) => !v)}
-              className="absolute top-2.5 left-2.5 z-15 hidden items-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] backdrop-blur-md transition hover:border-[#2d3e34] hover:bg-[#19221e] md:inline-flex cursor-pointer"
+              className="absolute top-2.5 left-2.5 z-20 hidden items-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] backdrop-blur-md transition hover:border-[#2d3e34] hover:bg-[#19221e] md:inline-flex cursor-pointer"
               aria-label="Toggle Controls"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-[#82d474]" />
               <span>Controls</span>
             </button>
           }
+          topCenterSlot={
+            <div
+              className={[
+                'absolute left-1/2 z-20 flex max-w-[calc(100%-16px)] -translate-x-1/2 items-center',
+                view3D ? 'top-2.5' : 'top-12 lg:top-2.5',
+              ].join(' ')}
+            >
+              <div
+                className="no-scrollbar inline-flex items-center gap-0.5 overflow-x-auto rounded-[8px] border border-[#1f2b24] bg-[#101613]/92 p-0.5 shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-md"
+                role="group"
+                aria-label="PBR Texture Map & 3D Preview"
+              >
+                {PBR_MAP_CHANNELS.map((ch) => {
+                  const active = !view3D && mapChannel === ch.id;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => {
+                        setView3D(false);
+                        setMapChannel(ch.id);
+                      }}
+                      title={`${ch.label} Map — ${ch.description}`}
+                      className={[
+                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                        active
+                          ? 'bg-[#66b858]/20 text-[#92e084]'
+                          : 'text-[#8a9b90] hover:bg-white/[0.05] hover:text-[#e3ebe5]',
+                      ].join(' ')}
+                    >
+                      {ch.shortLabel}
+                    </button>
+                  );
+                })}
+                <div className="mx-0.5 h-3.5 w-px shrink-0 bg-[#223028]" />
+                <button
+                  type="button"
+                  onClick={() => setView3D((v) => !v)}
+                  title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement & lighting)"
+                  className={[
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    view3D
+                      ? 'bg-[#66b858] text-[#081207]'
+                      : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                  ].join(' ')}
+                >
+                  <Box className="h-3 w-3" />
+                  <span>3D</span>
+                </button>
+              </div>
+            </div>
+          }
+          overlaySlot={
+            view3D ? (
+              <Material3DPreview
+                maps={pbrSnapshots}
+                tile={tile}
+                pixelated={detailLevel === 'low'}
+                sunAngle={params.sunAngle}
+                sunElevation={params.sunElevation}
+              />
+            ) : null
+          }
           bottomSlot={
             <div
               className={[
-                'pointer-events-none absolute bottom-2.5 left-1/2 z-15 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
+                'pointer-events-none absolute left-1/2 z-25 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full border border-[#2d3e34] bg-[#0d1110]/90 px-3 py-1.5 text-[11px] text-[#e3ebe5] backdrop-blur-md transition duration-200',
+                view3D ? 'bottom-16' : 'bottom-2.5',
                 progressVisible ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
               ].join(' ')}
             >
@@ -1082,17 +1368,15 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={t.onDownload}
-          disabled={t.isExporting}
-          className={`${btnBase} disabled:opacity-50`}
-          title={`Download ${formatResolutionLabel(t.resolution)} PNG`}
-          aria-label="Download PNG"
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">{t.isExporting ? 'Saving…' : 'PNG'}</span>
-        </button>
+        <DownloadMenu
+          activeDetailLevel={t.detailLevel}
+          activeResolution={t.resolution}
+          activeMapChannel={t.mapChannel}
+          isExporting={t.isExporting}
+          onDownloadActive={t.onDownload}
+          onDownloadZip={t.onDownloadZip}
+          onCancelExport={t.onCancelExport}
+        />
       </>
     ),
     mobileSubStrip: (

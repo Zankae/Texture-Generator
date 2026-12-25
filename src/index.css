@@ -58,9 +58,31 @@ input[type="range"].studio-range::-moz-range-thumb {
   cursor: pointer;
 }
 
+/* Subtle 24-hour sky gradient track for the Time of Day macro slider */
+input[type="range"].studio-range.studio-range-tod {
+  height: 5px;
+  background: linear-gradient(
+    90deg,
+    #141d38 0%,
+    #1b284d 14%,
+    #4b3d69 21%,
+    #d98448 26%,
+    #8bc2d4 38%,
+    #a8dbeb 50%,
+    #8bc2d4 62%,
+    #e07b39 75%,
+    #483566 82%,
+    #1b284d 90%,
+    #141d38 100%
+  );
+}
+
 @media (pointer: coarse) {
   input[type="range"].studio-range {
     height: 6px;
+  }
+  input[type="range"].studio-range.studio-range-tod {
+    height: 7px;
   }
   input[type="range"].studio-range::-webkit-slider-thumb {
     width: 22px;
@@ -71,6 +93,9 @@ input[type="range"].studio-range::-moz-range-thumb {
     width: 22px;
     height: 22px;
     border-width: 2px;
+  }
+  .touch-slider-gutter {
+    padding-left: 1.65rem;
   }
 }
 

@@ -4,6 +4,9 @@ import { Minus, Plus, Scan } from 'lucide-react';
 interface ZoomableCanvasViewportProps {
   textureResolution: number;
   topLeftSlot?: React.ReactNode;
+  topCenterSlot?: React.ReactNode;
+  overlaySlot?: React.ReactNode;
+  hideZoomHud?: boolean;
   bottomSlot?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -18,6 +21,9 @@ function clamp(v: number, lo: number, hi: number): number {
 export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   textureResolution,
   topLeftSlot,
+  topCenterSlot,
+  overlaySlot,
+  hideZoomHud = false,
   bottomSlot,
   children,
 }) => {
@@ -241,50 +247,53 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
       }}
     >
       {topLeftSlot}
+      {topCenterSlot}
 
       {/* Minimal Floating Image Zoom HUD */}
-      <div className="absolute top-2.5 right-2.5 z-15 flex items-center">
-        <div
-          className="inline-flex items-center gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 p-0.5 backdrop-blur-md"
-          role="group"
-          aria-label="Image Zoom"
-        >
-          <button
-            type="button"
-            onClick={() => stepZoom(1 / 1.35)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
-            aria-label="Zoom out"
+      {!hideZoomHud && (
+        <div className="absolute top-2.5 right-2.5 z-20 flex items-center">
+          <div
+            className="inline-flex items-center gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 p-0.5 backdrop-blur-md"
+            role="group"
+            aria-label="Image Zoom"
           >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={resetFit}
-            className="min-w-[42px] rounded-[5px] px-1 py-1 text-center font-mono text-[11px] tabular-nums text-[#e3ebe5] transition hover:bg-white/[0.05] cursor-pointer"
-            title="Reset zoom to fit"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => stepZoom(1.35)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
-            aria-label="Zoom in"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-          <div className="mx-0.5 h-3.5 w-px bg-[#1f2b24]" />
-          <button
-            type="button"
-            onClick={zoomPixel1to1}
-            className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-1 text-[11px] font-medium text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#82d474] cursor-pointer"
-            title="Actual pixels (1:1)"
-          >
-            <Scan className="h-3 w-3" />
-            <span>1:1</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => stepZoom(1 / 1.35)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
+              aria-label="Zoom out"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={resetFit}
+              className="min-w-[42px] rounded-[5px] px-1 py-1 text-center font-mono text-[11px] tabular-nums text-[#e3ebe5] transition hover:bg-white/[0.05] cursor-pointer"
+              title="Reset zoom to fit"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => stepZoom(1.35)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-[5px] text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#e3ebe5] cursor-pointer"
+              aria-label="Zoom in"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <div className="mx-0.5 h-3.5 w-px bg-[#1f2b24]" />
+            <button
+              type="button"
+              onClick={zoomPixel1to1}
+              className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-1 text-[11px] font-medium text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#82d474] cursor-pointer"
+              title="Actual pixels (1:1)"
+            >
+              <Scan className="h-3 w-3" />
+              <span>1:1</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Deterministic Square Stage: locked display size regardless of 384px preview or 4096px bake */}
       <div
@@ -299,6 +308,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
         {children}
       </div>
 
+      {overlaySlot}
       {bottomSlot}
     </main>
   );

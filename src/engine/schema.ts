@@ -1,4 +1,62 @@
+import { formatTimeOfDay } from './timeOfDay';
+
 export type DetailLevel = 'low' | 'medium' | 'high' | 'max';
+
+export type PbrMapChannel = 'albedo' | 'normal' | 'height' | 'roughness' | 'ao';
+
+export interface PbrMapChannelInfo {
+  id: PbrMapChannel;
+  label: string;
+  shortLabel: string;
+  fileSuffix: string;
+  description: string;
+}
+
+export const PBR_MAP_CHANNELS: PbrMapChannelInfo[] = [
+  {
+    id: 'albedo',
+    label: 'Color',
+    shortLabel: 'Color',
+    fileSuffix: 'albedo',
+    description: 'Full color base texture (Albedo)',
+  },
+  {
+    id: 'normal',
+    label: 'Normal',
+    shortLabel: 'Normal',
+    fileSuffix: 'normal',
+    description: 'Tangent-space surface normal map (OpenGL)',
+  },
+  {
+    id: 'height',
+    label: 'Height',
+    shortLabel: 'Height',
+    fileSuffix: 'height',
+    description: 'Grayscale displacement / height map',
+  },
+  {
+    id: 'roughness',
+    label: 'Roughness',
+    shortLabel: 'Rough',
+    fileSuffix: 'roughness',
+    description: 'Surface micro-roughness (blade sheen & moisture)',
+  },
+  {
+    id: 'ao',
+    label: 'Ambient Occlusion',
+    shortLabel: 'AO',
+    fileSuffix: 'ao',
+    description: 'Crevice and root cavity shadowing',
+  },
+];
+
+export const PBR_MAP_CHANNEL_BY_ID: Record<PbrMapChannel, PbrMapChannelInfo> = {
+  albedo: PBR_MAP_CHANNELS[0],
+  normal: PBR_MAP_CHANNELS[1],
+  height: PBR_MAP_CHANNELS[2],
+  roughness: PBR_MAP_CHANNELS[3],
+  ao: PBR_MAP_CHANNELS[4],
+};
 
 export interface DetailLevelInfo {
   value: DetailLevel;
@@ -44,11 +102,15 @@ export type ParamKey =
   | 'pixelClusterSimplify'
   | 'pixelContrast'
   // Painterly Oil (Medium LOD)
+  | 'oilBrushType'
+  | 'oilPaintStyle'
   | 'oilBrushScale'
   | 'oilBlend'
+  | 'oilWetness'
+  | 'oilSmudge'
   | 'oilImpasto'
   | 'oilToneSteps'
-  | 'oilCanvasGrain'
+  | 'oilColorJitter'
   // Botanical Realism (Max LOD)
   | 'maxSubsurface'
   | 'maxLeafVeins'
@@ -96,8 +158,17 @@ export type ParamKey =
   | 'colorVar'
   | 'dryStrawMix'
   | 'emeraldMix'
+  // Other Plants (Clover, Weeds & Small Flowers)
   | 'cloverFlecks'
+  | 'weeds'
+  | 'weedVariety'
+  | 'wildflowers'
+  | 'flowerPalette'
+  | 'plantScale'
+  | 'plantClustering'
+  | 'plantShadow'
   // Lighting & Shadows
+  | 'timeOfDay'
   | 'sunAngle'
   | 'sunElevation'
   | 'shadowOpacity'
@@ -265,6 +336,37 @@ export const PIXEL_DITHER_LABELS = [
   'Checker',
 ];
 
+export const OIL_BRUSH_TYPE_LABELS = [
+  'Flat Hog',
+  'Round Dab',
+  'Palette Knife',
+  'Fan Brush',
+  'Gouache',
+];
+
+export const OIL_PAINT_STYLE_LABELS = [
+  'Classic Oil',
+  'Wet-on-Wet',
+  'Impressionist',
+  'Ghibli',
+  'Heavy Impasto',
+];
+
+export const WEED_VARIETY_LABELS = [
+  'Mixed Meadow',
+  'Rosettes',
+  'Broadleaf',
+  'Fern & Ivy',
+];
+
+export const FLOWER_PALETTE_LABELS = [
+  'Meadow Mix',
+  'Daisies',
+  'Buttercups',
+  'Blue & Violet',
+  'Wild Pastel',
+];
+
 export const SLIDER_SECTIONS: SliderSection[] = [
   {
     id: 'pixelArt',
@@ -373,12 +475,34 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     lods: ['medium'],
     sliders: [
       {
+        key: 'oilBrushType',
+        label: 'Brush Type',
+        min: 0,
+        max: 4,
+        step: 1,
+        def: 0,
+        scope: 'grass',
+        options: OIL_BRUSH_TYPE_LABELS,
+        fmt: (v) => OIL_BRUSH_TYPE_LABELS[Math.round(v)] ?? 'Flat Hog',
+      },
+      {
+        key: 'oilPaintStyle',
+        label: 'Paint Style',
+        min: 0,
+        max: 4,
+        step: 1,
+        def: 0,
+        scope: 'composite',
+        options: OIL_PAINT_STYLE_LABELS,
+        fmt: (v) => OIL_PAINT_STYLE_LABELS[Math.round(v)] ?? 'Classic Oil',
+      },
+      {
         key: 'oilBrushScale',
         label: 'Brush Size',
         min: 0.6,
-        max: 2.2,
+        max: 4.5,
         step: 0.05,
-        def: 1.25,
+        def: 1.45,
         scope: 'grass',
         fmt: (v) => `${v.toFixed(2)}×`,
       },
@@ -388,7 +512,27 @@ export const SLIDER_SECTIONS: SliderSection[] = [
         min: 0,
         max: 100,
         step: 1,
-        def: 65,
+        def: 68,
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'oilWetness',
+        label: 'Wet Paint',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 35,
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'oilSmudge',
+        label: 'Paint Smudge',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 30,
         scope: 'composite',
         fmt: (v) => `${v}%`,
       },
@@ -398,7 +542,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
         min: 0,
         max: 100,
         step: 1,
-        def: 46,
+        def: 54,
         scope: 'composite',
         fmt: (v) => `${v}%`,
       },
@@ -408,18 +552,18 @@ export const SLIDER_SECTIONS: SliderSection[] = [
         min: 0,
         max: 100,
         step: 1,
-        def: 36,
+        def: 38,
         scope: 'composite',
         fmt: (v) => `${v}%`,
       },
       {
-        key: 'oilCanvasGrain',
-        label: 'Canvas Weave',
+        key: 'oilColorJitter',
+        label: 'Pigment Mix',
         min: 0,
         max: 100,
         step: 1,
-        def: 24,
-        scope: 'composite',
+        def: 45,
+        scope: 'grass',
         fmt: (v) => `${v}%`,
       },
     ],
@@ -527,13 +671,47 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     sliders: [
       { key: 'hueShift', label: 'Hue Shift', min: -45, max: 45, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v > 0 ? '+' : ''}${v}°` },
       { key: 'saturation', label: 'Saturation', min: 20, max: 180, step: 1, def: 100, scope: 'composite', fmt: (v) => `${v}%` },
-      { key: 'brightness', label: 'Brightness', min: 60, max: 140, step: 1, def: 100, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'brightness', label: 'Brightness', min: 30, max: 140, step: 1, def: 100, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'rootTipContrast', label: 'Root-Tip Contrast', min: 0, max: 100, step: 1, def: 68, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'tipClamp', label: 'Tip Highlights', min: 0, max: 100, step: 1, def: 35, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'colorVar', label: 'Color Variation', min: 0, max: 100, step: 1, def: 50, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'dryStrawMix', label: 'Dry Straw', min: 0, max: 50, step: 1, def: 3, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'emeraldMix', label: 'Emerald Accent', min: 0, max: 45, step: 1, def: 10, scope: 'grass', fmt: (v) => `${v}%` },
+    ],
+  },
+  {
+    id: 'otherPlants',
+    title: 'Other Plants',
+    defaultOpen: false,
+    sliders: [
       { key: 'cloverFlecks', label: 'Clover Flecks', min: 0, max: 100, step: 1, def: 0, scope: 'clover', fmt: (v) => `${v}%` },
+      { key: 'weeds', label: 'Weeds', min: 0, max: 100, step: 1, def: 0, scope: 'clover', fmt: (v) => `${v}%` },
+      {
+        key: 'weedVariety',
+        label: 'Weed Types',
+        min: 0,
+        max: 3,
+        step: 1,
+        def: 0,
+        scope: 'clover',
+        options: WEED_VARIETY_LABELS,
+        fmt: (v) => WEED_VARIETY_LABELS[Math.round(v)] ?? 'Mixed Meadow',
+      },
+      { key: 'wildflowers', label: 'Small Flowers', min: 0, max: 100, step: 1, def: 0, scope: 'clover', fmt: (v) => `${v}%` },
+      {
+        key: 'flowerPalette',
+        label: 'Flower Colors',
+        min: 0,
+        max: 4,
+        step: 1,
+        def: 0,
+        scope: 'clover',
+        options: FLOWER_PALETTE_LABELS,
+        fmt: (v) => FLOWER_PALETTE_LABELS[Math.round(v)] ?? 'Meadow Mix',
+      },
+      { key: 'plantScale', label: 'Plant Scale', min: 0.5, max: 2.2, step: 0.05, def: 1.0, scope: 'clover', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'plantClustering', label: 'Patch Clustering', min: 0, max: 100, step: 1, def: 55, scope: 'clover', fmt: (v) => `${v}%` },
+      { key: 'plantShadow', label: 'Plant Shadows', min: 0, max: 100, step: 1, def: 100, scope: 'clover', fmt: (v) => `${v}%` },
     ],
   },
   {
@@ -541,6 +719,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     title: 'Lighting & Shadows',
     defaultOpen: false,
     sliders: [
+      { key: 'timeOfDay', label: 'Time of Day', min: 0, max: 24, step: 0.25, def: 13.5, scope: 'all-lit', fmt: (v) => formatTimeOfDay(v) },
       { key: 'sunAngle', label: 'Sun Angle', min: 0, max: 360, step: 1, def: 315, scope: 'all-lit', fmt: (v) => `${v}°` },
       { key: 'sunElevation', label: 'Sun Elevation', min: 15, max: 85, step: 1, def: 55, scope: 'all-lit', fmt: (v) => `${v}°` },
       { key: 'shadowOpacity', label: 'Blade Shadows', min: 0, max: 100, step: 1, def: 58, scope: 'grass', fmt: (v) => `${v}%` },

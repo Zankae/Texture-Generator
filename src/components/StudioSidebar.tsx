@@ -7,6 +7,7 @@ import {
   type GrassParams,
   type ParamKey,
 } from '../engine/schema';
+import { getTimeOfDayPhase } from '../engine/timeOfDay';
 import type { UserPreset } from '../presets/presetStore';
 import { PresetDropdown } from './PresetDropdown';
 
@@ -148,19 +149,27 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
               </button>
 
               {isOpen && (
-                <div className="border-t border-[#1f2b24] px-2.5 pt-1 pb-3">
+                <div className="touch-slider-gutter border-t border-[#1f2b24] pl-6 pr-2.5 pt-1 pb-3 lg:px-2.5">
                   {visibleSliders.map((s) => {
                     const val = params[s.key];
                     const isModified = Math.abs(val - DEFAULT_PARAMS[s.key]) > 0.0001;
+                    const isTimeOfDay = s.key === 'timeOfDay';
                     return (
                       <div key={s.key} className="mt-2.5">
                         <div className="mb-1 flex items-center justify-between gap-2">
-                          <span
-                            onDoubleClick={() => onResetParam(s.key)}
-                            className="cursor-pointer select-none text-[11.5px] text-[#98a89d] transition hover:text-[#e3ebe5]"
-                          >
-                            {s.label}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              onDoubleClick={() => onResetParam(s.key)}
+                              className="cursor-pointer select-none text-[11.5px] text-[#98a89d] transition hover:text-[#e3ebe5]"
+                            >
+                              {s.label}
+                            </span>
+                            {isTimeOfDay && (
+                              <span className="rounded bg-[#1a241f] px-1.5 py-0.25 text-[10px] font-medium text-[#8a9b90]">
+                                {getTimeOfDayPhase(val)}
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1">
                             {isModified && (
                               <button
@@ -206,7 +215,11 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         ) : (
                           <input
                             type="range"
-                            className="studio-range"
+                            className={
+                              isTimeOfDay
+                                ? 'studio-range studio-range-tod'
+                                : 'studio-range'
+                            }
                             min={s.min}
                             max={s.max}
                             step={s.step}
