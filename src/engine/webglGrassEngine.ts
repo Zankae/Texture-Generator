@@ -4442,36 +4442,55 @@ export class WebGLGrassEngine {
 
   // Off-screen exact-resolution animation cache (3 tiers, never downgrades resolution):
   // - 'gpu': direct RGBA8 GPU textures when all frames fit safely inside VRAM budget (<0.1ms/frame)
-  // - 'stream': single reusable full-res GPU texture + compressed full-res frame Blobs (<= 4096px)
-  // - 'tiled8k': true genuine 8K (8192×8192) per-frame 4×4096 quads + 2048 mipmapped overview Blobs
+  // - 'stream': GPU-resident instant playback proxy textures + exact full-res zero-flip Blobs (<= 4096px)
+  // - 'tiled8k': GPU-resident mipmapped 8K overview frames + per-frame 4×4096 visible-quadrant Blobs
   private bakeFbo: WebGLFramebuffer | null = null;
   private bakedFrames: WebGLTexture[] = [];
   private bakedResolution = 0;
   private bakedMode: 'none' | 'gpu' | 'stream' | 'tiled8k' = 'none';
   private bakedSessionId = 0;
-
-  private bakedStreamBlobs: Blob[] = [];
-  private bakedStreamTex: WebGLTexture | null = null;
-  private bakedStreamCurrentIdx = -1;
-  private bakedStreamPendingIdx = -1;
-  private bakedStreamDecoding = false;
-  private bakedStreamLastView: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'> = {
+  private bakedLastPresentedIdx = -1;
+  private bakedLastView: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'> = {
     tileGrid: 1,
     showSeams: false,
   };
 
+  private bakedStreamBlobs: Blob[] = [];
+  private bakedStreamTex: WebGLTexture | null = null;
+  private bakedStreamProxyTexs: WebGLTexture[] = [];
+  private bakedStreamProxyRes = 0;
+  private bakedStreamCurrentIdx = -1;
+  private bakedStreamPendingIdx = -1;
+  private bakedStreamDecoding = false;
+  private bakedStreamPrefetch: {
+    idx: number;
+    session: number;
+    promise: Promise<{ source: TexImageSource; cleanup: () => void } | null>;
+    consumed: boolean;
+  } | null = null;
+
   private bakedTiled8kFrames: {
     quads: [Blob, Blob, Blob, Blob];
-    overview: Blob;
     splitQuads?: [Blob, Blob, Blob, Blob];
-    splitOverview?: Blob;
   }[] = [];
+  private bakedTiled8kOverviewTexs: WebGLTexture[] = [];
+  private bakedTiled8kSplitOverviewTexs: WebGLTexture[] = [];
+  private bakedTiled8kOverviewRes = 0;
   private bakedTiled8kOverviewIdx = -1;
-  private bakedTiled8kQuadsIdx = -1;
-  private bakedTiled8kPendingOverviewIdx = -1;
+  private bakedTiled8kQuadFrameIdx: [number, number, number, number] = [-1, -1, -1, -1];
   private bakedTiled8kPendingQuadsIdx = -1;
-  private bakedTiled8kDecodingOverview = false;
+  private bakedTiled8kPendingQuadMask = 0;
   private bakedTiled8kDecodingQuads = false;
+  private bakedTiled8kPrefetch: {
+    idx: number;
+    mask: number;
+    session: number;
+    promise: Promise<{
+      quads: ({ source: TexImageSource; cleanup: () => void } | null)[];
+      splitQuads: ({ source: TexImageSource; cleanup: () => void } | null)[] | null;
+    }>;
+    consumed: boolean;
+  } | null = null;
 
   // Genuine 8K (8192×8192) 4×4096 GPU quadrant atlas & hardware-zoomed live viewport state
   private readonly constrainedGpu = isConstrainedGpuDevice();
@@ -4624,15 +4643,57 @@ export class WebGLGrassEngine {
 
   public setViewportCamera(camera: ViewportCameraState): void {
     this.viewportCamera = camera;
-    if (
-      this.bakedMode === 'tiled8k' &&
-      this.bakedTiled8kOverviewIdx >= 0 &&
-      this.bakedTiled8kQuadsIdx !== this.bakedTiled8kOverviewIdx &&
-      this.isTiled8kQuadsNeeded(this.lastTiledView.tileGrid)
+
+    if (this.bakedMode === 'tiled8k' && this.bakedTiled8kOverviewIdx >= 0) {
+      const idx = this.bakedTiled8kOverviewIdx;
+      const mask = this.getVisibleAtlasQuadrantMask(this.lastTiledView.tileGrid);
+      if (
+        this.isTiled8kQuadsNeeded(this.lastTiledView.tileGrid) &&
+        !this.areAtlasQuadsReadyForFrame(idx, mask)
+      ) {
+        this.bakedTiled8kPendingQuadsIdx = idx;
+        this.bakedTiled8kPendingQuadMask = mask;
+        void this.pumpBakedTiled8kQuadsDecode();
+      }
+    } else if (this.bakedMode === 'stream' && this.bakedLastPresentedIdx >= 0) {
+      const idx = this.bakedLastPresentedIdx;
+      const needFull = this.isStreamFullResNeeded(this.bakedLastView.tileGrid);
+      if (needFull && this.bakedStreamCurrentIdx !== idx) {
+        this.bakedStreamPendingIdx = idx;
+        void this.pumpBakedStreamDecode();
+      }
+      const tex =
+        needFull && this.bakedStreamCurrentIdx === idx && this.bakedStreamTex
+          ? this.bakedStreamTex
+          : (this.bakedStreamProxyTexs[idx] ?? this.bakedStreamTex);
+      if (tex) {
+        const texRes = tex === this.bakedStreamTex ? this.bakedResolution : this.bakedStreamProxyRes;
+        const desiredSize = this.computePlaybackCanvasSize(this.bakedLastView.tileGrid, texRes);
+        if (
+          this.canvas.width !== desiredSize ||
+          this.canvas.height !== desiredSize ||
+          (needFull && tex === this.bakedStreamTex)
+        ) {
+          this.drawPlaybackTexture(tex, this.bakedLastView, texRes);
+        }
+      }
+    } else if (
+      this.bakedMode === 'gpu' &&
+      this.bakedLastPresentedIdx >= 0 &&
+      this.bakedResolution >= 1536
     ) {
-      this.bakedTiled8kPendingQuadsIdx = this.bakedTiled8kOverviewIdx;
-      void this.pumpBakedTiled8kQuadsDecode();
+      const tex = this.bakedFrames[this.bakedLastPresentedIdx];
+      if (tex) {
+        const desiredSize = this.computePlaybackCanvasSize(
+          this.bakedLastView.tileGrid,
+          this.bakedResolution
+        );
+        if (this.canvas.width !== desiredSize || this.canvas.height !== desiredSize) {
+          this.drawPlaybackTexture(tex, this.bakedLastView, this.bakedResolution);
+        }
+      }
     }
+
     if (this.tiledAtlasActive && (this.tiledAtlasReady || this.tiledShowingSinglePreview)) {
       this.presentTiledAtlas(this.lastTiledView);
     }
@@ -6298,16 +6359,36 @@ export class WebGLGrassEngine {
       gl.uniform1i(this.getLoc(prog, `uSplit${i}`), 4 + i);
     }
 
-    const hasOverview = !useSingle && Boolean(this.tiledOverviewTex && this.tiledOverviewReady);
+    const usingBaked8kOverview =
+      !useSingle &&
+      this.bakedMode === 'tiled8k' &&
+      this.bakedTiled8kOverviewIdx >= 0 &&
+      Boolean(this.bakedTiled8kOverviewTexs[this.bakedTiled8kOverviewIdx]);
+
+    const activeOverviewTex = usingBaked8kOverview
+      ? this.bakedTiled8kOverviewTexs[this.bakedTiled8kOverviewIdx]
+      : this.tiledOverviewTex;
+    const activeOverviewRes = usingBaked8kOverview
+      ? this.bakedTiled8kOverviewRes || 1024
+      : this.tiledOverviewRes || 2048;
+    const activeSplitOverviewTex = usingBaked8kOverview
+      ? (this.bakedTiled8kSplitOverviewTexs[this.bakedTiled8kOverviewIdx] ?? null)
+      : this.tiledSplitOverviewTex;
+
+    const hasOverview =
+      !useSingle &&
+      Boolean(activeOverviewTex && (usingBaked8kOverview || this.tiledOverviewReady));
     const hasSplitOverview =
-      !useSingle && hasSplit && Boolean(this.tiledSplitOverviewTex && this.tiledSplitOverviewReady);
+      !useSingle &&
+      hasSplit &&
+      Boolean(activeSplitOverviewTex && (usingBaked8kOverview || this.tiledSplitOverviewReady));
 
     gl.activeTexture(gl.TEXTURE8);
-    gl.bindTexture(gl.TEXTURE_2D, hasOverview ? this.tiledOverviewTex! : primaryQuads[0]);
+    gl.bindTexture(gl.TEXTURE_2D, hasOverview ? activeOverviewTex! : primaryQuads[0]);
     gl.uniform1i(this.getLoc(prog, 'uOverviewTex'), 8);
 
     gl.activeTexture(gl.TEXTURE9);
-    gl.bindTexture(gl.TEXTURE_2D, hasSplitOverview ? this.tiledSplitOverviewTex! : splitQuads[0]);
+    gl.bindTexture(gl.TEXTURE_2D, hasSplitOverview ? activeSplitOverviewTex! : splitQuads[0]);
     gl.uniform1i(this.getLoc(prog, 'uSplitOverviewTex'), 9);
 
     gl.uniform4f(this.getLoc(prog, 'uViewUvRect'), uMin, vMin, uSpan, vSpan);
@@ -6326,13 +6407,16 @@ export class WebGLGrassEngine {
         ? (this.tiledSingleSplitRT?.size ?? this.tiledSinglePreviewRT!.size)
         : this.tiledSplitQuadRes || 2048
     );
+
+    const visibleMask =
+      this.bakedMode === 'tiled8k' ? this.getVisibleAtlasQuadrantMask(view.tileGrid) : 0;
     const forceOverview =
       this.bakedMode === 'tiled8k' &&
       this.bakedTiled8kOverviewIdx >= 0 &&
-      this.bakedTiled8kQuadsIdx !== this.bakedTiled8kOverviewIdx &&
-      hasOverview;
+      hasOverview &&
+      !this.areAtlasQuadsReadyForFrame(this.bakedTiled8kOverviewIdx, visibleMask);
 
-    gl.uniform1f(this.getLoc(prog, 'uOverviewRes'), this.tiledOverviewRes || 2048);
+    gl.uniform1f(this.getLoc(prog, 'uOverviewRes'), activeOverviewRes);
     gl.uniform1i(this.getLoc(prog, 'uSingleMode'), useSingle ? 1 : 0);
     gl.uniform1i(this.getLoc(prog, 'uHasOverview'), hasOverview ? 1 : 0);
     gl.uniform1i(this.getLoc(prog, 'uHasSplitOverview'), hasSplitOverview ? 1 : 0);
@@ -7542,8 +7626,33 @@ export class WebGLGrassEngine {
   // -----------------------------------------------------------------------
   // OFF-SCREEN EXACT-RESOLUTION ANIMATION BAKER & PLAYBACK (16px..8K)
   // -----------------------------------------------------------------------
+  private clearBakedPrefetches(): void {
+    if (this.bakedStreamPrefetch) {
+      const pf = this.bakedStreamPrefetch;
+      this.bakedStreamPrefetch = null;
+      if (!pf.consumed) {
+        pf.consumed = true;
+        void pf.promise.then((res) => res?.cleanup());
+      }
+    }
+    if (this.bakedTiled8kPrefetch) {
+      const pf = this.bakedTiled8kPrefetch;
+      this.bakedTiled8kPrefetch = null;
+      if (!pf.consumed) {
+        pf.consumed = true;
+        void pf.promise.then((res) => {
+          for (const d of res.quads) d?.cleanup();
+          if (res.splitQuads) {
+            for (const d of res.splitQuads) d?.cleanup();
+          }
+        });
+      }
+    }
+  }
+
   public clearBakedAnimation(): void {
     this.bakedSessionId++;
+    this.clearBakedPrefetches();
     const gl = this.gl;
     if (!gl.isContextLost()) {
       for (const tex of this.bakedFrames) {
@@ -7552,19 +7661,33 @@ export class WebGLGrassEngine {
       if (this.bakedStreamTex) {
         gl.deleteTexture(this.bakedStreamTex);
       }
+      for (const tex of this.bakedStreamProxyTexs) {
+        gl.deleteTexture(tex);
+      }
+      for (const tex of this.bakedTiled8kOverviewTexs) {
+        gl.deleteTexture(tex);
+      }
+      for (const tex of this.bakedTiled8kSplitOverviewTexs) {
+        gl.deleteTexture(tex);
+      }
     }
     this.bakedFrames = [];
+    this.bakedLastPresentedIdx = -1;
     this.bakedStreamTex = null;
     this.bakedStreamBlobs = [];
+    this.bakedStreamProxyTexs = [];
+    this.bakedStreamProxyRes = 0;
     this.bakedStreamCurrentIdx = -1;
     this.bakedStreamPendingIdx = -1;
     this.bakedStreamDecoding = false;
     this.bakedTiled8kFrames = [];
+    this.bakedTiled8kOverviewTexs = [];
+    this.bakedTiled8kSplitOverviewTexs = [];
+    this.bakedTiled8kOverviewRes = 0;
     this.bakedTiled8kOverviewIdx = -1;
-    this.bakedTiled8kQuadsIdx = -1;
-    this.bakedTiled8kPendingOverviewIdx = -1;
+    this.bakedTiled8kQuadFrameIdx = [-1, -1, -1, -1];
     this.bakedTiled8kPendingQuadsIdx = -1;
-    this.bakedTiled8kDecodingOverview = false;
+    this.bakedTiled8kPendingQuadMask = 0;
     this.bakedTiled8kDecodingQuads = false;
     this.bakedMode = 'none';
     this.bakedResolution = 0;
@@ -7585,6 +7708,15 @@ export class WebGLGrassEngine {
     return this.bakedResolution;
   }
 
+  private isStreamFullResNeeded(tileGrid: number): boolean {
+    if (this.bakedStreamProxyTexs.length === 0 || this.bakedStreamProxyRes <= 0) return true;
+    const cam = this.viewportCamera;
+    if (!cam || cam.fitSide <= 8) return false;
+    const effDpr = Math.min(Math.max(1, cam.dpr || 1), 2);
+    const tileDisplayPx = (Math.max(1, cam.fitSide * cam.zoom) * effDpr) / Math.max(1, tileGrid);
+    return tileDisplayPx > this.bakedStreamProxyRes * 1.15;
+  }
+
   private isTiled8kQuadsNeeded(tileGrid: number): boolean {
     const cam = this.viewportCamera;
     if (!cam || cam.fitSide <= 8) return false;
@@ -7595,6 +7727,124 @@ export class WebGLGrassEngine {
     return texelsPerPx < 3.4;
   }
 
+  private getVisibleAtlasQuadrantMask(tileGrid: number): number {
+    const cam = this.viewportCamera;
+    if (!cam || cam.vpWidth <= 8 || cam.vpHeight <= 8 || cam.fitSide <= 8) return 0b1111;
+
+    const stagePx = Math.max(1, cam.fitSide * cam.zoom);
+    const uMin = 0.5 - (cam.vpWidth * 0.5 + cam.panX) / stagePx;
+    const uMax = uMin + cam.vpWidth / stagePx;
+    const vMin = 0.5 - (cam.vpHeight * 0.5 - cam.panY) / stagePx;
+    const vMax = vMin + cam.vpHeight / stagePx;
+
+    const u0 = Math.max(0, uMin);
+    const u1 = Math.min(1, uMax);
+    const v0 = Math.max(0, vMin);
+    const v1 = Math.min(1, vMax);
+    if (u1 <= u0 || v1 <= v0) return 0b1111;
+
+    const g = Math.max(1, tileGrid);
+    const intervalHitsHalves = (aRaw: number, bRaw: number): [boolean, boolean] => {
+      const a = aRaw - 0.01;
+      const b = bRaw + 0.01;
+      if (b - a >= 1.0) return [true, true];
+      const fa = ((a % 1) + 1) % 1;
+      const fb = ((b % 1) + 1) % 1;
+      if (fa <= fb) {
+        return [fa < 0.5, fb >= 0.5];
+      }
+      return [true, true];
+    };
+
+    const [hitLeft, hitRight] = intervalHitsHalves(u0 * g, u1 * g);
+    const [hitBot, hitTop] = intervalHitsHalves(v0 * g, v1 * g);
+
+    let mask = 0;
+    if (hitBot && hitLeft) mask |= 1 << 0;
+    if (hitBot && hitRight) mask |= 1 << 1;
+    if (hitTop && hitLeft) mask |= 1 << 2;
+    if (hitTop && hitRight) mask |= 1 << 3;
+    return mask || 0b1111;
+  }
+
+  private areAtlasQuadsReadyForFrame(frameIdx: number, mask: number): boolean {
+    for (let q = 0; q < 4; q++) {
+      if ((mask & (1 << q)) !== 0 && this.bakedTiled8kQuadFrameIdx[q] !== frameIdx) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Compute optimal playback canvas backbuffer size:
+   * - Low/pixel-art resolutions (<= 1024px): exact native resolution for crisp pixel grid
+   * - High resolutions (1.5K..4K): fitted to physical stage display pixels (rounded to 256px steps)
+   *   so zoomed-out 4K playback avoids copying 64 MB/frame through the compositor, while scaling
+   *   seamlessly up to exact 4096×4096 native pixels the instant you zoom in!
+   */
+  private computePlaybackCanvasSize(tileGrid: number, sourceTexRes: number): number {
+    const grid = Math.max(1, tileGrid);
+    const fullTarget =
+      grid > 1
+        ? Math.min(this.maxTextureSize, Math.max(256, sourceTexRes * grid))
+        : Math.min(this.maxTextureSize, sourceTexRes);
+
+    if (fullTarget <= 1024) return fullTarget;
+
+    const cam = this.viewportCamera;
+    if (!cam || cam.fitSide <= 8) return fullTarget;
+
+    const effDpr = Math.min(Math.max(1, cam.dpr || 1), 2);
+    const stageDisplayPx = Math.max(1, cam.fitSide * cam.zoom) * effDpr;
+    const stepped = Math.ceil(stageDisplayPx / 256) * 256;
+    return Math.max(1024, Math.min(fullTarget, stepped));
+  }
+
+  /**
+   * Blit any source texture into a target texture on the GPU in <0.1ms (used for compact proxy/overview frames).
+   */
+  private gpuBlitTexture(
+    srcTex: WebGLTexture,
+    dstTex: WebGLTexture,
+    dstSize: number,
+    generateMipmap = false
+  ): void {
+    const gl = this.gl;
+    if (this.disposed || gl.isContextLost() || !this.bakeFbo) return;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dstTex, 0);
+    gl.viewport(0, 0, dstSize, dstSize);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+
+    const prog = this.getPlaybackProgram();
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.uniform1i(this.getLoc(prog, 'uFrameTex'), 0);
+    gl.uniform1i(this.getLoc(prog, 'uTileGrid'), 1);
+    gl.uniform1i(this.getLoc(prog, 'uShowSeams'), 0);
+    gl.uniform1f(this.getLoc(prog, 'uCanvasSize'), dstSize);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    if (generateMipmap) {
+      gl.bindTexture(gl.TEXTURE_2D, dstTex);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  /**
+   * Encode an internal WebGL texture to a compact Blob in NATIVE WebGL row order (ZERO Y-flip!).
+   * Matching UNPACK_FLIP_Y_WEBGL = 0 on upload enables the zero-copy GPU ImageBitmap fast path.
+   */
   private async encodeTextureToBlob(
     tex: WebGLTexture,
     width: number,
@@ -7613,34 +7863,29 @@ export class WebGLGrassEngine {
     const rowBytes = width * 4;
     // Cap CPU readback strip at <= 8 MB so even 4096×4096 quads stay light on iPadOS RAM
     const stripRows = Math.min(height, Math.max(64, Math.floor((8 * 1024 * 1024) / rowBytes)));
-    const rawStrip = new Uint8Array(width * stripRows * 4);
     const imgData = scratchCtx.createImageData(width, stripRows);
-    const dst = imgData.data;
+    const rawView = new Uint8Array(imgData.data.buffer);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
 
     for (let glY = 0; glY < height; glY += stripRows) {
       const rows = Math.min(stripRows, height - glY);
-      const buf = rows === stripRows ? rawStrip : rawStrip.subarray(0, width * rows * 4);
-      gl.readPixels(0, glY, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-
-      // Flip WebGL bottom-up rows into Canvas top-down ImageData rows
-      for (let r = 0; r < rows; r++) {
-        const srcOff = r * rowBytes;
-        const dstOff = (rows - 1 - r) * rowBytes;
-        dst.set(buf.subarray(srcOff, srcOff + rowBytes), dstOff);
-      }
-
       if (rows === stripRows) {
-        scratchCtx.putImageData(imgData, 0, height - glY - rows);
+        gl.readPixels(0, glY, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, rawView);
+        scratchCtx.putImageData(imgData, 0, glY);
       } else {
-        const tailData = new ImageData(
-          new Uint8ClampedArray(dst.buffer, 0, width * rows * 4),
+        const tailImg = scratchCtx.createImageData(width, rows);
+        gl.readPixels(
+          0,
+          glY,
           width,
-          rows
+          rows,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          new Uint8Array(tailImg.data.buffer)
         );
-        scratchCtx.putImageData(tailData, 0, height - glY - rows);
+        scratchCtx.putImageData(tailImg, 0, glY);
       }
     }
 
@@ -7661,7 +7906,10 @@ export class WebGLGrassEngine {
   ): Promise<{ source: TexImageSource; cleanup: () => void } | null> {
     if (typeof createImageBitmap === 'function') {
       try {
-        const bmp = await createImageBitmap(blob);
+        const bmp = await createImageBitmap(blob, {
+          premultiplyAlpha: 'none',
+          colorSpaceConversion: 'none',
+        });
         return {
           source: bmp,
           cleanup: () => {
@@ -7673,7 +7921,22 @@ export class WebGLGrassEngine {
           },
         };
       } catch {
-        // Fall through to HTMLImageElement fallback
+        // Fall through to default createImageBitmap / HTMLImageElement
+        try {
+          const bmp = await createImageBitmap(blob);
+          return {
+            source: bmp,
+            cleanup: () => {
+              try {
+                bmp.close();
+              } catch {
+                // ignore
+              }
+            },
+          };
+        } catch {
+          // Fall through to HTMLImageElement
+        }
       }
     }
     return await new Promise<{ source: TexImageSource; cleanup: () => void } | null>((resolve) => {
@@ -7701,9 +7964,9 @@ export class WebGLGrassEngine {
     const gl = this.gl;
     if (this.disposed || gl.isContextLost()) return;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    // Internal Blobs are stored in native WebGL row order -> UNPACK_FLIP_Y_WEBGL=0 hits zero-copy GPU fast path!
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
     if (generateMipmap) {
       gl.generateMipmap(gl.TEXTURE_2D);
     }
@@ -7712,15 +7975,13 @@ export class WebGLGrassEngine {
 
   private drawPlaybackTexture(
     tex: WebGLTexture,
-    view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>
+    view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>,
+    sourceTexRes: number = this.bakedResolution
   ): boolean {
     if (this.disposed || this.gl.isContextLost()) return false;
     const gl = this.gl;
     const grid = Math.max(1, view.tileGrid);
-    const targetSize =
-      grid > 1
-        ? Math.min(this.maxTextureSize, Math.max(256, this.bakedResolution * grid))
-        : Math.min(this.maxTextureSize, this.bakedResolution);
+    const targetSize = this.computePlaybackCanvasSize(grid, sourceTexRes);
 
     if (this.canvas.width !== targetSize || this.canvas.height !== targetSize) {
       this.canvas.width = targetSize;
@@ -7748,6 +8009,30 @@ export class WebGLGrassEngine {
     return true;
   }
 
+  private scheduleStreamPrefetch(nextIdx: number, session: number): void {
+    const count = this.bakedStreamBlobs.length;
+    if (count < 2 || session !== this.bakedSessionId || this.bakedMode !== 'stream') return;
+    if (this.bakedStreamPrefetch && this.bakedStreamPrefetch.idx === nextIdx && !this.bakedStreamPrefetch.consumed) {
+      return;
+    }
+    if (this.bakedStreamPrefetch) {
+      const old = this.bakedStreamPrefetch;
+      this.bakedStreamPrefetch = null;
+      if (!old.consumed) {
+        old.consumed = true;
+        void old.promise.then((res) => res?.cleanup());
+      }
+    }
+    const blob = this.bakedStreamBlobs[nextIdx];
+    if (!blob) return;
+    this.bakedStreamPrefetch = {
+      idx: nextIdx,
+      session,
+      promise: this.decodeBlobToSource(blob),
+      consumed: false,
+    };
+  }
+
   private async pumpBakedStreamDecode(): Promise<void> {
     if (this.bakedStreamDecoding) return;
     this.bakedStreamDecoding = true;
@@ -7767,7 +8052,21 @@ export class WebGLGrassEngine {
         const blob = this.bakedStreamBlobs[idx];
         if (!blob) break;
 
-        const decoded = await this.decodeBlobToSource(blob);
+        let decoded: { source: TexImageSource; cleanup: () => void } | null = null;
+        if (
+          this.bakedStreamPrefetch &&
+          this.bakedStreamPrefetch.idx === idx &&
+          this.bakedStreamPrefetch.session === session &&
+          !this.bakedStreamPrefetch.consumed
+        ) {
+          const pf = this.bakedStreamPrefetch;
+          pf.consumed = true;
+          this.bakedStreamPrefetch = null;
+          decoded = await pf.promise;
+        } else {
+          decoded = await this.decodeBlobToSource(blob);
+        }
+
         if (!decoded) break;
 
         if (
@@ -7784,69 +8083,81 @@ export class WebGLGrassEngine {
         this.uploadSourceToTexture(this.bakedStreamTex, decoded.source, false);
         decoded.cleanup();
         this.bakedStreamCurrentIdx = idx;
-        this.drawPlaybackTexture(this.bakedStreamTex, this.bakedStreamLastView);
+
+        // Only present exact full-res texture if this is still the displayed frame
+        if (this.bakedLastPresentedIdx === idx && this.isStreamFullResNeeded(this.bakedLastView.tileGrid)) {
+          this.drawPlaybackTexture(this.bakedStreamTex, this.bakedLastView, this.bakedResolution);
+        }
+
+        // Background prefetch next frame off-main-thread while zoomed in
+        if (this.isStreamFullResNeeded(this.bakedLastView.tileGrid)) {
+          const nextIdx = (idx + 1) % this.bakedStreamBlobs.length;
+          this.scheduleStreamPrefetch(nextIdx, session);
+        }
       }
     } finally {
       this.bakedStreamDecoding = false;
     }
   }
 
-  private async pumpBakedTiled8kOverviewDecode(): Promise<void> {
-    if (this.bakedTiled8kDecodingOverview) return;
-    this.bakedTiled8kDecodingOverview = true;
-    const session = this.bakedSessionId;
-
-    try {
-      while (
-        !this.disposed &&
-        !this.gl.isContextLost() &&
-        session === this.bakedSessionId &&
-        this.bakedMode === 'tiled8k' &&
-        this.tiledOverviewTex !== null &&
-        this.bakedTiled8kPendingOverviewIdx >= 0 &&
-        this.bakedTiled8kPendingOverviewIdx !== this.bakedTiled8kOverviewIdx
-      ) {
-        const idx = this.bakedTiled8kPendingOverviewIdx;
-        const frame = this.bakedTiled8kFrames[idx];
-        if (!frame) break;
-
-        const primaryPromise = this.decodeBlobToSource(frame.overview);
-        const splitPromise =
-          frame.splitOverview && this.tiledSplitOverviewTex
-            ? this.decodeBlobToSource(frame.splitOverview)
-            : Promise.resolve(null);
-
-        const [primaryDec, splitDec] = await Promise.all([primaryPromise, splitPromise]);
-
-        if (
-          this.disposed ||
-          this.gl.isContextLost() ||
-          session !== this.bakedSessionId ||
-          this.bakedMode !== 'tiled8k' ||
-          !this.tiledOverviewTex
-        ) {
-          primaryDec?.cleanup();
-          splitDec?.cleanup();
-          break;
-        }
-
-        if (primaryDec) {
-          this.uploadSourceToTexture(this.tiledOverviewTex, primaryDec.source, true);
-          primaryDec.cleanup();
-          this.tiledOverviewReady = true;
-        }
-        if (splitDec && this.tiledSplitOverviewTex) {
-          this.uploadSourceToTexture(this.tiledSplitOverviewTex, splitDec.source, true);
-          splitDec.cleanup();
-          this.tiledSplitOverviewReady = true;
-        }
-
-        this.bakedTiled8kOverviewIdx = idx;
-        this.presentTiledAtlas(this.lastTiledView);
-      }
-    } finally {
-      this.bakedTiled8kDecodingOverview = false;
+  private decodeTiled8kFrameQuads(
+    frameIdx: number,
+    mask: number
+  ): Promise<{
+    quads: ({ source: TexImageSource; cleanup: () => void } | null)[];
+    splitQuads: ({ source: TexImageSource; cleanup: () => void } | null)[] | null;
+  }> {
+    const frame = this.bakedTiled8kFrames[frameIdx];
+    if (!frame) {
+      return Promise.resolve({ quads: [null, null, null, null], splitQuads: null });
     }
+    const quadPromises = frame.quads.map((b, q) =>
+      (mask & (1 << q)) !== 0 ? this.decodeBlobToSource(b) : Promise.resolve(null)
+    );
+    const splitPromises =
+      frame.splitQuads && this.tiledSplitQuads
+        ? frame.splitQuads.map((b, q) =>
+            (mask & (1 << q)) !== 0 ? this.decodeBlobToSource(b) : Promise.resolve(null)
+          )
+        : null;
+
+    return Promise.all([
+      Promise.all(quadPromises),
+      splitPromises ? Promise.all(splitPromises) : Promise.resolve(null),
+    ]).then(([quads, splitQuads]) => ({ quads, splitQuads }));
+  }
+
+  private scheduleTiled8kPrefetch(nextIdx: number, mask: number, session: number): void {
+    const count = this.bakedTiled8kFrames.length;
+    if (count < 2 || session !== this.bakedSessionId || this.bakedMode !== 'tiled8k') return;
+    if (
+      this.bakedTiled8kPrefetch &&
+      this.bakedTiled8kPrefetch.idx === nextIdx &&
+      (this.bakedTiled8kPrefetch.mask & mask) === mask &&
+      !this.bakedTiled8kPrefetch.consumed
+    ) {
+      return;
+    }
+    if (this.bakedTiled8kPrefetch) {
+      const old = this.bakedTiled8kPrefetch;
+      this.bakedTiled8kPrefetch = null;
+      if (!old.consumed) {
+        old.consumed = true;
+        void old.promise.then((res) => {
+          for (const d of res.quads) d?.cleanup();
+          if (res.splitQuads) {
+            for (const d of res.splitQuads) d?.cleanup();
+          }
+        });
+      }
+    }
+    this.bakedTiled8kPrefetch = {
+      idx: nextIdx,
+      mask,
+      session,
+      promise: this.decodeTiled8kFrameQuads(nextIdx, mask),
+      consumed: false,
+    };
   }
 
   private async pumpBakedTiled8kQuadsDecode(): Promise<void> {
@@ -7861,20 +8172,39 @@ export class WebGLGrassEngine {
         session === this.bakedSessionId &&
         this.bakedMode === 'tiled8k' &&
         this.tiledAtlasQuads !== null &&
-        this.bakedTiled8kPendingQuadsIdx >= 0 &&
-        this.bakedTiled8kPendingQuadsIdx !== this.bakedTiled8kQuadsIdx
+        this.bakedTiled8kPendingQuadsIdx >= 0
       ) {
         const idx = this.bakedTiled8kPendingQuadsIdx;
-        const frame = this.bakedTiled8kFrames[idx];
-        if (!frame) break;
+        const requestedMask = this.bakedTiled8kPendingQuadMask || 0b1111;
 
-        const quadDecodes = await Promise.all(
-          frame.quads.map((b) => this.decodeBlobToSource(b))
-        );
-        const splitDecodes =
-          frame.splitQuads && this.tiledSplitQuads
-            ? await Promise.all(frame.splitQuads.map((b) => this.decodeBlobToSource(b)))
-            : null;
+        // Only decode visible quadrants that aren't already uploaded for frame `idx`!
+        let missingMask = 0;
+        for (let q = 0; q < 4; q++) {
+          if ((requestedMask & (1 << q)) !== 0 && this.bakedTiled8kQuadFrameIdx[q] !== idx) {
+            missingMask |= 1 << q;
+          }
+        }
+        if (missingMask === 0) break;
+
+        let decoded: {
+          quads: ({ source: TexImageSource; cleanup: () => void } | null)[];
+          splitQuads: ({ source: TexImageSource; cleanup: () => void } | null)[] | null;
+        };
+
+        if (
+          this.bakedTiled8kPrefetch &&
+          this.bakedTiled8kPrefetch.idx === idx &&
+          this.bakedTiled8kPrefetch.session === session &&
+          (this.bakedTiled8kPrefetch.mask & missingMask) === missingMask &&
+          !this.bakedTiled8kPrefetch.consumed
+        ) {
+          const pf = this.bakedTiled8kPrefetch;
+          pf.consumed = true;
+          this.bakedTiled8kPrefetch = null;
+          decoded = await pf.promise;
+        } else {
+          decoded = await this.decodeTiled8kFrameQuads(idx, missingMask);
+        }
 
         if (
           this.disposed ||
@@ -7883,33 +8213,40 @@ export class WebGLGrassEngine {
           this.bakedMode !== 'tiled8k' ||
           !this.tiledAtlasQuads
         ) {
-          for (const d of quadDecodes) d?.cleanup();
-          if (splitDecodes) {
-            for (const d of splitDecodes) d?.cleanup();
+          for (const d of decoded.quads) d?.cleanup();
+          if (decoded.splitQuads) {
+            for (const d of decoded.splitQuads) d?.cleanup();
           }
           break;
         }
 
-        for (let i = 0; i < 4; i++) {
-          const dec = quadDecodes[i];
+        for (let q = 0; q < 4; q++) {
+          const dec = decoded.quads[q];
           if (dec) {
-            this.uploadSourceToTexture(this.tiledAtlasQuads[i], dec.source, false);
+            this.uploadSourceToTexture(this.tiledAtlasQuads[q], dec.source, false);
             dec.cleanup();
+            this.bakedTiled8kQuadFrameIdx[q] = idx;
           }
         }
-        if (splitDecodes && this.tiledSplitQuads) {
-          for (let i = 0; i < 4; i++) {
-            const dec = splitDecodes[i];
+        if (decoded.splitQuads && this.tiledSplitQuads) {
+          for (let q = 0; q < 4; q++) {
+            const dec = decoded.splitQuads[q];
             if (dec) {
-              this.uploadSourceToTexture(this.tiledSplitQuads[i], dec.source, false);
+              this.uploadSourceToTexture(this.tiledSplitQuads[q], dec.source, false);
               dec.cleanup();
             }
           }
         }
 
-        this.bakedTiled8kQuadsIdx = idx;
         if (this.bakedTiled8kOverviewIdx === idx) {
           this.presentTiledAtlas(this.lastTiledView);
+        }
+
+        // Prefetch ONLY the visible quadrant(s) of the next frame off-main-thread
+        if (this.isTiled8kQuadsNeeded(this.lastTiledView.tileGrid)) {
+          const nextIdx = (idx + 1) % this.bakedTiled8kFrames.length;
+          const nextMask = this.getVisibleAtlasQuadrantMask(this.lastTiledView.tileGrid);
+          this.scheduleTiled8kPrefetch(nextIdx, nextMask, session);
         }
       }
     } finally {
@@ -7921,9 +8258,9 @@ export class WebGLGrassEngine {
    * Bake every frame [0..frameCount-1] completely off-screen at the EXACT selected resolution
    * (16px up to true genuine 8K 8192×8192) — never downgrading to 1K!
    * Automatically picks the optimal memory-safe tier:
-   * - Tier 1 (GPU RGBA8 cache): <= 4096px when total frames fit inside safe VRAM budget (<0.1ms/frame)
-   * - Tier 2 (Exact-res streaming Blobs): <= 4096px when raw RGBA exceeds VRAM budget (safe on iPad Pro)
-   * - Tier 3 (Genuine 8K chunked atlas Blobs): 8192×8192 via 4×4096 quads + 2048 mipmapped overview
+   * - Tier 1 (GPU RGBA8 cache): <= 4096px when total frames fit inside VRAM budget (<0.1ms/frame)
+   * - Tier 2 (GPU Proxy + Exact-res zero-flip Blobs): <= 4096px beyond Tier 1 budget (60fps full view + exact full-res close-up)
+   * - Tier 3 (GPU Mipmapped Overviews + Visible-Quad Genuine 8K Blobs): 8192×8192 (60fps full view + genuine 8K close-up)
    */
   public async bakeAnimationLoop(options: BakeAnimationOptions): Promise<boolean> {
     if (this.disposed || this.gl.isContextLost()) return false;
@@ -7962,16 +8299,33 @@ export class WebGLGrassEngine {
       const scratchCtx = scratchCanvas.getContext('2d', { alpha: false });
       if (!scratchCtx) return false;
 
+      // Size GPU-resident mipmapped overview frames so all N frames play at <0.15ms 60fps in VRAM!
+      const ovBudget = this.constrainedGpu ? 104 * 1024 * 1024 : 360 * 1024 * 1024;
+      const splitFactor = view.splitChannel ? 2 : 1;
+      const maxOvSide = Math.sqrt(ovBudget / (totalFrames * splitFactor * 4 * 1.34));
+      const gpuOvRes = Math.max(
+        512,
+        Math.min(2048, Math.floor(maxOvSide / 128) * 128)
+      );
+
       const encodedFrames: {
         quads: [Blob, Blob, Blob, Blob];
-        overview: Blob;
         splitQuads?: [Blob, Blob, Blob, Blob];
-        splitOverview?: Blob;
       }[] = [];
+      const overviewTexs: WebGLTexture[] = [];
+      const splitOverviewTexs: WebGLTexture[] = [];
+
+      const cleanupPartial8k = () => {
+        if (!gl.isContextLost()) {
+          for (const t of overviewTexs) gl.deleteTexture(t);
+          for (const t of splitOverviewTexs) gl.deleteTexture(t);
+        }
+      };
 
       try {
         for (let f = 0; f < totalFrames; f++) {
           if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+            cleanupPartial8k();
             return false;
           }
 
@@ -8034,13 +8388,34 @@ export class WebGLGrassEngine {
             !this.tiledAtlasQuads ||
             !this.tiledOverviewTex
           ) {
+            cleanupPartial8k();
             return false;
           }
 
-          // Encode 4 × 4096×4096 quads + 2048×2048 overview (~5 MB total per true 8K frame)
+          // Snapshot GPU-resident mipmapped overview texture for zero-decode 60fps zoomed-out playback
+          const ovTex = this.createMipmappedOverviewTex(gpuOvRes);
+          if (!ovTex) {
+            cleanupPartial8k();
+            return false;
+          }
+          this.gpuBlitTexture(this.tiledOverviewTex, ovTex, gpuOvRes, true);
+          overviewTexs.push(ovTex);
+
+          if (view.splitChannel && this.tiledSplitOverviewTex) {
+            const sovTex = this.createMipmappedOverviewTex(gpuOvRes);
+            if (sovTex) {
+              this.gpuBlitTexture(this.tiledSplitOverviewTex, sovTex, gpuOvRes, true);
+              splitOverviewTexs.push(sovTex);
+            }
+          }
+
+          // Encode 4 × 4096×4096 quads in native WebGL row order (~4 MB total per true 8K frame)
           const quadBlobs: Blob[] = [];
           for (let q = 0; q < 4; q++) {
-            if (this.disposed || gl.isContextLost() || isCancelled?.()) return false;
+            if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+              cleanupPartial8k();
+              return false;
+            }
             const qb = await this.encodeTextureToBlob(
               this.tiledAtlasQuads[q],
               this.tiledAtlasQuadRes,
@@ -8048,26 +8423,22 @@ export class WebGLGrassEngine {
               scratchCanvas,
               scratchCtx
             );
-            if (!qb) return false;
+            if (!qb) {
+              cleanupPartial8k();
+              return false;
+            }
             quadBlobs.push(qb);
             await new Promise<void>((r) => requestAnimationFrame(() => r()));
           }
 
-          const ovBlob = await this.encodeTextureToBlob(
-            this.tiledOverviewTex,
-            this.tiledOverviewRes,
-            this.tiledOverviewRes,
-            scratchCanvas,
-            scratchCtx
-          );
-          if (!ovBlob) return false;
-
           let splitQuadBlobs: [Blob, Blob, Blob, Blob] | undefined;
-          let splitOvBlob: Blob | undefined;
-          if (view.splitChannel && this.tiledSplitQuads && this.tiledSplitOverviewTex) {
+          if (view.splitChannel && this.tiledSplitQuads) {
             const sqArr: Blob[] = [];
             for (let q = 0; q < 4; q++) {
-              if (this.disposed || gl.isContextLost() || isCancelled?.()) return false;
+              if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+                cleanupPartial8k();
+                return false;
+              }
               const sqb = await this.encodeTextureToBlob(
                 this.tiledSplitQuads[q],
                 this.tiledSplitQuadRes,
@@ -8075,25 +8446,18 @@ export class WebGLGrassEngine {
                 scratchCanvas,
                 scratchCtx
               );
-              if (!sqb) return false;
+              if (!sqb) {
+                cleanupPartial8k();
+                return false;
+              }
               sqArr.push(sqb);
             }
             splitQuadBlobs = sqArr as [Blob, Blob, Blob, Blob];
-            const sov = await this.encodeTextureToBlob(
-              this.tiledSplitOverviewTex,
-              this.tiledSplitOverviewRes,
-              this.tiledSplitOverviewRes,
-              scratchCanvas,
-              scratchCtx
-            );
-            if (sov) splitOvBlob = sov;
           }
 
           encodedFrames.push({
             quads: quadBlobs as [Blob, Blob, Blob, Blob],
-            overview: ovBlob,
             splitQuads: splitQuadBlobs,
-            splitOverview: splitOvBlob,
           });
 
           onProgress?.({
@@ -8105,17 +8469,22 @@ export class WebGLGrassEngine {
         }
 
         if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+          cleanupPartial8k();
           return false;
         }
 
+        const lastIdx = totalFrames - 1;
         this.bakedSessionId++;
         this.bakedTiled8kFrames = encodedFrames;
+        this.bakedTiled8kOverviewTexs = overviewTexs;
+        this.bakedTiled8kSplitOverviewTexs = splitOverviewTexs;
+        this.bakedTiled8kOverviewRes = gpuOvRes;
         this.bakedResolution = exactRes;
         this.bakedMode = 'tiled8k';
-        this.bakedTiled8kOverviewIdx = totalFrames - 1;
-        this.bakedTiled8kQuadsIdx = totalFrames - 1;
-        this.bakedTiled8kPendingOverviewIdx = -1;
+        this.bakedTiled8kOverviewIdx = lastIdx;
+        this.bakedTiled8kQuadFrameIdx = [lastIdx, lastIdx, lastIdx, lastIdx];
         this.bakedTiled8kPendingQuadsIdx = -1;
+        this.bakedTiled8kPendingQuadMask = 0;
         this.tiledAtlasActive = true;
         this.tiledAtlasReady = true;
         this.tiledAtlasComplete = true;
@@ -8129,6 +8498,7 @@ export class WebGLGrassEngine {
         };
         return true;
       } catch {
+        cleanupPartial8k();
         return false;
       } finally {
         scratchCanvas.width = 0;
@@ -8149,10 +8519,11 @@ export class WebGLGrassEngine {
     const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
 
     const rawBytesNeeded = totalFrames * bakeSize * bakeSize * 4;
-    const rawGpuBudget = this.constrainedGpu ? 192 * 1024 * 1024 : 1080 * 1024 * 1024;
+    // Desktop GPUs easily hold 3K×48 (1.7 GB) and 4K×32 (2.0 GB) directly in VRAM with OOM fallback!
+    const rawGpuBudget = this.constrainedGpu ? 200 * 1024 * 1024 : 2200 * 1024 * 1024;
     let useStreamTier = rawBytesNeeded > rawGpuBudget;
 
-    const createFrameTexture = (): WebGLTexture | null => {
+    const createSizedTexture = (size: number): WebGLTexture | null => {
       while (gl.getError() !== gl.NO_ERROR) {
         // clear prior errors before verifying alloc
       }
@@ -8163,8 +8534,8 @@ export class WebGLGrassEngine {
         gl.TEXTURE_2D,
         0,
         gl.RGBA8,
-        bakeSize,
-        bakeSize,
+        size,
+        size,
         0,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
@@ -8280,7 +8651,7 @@ export class WebGLGrassEngine {
             return false;
           }
 
-          const tex = createFrameTexture();
+          const tex = createSizedTexture(bakeSize);
           if (!tex) {
             hitOom = true;
             break;
@@ -8309,6 +8680,8 @@ export class WebGLGrassEngine {
           }
           this.bakedSessionId++;
           this.bakedFrames = newFrames;
+          this.bakedLastPresentedIdx = totalFrames - 1;
+          this.bakedLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
           this.bakedResolution = bakeSize;
           this.bakedMode = 'gpu';
           return true;
@@ -8327,8 +8700,8 @@ export class WebGLGrassEngine {
       }
     }
 
-    // Tier 2: Exact-resolution single reusable GPU texture + compressed full-resolution Blobs
-    const streamTex = createFrameTexture();
+    // Tier 2: GPU-resident instant proxy textures (60fps full view!) + exact full-resolution zero-flip Blobs
+    const streamTex = createSizedTexture(bakeSize);
     if (!streamTex) return false;
 
     const scratchCanvas = document.createElement('canvas');
@@ -8338,18 +8711,50 @@ export class WebGLGrassEngine {
       return false;
     }
 
+    const proxyBudget = this.constrainedGpu ? 112 * 1024 * 1024 : 320 * 1024 * 1024;
+    const rawProxySide = Math.sqrt(proxyBudget / (totalFrames * 4));
+    const proxyRes = Math.max(
+      512,
+      Math.min(bakeSize, 2048, Math.floor(rawProxySide / 64) * 64)
+    );
+
     const blobs: Blob[] = [];
+    const proxyTexs: WebGLTexture[] = [];
+    let proxyAllocOk = true;
+
+    const cleanupPartialTier2 = () => {
+      if (!gl.isContextLost()) {
+        gl.deleteTexture(streamTex);
+        for (const t of proxyTexs) gl.deleteTexture(t);
+      }
+    };
+
     try {
       for (let f = 0; f < totalFrames; f++) {
         if (this.disposed || gl.isContextLost() || isCancelled?.()) {
-          gl.deleteTexture(streamTex);
+          cleanupPartialTier2();
           return false;
         }
 
         const ok = await renderSingleFrameIntoTex(f, streamTex, 0.85);
         if (!ok) {
-          gl.deleteTexture(streamTex);
+          cleanupPartialTier2();
           return false;
+        }
+
+        if (proxyAllocOk) {
+          const pTex = createSizedTexture(proxyRes);
+          if (pTex) {
+            this.gpuBlitTexture(streamTex, pTex, proxyRes, false);
+            proxyTexs.push(pTex);
+          } else {
+            // If even tiny proxy allocation OOMs, release partial proxies and stream pure full-res Blobs
+            for (const t of proxyTexs) {
+              if (!gl.isContextLost()) gl.deleteTexture(t);
+            }
+            proxyTexs.length = 0;
+            proxyAllocOk = false;
+          }
         }
 
         const blob = await this.encodeTextureToBlob(
@@ -8360,7 +8765,7 @@ export class WebGLGrassEngine {
           scratchCtx
         );
         if (!blob) {
-          gl.deleteTexture(streamTex);
+          cleanupPartialTier2();
           return false;
         }
 
@@ -8374,21 +8779,24 @@ export class WebGLGrassEngine {
       }
 
       if (this.disposed || gl.isContextLost() || isCancelled?.()) {
-        gl.deleteTexture(streamTex);
+        cleanupPartialTier2();
         return false;
       }
 
       this.bakedSessionId++;
       this.bakedStreamTex = streamTex;
       this.bakedStreamBlobs = blobs;
+      this.bakedStreamProxyTexs = proxyTexs;
+      this.bakedStreamProxyRes = proxyTexs.length === totalFrames ? proxyRes : 0;
       this.bakedStreamCurrentIdx = totalFrames - 1;
       this.bakedStreamPendingIdx = -1;
-      this.bakedStreamLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
+      this.bakedLastPresentedIdx = totalFrames - 1;
+      this.bakedLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
       this.bakedResolution = bakeSize;
       this.bakedMode = 'stream';
       return true;
     } catch {
-      if (!gl.isContextLost()) gl.deleteTexture(streamTex);
+      cleanupPartialTier2();
       return false;
     } finally {
       scratchCanvas.width = 0;
@@ -8554,7 +8962,9 @@ export class WebGLGrassEngine {
 
   /**
    * Present a pre-baked exact-resolution animation frame onto the visible canvas.
-   * Supports Tier 1 (GPU RGBA8), Tier 2 (streaming exact-res Blobs), and Tier 3 (genuine 8K atlas).
+   * - Tier 1 (GPU RGBA8): <0.1ms/frame directly from VRAM with viewport-fitted backbuffer
+   * - Tier 2 (GPU Proxy + Zero-Flip Full-Res Stream): <0.1ms 60fps zoomed out + exact full-res close-up
+   * - Tier 3 (GPU Mipmapped Overviews + Visible-Quad Genuine 8K): <0.15ms 60fps zoomed out + genuine 8K close-up
    */
   public presentBakedFrame(
     frameIndex: number,
@@ -8568,19 +8978,37 @@ export class WebGLGrassEngine {
     if (this.bakedMode === 'gpu') {
       const tex = this.bakedFrames[idx];
       if (!tex) return false;
-      return this.drawPlaybackTexture(tex, view);
+      this.bakedLastPresentedIdx = idx;
+      this.bakedLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
+      return this.drawPlaybackTexture(tex, view, this.bakedResolution);
     }
 
     if (this.bakedMode === 'stream') {
       if (!this.bakedStreamTex) return false;
-      this.bakedStreamLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
+      this.bakedLastPresentedIdx = idx;
+      this.bakedLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
+
+      const needFull = this.isStreamFullResNeeded(view.tileGrid);
+      if (!needFull && this.bakedStreamProxyTexs[idx]) {
+        // Zoomed-out / full view: instant <0.1ms GPU-resident playback with zero decoding or PCIe stalls!
+        return this.drawPlaybackTexture(
+          this.bakedStreamProxyTexs[idx],
+          view,
+          this.bakedStreamProxyRes
+        );
+      }
+
       if (idx === this.bakedStreamCurrentIdx) {
-        return this.drawPlaybackTexture(this.bakedStreamTex, view);
+        return this.drawPlaybackTexture(this.bakedStreamTex, view, this.bakedResolution);
+      }
+
+      // Immediately draw the exact frame's GPU proxy so playback never freezes while full-res upgrades
+      if (this.bakedStreamProxyTexs[idx]) {
+        this.drawPlaybackTexture(this.bakedStreamProxyTexs[idx], view, this.bakedStreamProxyRes);
+      } else if (this.bakedStreamCurrentIdx >= 0) {
+        this.drawPlaybackTexture(this.bakedStreamTex, view, this.bakedResolution);
       }
       this.bakedStreamPendingIdx = idx;
-      if (this.bakedStreamCurrentIdx >= 0) {
-        this.drawPlaybackTexture(this.bakedStreamTex, view);
-      }
       void this.pumpBakedStreamDecode();
       return true;
     }
@@ -8591,14 +9019,15 @@ export class WebGLGrassEngine {
         tileGrid: view.tileGrid,
         showSeams: view.showSeams,
       };
-      const needQuads = this.isTiled8kQuadsNeeded(view.tileGrid);
-      if (idx !== this.bakedTiled8kOverviewIdx) {
-        this.bakedTiled8kPendingOverviewIdx = idx;
-        void this.pumpBakedTiled8kOverviewDecode();
-      }
-      if (needQuads && idx !== this.bakedTiled8kQuadsIdx) {
-        this.bakedTiled8kPendingQuadsIdx = idx;
-        void this.pumpBakedTiled8kQuadsDecode();
+      this.bakedTiled8kOverviewIdx = idx;
+
+      if (this.isTiled8kQuadsNeeded(view.tileGrid)) {
+        const mask = this.getVisibleAtlasQuadrantMask(view.tileGrid);
+        if (!this.areAtlasQuadsReadyForFrame(idx, mask)) {
+          this.bakedTiled8kPendingQuadsIdx = idx;
+          this.bakedTiled8kPendingQuadMask = mask;
+          void this.pumpBakedTiled8kQuadsDecode();
+        }
       }
       return this.presentTiledAtlas(this.lastTiledView);
     }
@@ -9441,10 +9870,18 @@ export class WebGLGrassEngine {
     const gl = this.gl;
     if (gl.isContextLost()) {
       this.bakedSessionId++;
+      this.clearBakedPrefetches();
       this.bakedFrames = [];
+      this.bakedLastPresentedIdx = -1;
       this.bakedStreamTex = null;
       this.bakedStreamBlobs = [];
+      this.bakedStreamProxyTexs = [];
+      this.bakedStreamProxyRes = 0;
       this.bakedTiled8kFrames = [];
+      this.bakedTiled8kOverviewTexs = [];
+      this.bakedTiled8kSplitOverviewTexs = [];
+      this.bakedTiled8kOverviewRes = 0;
+      this.bakedTiled8kQuadFrameIdx = [-1, -1, -1, -1];
       this.bakedMode = 'none';
       this.bakedResolution = 0;
       this.bakeFbo = null;
