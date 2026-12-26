@@ -271,28 +271,25 @@ vec4 evalPeriodicWindField(
 // - Partially submerged or snow-drifted => progressively damped as water or snow packs blades
 // - Submerged in puddles OR deeply frozen/snow-buried => exact 0.0 (zero static wind lean or animated motion)
 float evalWeatherWindMobility(
-  vec2 pos,
+  vec4 wNoise,
   float terrR,
   float wetness,
   float rainPuddles,
   float frostSnow,
   float reliefAmt,
-  float canopyTopH,
-  bool tile,
-  uint seed
+  float canopyTopH
 ) {
   if (wetness <= 0.002 && rainPuddles <= 0.002 && frostSnow <= 0.002) {
     return 1.0;
   }
 
-  vec2 wUv = tile ? fract(pos) : clamp(pos, 0.0, 1.0);
   float localWet = wetness;
   float submergeMobility = 1.0;
   float basinDepth = -1.0;
 
   if (rainPuddles > 0.002) {
-    float basinA = fbm2(wUv + vec2(0.19, 0.73), 4.0, 3, tile, seed + 3109u);
-    float basinB = fbm2(wUv + vec2(0.61, 0.29), 10.0, 2, tile, seed + 3313u);
+    float basinA = wNoise.r;
+    float basinB = wNoise.g;
     float terrBlend = clamp(0.35 + reliefAmt * 0.55, 0.35, 0.86);
     float basinH = mix(basinA, terrR, terrBlend) * 0.84 + basinB * 0.16;
 
@@ -320,8 +317,8 @@ float evalWeatherWindMobility(
   // Frost stiffening & snow-pack immobilization (exact spatial match with compositor snowdrift field)
   float frostMobility = 1.0;
   if (frostSnow > 0.002) {
-    float drift = fbm2(wUv + vec2(0.43, 0.11), 5.0, 3, tile, seed + 4127u);
-    float fineDrift = fbm2(wUv + vec2(0.11, 0.67), 16.0, 2, tile, seed + 4339u);
+    float drift = wNoise.b;
+    float fineDrift = wNoise.a;
     float canopyCue = clamp(canopyTopH * 0.95, 0.0, 0.72);
     float snowField = drift * 0.48 + terrR * 0.24 + fineDrift * 0.16 + canopyCue * 0.26;
     float blanketThresh = mix(1.06, -0.08, smoothstep(0.24, 1.0, frostSnow));
@@ -474,6 +471,31 @@ void main() {
   float bareNoise = fbm2(vUv, 5.0, 3, uTile, uSeed + 709u);
 
   outColor = vec4(h, nx * 0.5 + 0.5, ny * 0.5 + 0.5, bareNoise);
+}
+`;
+
+// =========================================================================
+// PASS 1B: CACHED WEATHER NOISE LUT (512×512, <0.2ms, baked once per seed/tile)
+// Pre-bakes puddle basins (R,G) & snowdrifts/ice marbling (B,A) so instanced
+// grass/plant vertex shaders & PBR compositor never run fbm2 loops per vertex/pixel!
+// =========================================================================
+const WEATHER_NOISE_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+uniform uint uSeed;
+uniform bool uTile;
+
+${GLSL_NOISE_LIB}
+
+void main() {
+  float basinA = fbm2(vUv + vec2(0.19, 0.73), 4.0, 3, uTile, uSeed + 3109u);
+  float basinB = fbm2(vUv + vec2(0.61, 0.29), 10.0, 2, uTile, uSeed + 3313u);
+  float drift = fbm2(vUv + vec2(0.43, 0.11), 5.0, 3, uTile, uSeed + 4127u);
+  float fineDrift = fbm2(vUv + vec2(0.11, 0.67), 16.0, 2, uTile, uSeed + 4339u);
+  outColor = vec4(basinA, basinB, drift, fineDrift);
 }
 `;
 
@@ -651,6 +673,7 @@ precision highp float;
 precision highp int;
 
 uniform sampler2D uTerrain;
+uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
 uniform uint uSeed;
 uniform uint uInstanceOffset;
@@ -809,16 +832,17 @@ void main() {
   }
 
   float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
+    ? texture(uWeatherNoise, uTile ? fract(pos) : clamp(pos, 0.0, 1.0))
+    : vec4(0.5);
   float windMobility = evalWeatherWindMobility(
-    pos,
+    wNoise,
     tData.r,
     uWetness,
     uRainPuddles,
     uFrostSnow,
     uReliefAmt,
-    bladeTopH,
-    uTile,
-    uSeed
+    bladeTopH
   );
 
   vec4 windAnim = vec4(0.0);
@@ -1045,6 +1069,7 @@ precision highp float;
 precision highp int;
 
 uniform sampler2D uTerrain;
+uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
 uniform uint uSeed;
 uniform uint uInstanceOffset;
@@ -1245,16 +1270,17 @@ void main() {
   }
 
   float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
+    ? texture(uWeatherNoise, uTile ? fract(pos) : clamp(pos, 0.0, 1.0))
+    : vec4(0.5);
   float windMobility = evalWeatherWindMobility(
-    pos,
+    wNoise,
     tData.r,
     uWetness,
     uRainPuddles,
     uFrostSnow,
     uReliefAmt,
-    bladeTopH,
-    uTile,
-    uSeed
+    bladeTopH
   );
 
   vec4 windAnim = vec4(0.0);
@@ -1554,6 +1580,7 @@ precision highp float;
 precision highp int;
 
 uniform sampler2D uTerrain;
+uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
 uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil
 uniform float uPixelGridRes;
@@ -1731,16 +1758,17 @@ void main() {
   }
 
   float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
+  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
+    ? texture(uWeatherNoise, uTile ? fract(pos) : clamp(pos, 0.0, 1.0))
+    : vec4(0.5);
   float windMobility = evalWeatherWindMobility(
-    pos,
+    wNoise,
     tData.r,
     uWetness,
     uRainPuddles,
     uFrostSnow,
     uReliefAmt,
-    bladeTopH,
-    uTile,
-    uSeed
+    bladeTopH
   );
 
   vec4 windAnim = vec4(0.0);
@@ -2097,6 +2125,7 @@ precision highp float;
 precision highp int;
 
 uniform sampler2D uTerrain;
+uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
 uniform int uLod;
 uniform float uPixelGridRes;
@@ -2299,16 +2328,17 @@ void main() {
   if (uLod == 0) shLen = max((1.0 / max(16.0, uPixelGridRes)) * 0.9, shLen);
 
   float plantTopH = clamp(0.28 + heightFactor * 0.22, 0.28, 0.62);
+  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
+    ? texture(uWeatherNoise, uTile ? fract(pos) : clamp(pos, 0.0, 1.0))
+    : vec4(0.5);
   float windMobility = evalWeatherWindMobility(
-    pos,
+    wNoise,
     tData.r,
     uWetness,
     uRainPuddles,
     uFrostSnow,
     uReliefAmt,
-    plantTopH,
-    uTile,
-    uSeed
+    plantTopH
   );
 
   vec2 animShift = vec2(0.0);
@@ -2808,6 +2838,7 @@ uniform sampler2D uGround;
 uniform sampler2D uGrass;
 uniform sampler2D uClover;
 uniform sampler2D uTerrain;
+uniform sampler2D uWeatherNoise;
 
 uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil, 2 = High, 3 = Max
 uniform vec4 uUvRect;
@@ -2880,7 +2911,6 @@ struct WeatherField {
   float solidSurfaceH; // physical height of soil + grass + plants relative to water table
   float rippleHeight;  // subtle physical ripple & wavelet height offset on liquid water (0 when frozen)
   float iceMask;       // 0..1 frozen ice sheet over puddle water (freezes from shallow margins inward)
-  float iceCrack;      // 0..1 crystalline fracture veins inside frozen ice sheets
   float iceFrost;      // 0..1 cloudy trapped-frost marbling inside frozen ice
   float wetFreeze;     // 0..1 freezing transition of surface wetness & dew into icy rime
   float frostMask;     // 0..1 combined hoarfrost + snow blanket coverage
@@ -2938,7 +2968,6 @@ WeatherField evalWeatherHeightOnly(vec2 wrappedWorld, DrySurface ds) {
   wf.solidSurfaceH = ds.dryGroundH + ds.gndMicro + ds.canopyH;
   wf.rippleHeight = 0.0;
   wf.iceMask = 0.0;
-  wf.iceCrack = 0.0;
   wf.iceFrost = 0.0;
   wf.wetFreeze = smoothstep(0.14, 0.62, uFrostSnow);
   wf.frostMask = 0.0;
@@ -2954,11 +2983,15 @@ WeatherField evalWeatherHeightOnly(vec2 wrappedWorld, DrySurface ds) {
     return wf;
   }
 
+  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
+    ? texture(uWeatherNoise, wrappedWorld)
+    : vec4(0.5);
+
   // 1. Rain Puddles: globally level water plane in terrain basins with physical grass emergence
   //    + progressive freezing from shallow edges inward as Frost & Snow increases
   if (uRainPuddles > 0.002) {
-    float basinA = fbm2(wrappedWorld + vec2(0.19, 0.73), 4.0, 3, uTile, uSeed + 3109u);
-    float basinB = fbm2(wrappedWorld + vec2(0.61, 0.29), 10.0, 2, uTile, uSeed + 3313u);
+    float basinA = wNoise.r;
+    float basinB = wNoise.g;
     float terrBlend = clamp(0.35 + uReliefAmt * 0.55, 0.35, 0.86);
     float basinH = mix(basinA, ds.terrR, terrBlend) * 0.84 + basinB * 0.16;
 
@@ -2993,19 +3026,20 @@ WeatherField evalWeatherHeightOnly(vec2 wrappedWorld, DrySurface ds) {
 
     if (uFrostSnow > 0.002 && wf.puddleMask > 0.005) {
       float shoreFreeze = 1.0 - smoothstep(0.0, 0.86, wf.waterDepth);
-      float freezeNoise = fbm2(wrappedWorld + vec2(0.29, 0.83), 7.0, 3, uTile, uSeed + 4673u);
+      float freezeNoise = mix(wNoise.b, wNoise.g, 0.52);
       float freezeField = shoreFreeze * 0.46 + freezeNoise * 0.36 + (1.0 - wf.puddleMask) * 0.18;
       float freezeThresh = mix(1.08, -0.14, smoothstep(0.05, 0.82, uFrostSnow));
       float iceCover = smoothstep(freezeThresh - 0.13, freezeThresh + 0.13, freezeField) * smoothstep(0.04, 0.24, uFrostSnow);
       iceCover = max(iceCover, smoothstep(0.68, 0.90, uFrostSnow));
       wf.iceMask = clamp(wf.puddleMask * iceCover, 0.0, 1.0);
+      wf.iceFrost = wNoise.a * wf.iceMask;
     }
   }
 
   // 2. Frost & Snow: Stage 1 hoarfrost rime on upper blade tips -> Stage 2 sculpted snow blanket
   if (uFrostSnow > 0.002) {
-    float drift = fbm2(wrappedWorld + vec2(0.43, 0.11), 5.0, 3, uTile, uSeed + 4127u);
-    float fineDrift = fbm2(wrappedWorld + vec2(0.11, 0.67), 16.0, 2, uTile, uSeed + 4339u);
+    float drift = wNoise.b;
+    float fineDrift = wNoise.a;
 
     float tipCue = smoothstep(0.14, 0.56, ds.canopyLum + (ds.terrR - 0.45) * 0.28 + (fineDrift - 0.5) * 0.24);
     float rime = tipCue * smoothstep(0.0, 0.46, uFrostSnow) * (0.68 + drift * 0.32);
@@ -3046,7 +3080,6 @@ vec4 evalRainRipples(vec2 worldUv) {
 
       vec2 center = cell + vec2(0.18 + hashToFloat(h0) * 0.64, 0.18 + hashToFloat(h1) * 0.64);
       vec2 delta = gp - center;
-      float d = length(delta);
       float ringRad = 0.22 + hashToFloat(h3) * 0.58;
       float lifeFade = 1.0;
       float phaseShift = 0.0;
@@ -3057,17 +3090,18 @@ vec4 evalRainRipples(vec2 worldUv) {
         lifeFade = smoothstep(0.0, 0.14, age) * (1.0 - smoothstep(0.62, 1.0, age));
         phaseShift = age * 12.5663706;
       }
-      if (d > 0.002 && d < ringRad && lifeFade > 0.005) {
-        float normD = d / ringRad;
-        float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD) * lifeFade;
-        float phase = (d - ringRad * 0.35) * 28.0 - phaseShift;
-        float slope = cos(phase) * env;
-        float disp = sin(phase) * env;
-        vec2 radDir = delta / d;
-        grad += radDir * slope;
-        crest += max(0.0, disp);
-        waveH += disp;
-      }
+      float d2 = dot(delta, delta);
+      if (d2 <= 0.000004 || d2 >= ringRad * ringRad || lifeFade <= 0.005) continue;
+      float d = sqrt(d2);
+      float normD = d / ringRad;
+      float env = sin(normD * 3.14159265) * (1.0 - normD) * smoothstep(0.04, 0.22, normD) * lifeFade;
+      float phase = (d - ringRad * 0.35) * 28.0 - phaseShift;
+      float slope = cos(phase) * env;
+      float disp = sin(phase) * env;
+      vec2 radDir = delta / d;
+      grad += radDir * slope;
+      crest += max(0.0, disp);
+      waveH += disp;
     }
   }
   return vec4(
@@ -3101,38 +3135,6 @@ vec3 evalDewBead(vec2 worldUv, float canopyMask) {
   float bead = 1.0 - smoothstep(rad * 0.55, rad, dist);
   vec2 domeGrad = (local / max(rad, 0.001)) * bead;
   return vec3(domeGrad, bead);
-}
-
-// Fast tile-seamless crystalline fracture veins in frozen puddle ice
-float evalIceCracks(vec2 worldUv) {
-  const float GRID = 7.0;
-  vec2 warp = vec2(
-    periodicGradNoise((worldUv + vec2(0.13, 0.47)) * 10.0, uTile ? 10 : 0, uSeed + 4789u),
-    periodicGradNoise((worldUv + vec2(0.67, 0.21)) * 10.0, uTile ? 10 : 0, uSeed + 4919u)
-  ) * 0.12;
-  vec2 gp = (worldUv + warp) * GRID;
-  vec2 baseCell = floor(gp);
-  float d1 = 8.0;
-  float d2 = 8.0;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      vec2 cell = baseCell + vec2(float(dx), float(dy));
-      vec2 wCell = uTile ? mod(cell, GRID) : abs(cell);
-      uint cid = uint(wCell.x) * 374761393u + uint(wCell.y) * 668265263u + (uSeed + 4813u) * 2246822519u;
-      vec2 pt = cell + vec2(
-        0.15 + hashToFloat(pcgHash(cid)) * 0.70,
-        0.15 + hashToFloat(pcgHash(cid + 29u)) * 0.70
-      );
-      float dist = length(gp - pt);
-      if (dist < d1) {
-        d2 = d1;
-        d1 = dist;
-      } else if (dist < d2) {
-        d2 = dist;
-      }
-    }
-  }
-  return 1.0 - smoothstep(0.0, 0.052, d2 - d1);
 }
 
 // Dynamic multi-scale micro-facet ice/snow crystal glitter (responds to sun angle & loops seamlessly during animation)
@@ -3195,15 +3197,6 @@ WeatherField evalWeatherFull(vec2 wrappedWorld, DrySurface ds) {
   WeatherField wf = evalWeatherHeightOnly(wrappedWorld, ds);
   if (uWetness <= 0.002 && uRainPuddles <= 0.002 && uDewDrops <= 0.002 && uFrostSnow <= 0.002) {
     return wf;
-  }
-
-  // Ice hairline stress cracks & cloudy internal frost on frozen puddles
-  if (wf.iceMask > 0.01) {
-    float iceCover = clamp(wf.iceMask / max(0.001, wf.puddleMask), 0.0, 1.0);
-    float crackRaw = uLod == 0 ? 0.0 : evalIceCracks(wrappedWorld);
-    float crackMask = smoothstep(0.22, 0.68, iceCover);
-    wf.iceCrack = crackRaw * crackMask * wf.iceMask;
-    wf.iceFrost = fbm2(wrappedWorld + vec2(0.53, 0.17), 14.0, 2, uTile, uSeed + 4999u) * wf.iceMask;
   }
 
   // Liquid raindrop ripples & gentle capillary breeze wavelets (zero when frozen)
@@ -3402,9 +3395,8 @@ vec3 applyWeatherToColor(vec3 col, vec2 sUv, bool isLowLod) {
     submerged *= (1.0 - meniscus * 0.28 * liquidFrac);
 
     vec2 reflUv = wrapWeatherUv(wrappedWorld + wf.rippleGrad * 0.024);
-    float cloudA = fbm2(reflUv + vec2(0.37, 0.19), 3.0, 3, uTile, uSeed + 503u);
-    float cloudB = fbm2(reflUv + vec2(0.71, 0.53), 6.0, 2, uTile, uSeed + 719u);
-    float skyCloud = clamp(cloudA * 0.68 + cloudB * 0.32, 0.0, 1.0);
+    vec4 wRefl = texture(uWeatherNoise, reflUv);
+    float skyCloud = clamp(mix(wRefl.b, wRefl.a, 0.32), 0.0, 1.0);
     float sunSlope = clamp(dot(wf.rippleGrad, sunN) * 0.85 + 0.32, 0.0, 1.0);
 
     vec3 skyZenith = vec3(0.24, 0.38, 0.52);
@@ -3435,7 +3427,6 @@ vec3 applyWeatherToColor(vec3 col, vec2 sUv, bool isLowLod) {
       vec3 iceBody = mix(submerged * vec3(0.72, 0.86, 0.98) + iceDeepTint * 0.28, iceMilky, clamp(iceOpacity * 0.72, 0.22, 0.80));
       vec3 iceCol = mix(iceBody, iceSkyRefl, clamp(0.26 + (1.0 - wf.iceFrost) * 0.26, 0.18, 0.52));
 
-      iceCol += vec3(0.84, 0.93, 1.0) * wf.iceCrack * 0.44 * clamp(uBrightness, 0.35, 1.25) * (1.0 - uMacroShade * 0.30);
       iceCol = mix(iceCol, vec3(0.86, 0.92, 0.97) * clamp(uBrightness, 0.38, 1.18), meniscus * 0.52 * wf.iceMask);
 
       vec3 iceSparkCol = mix(vec3(0.80, 0.93, 1.0), vec3(1.0, 0.98, 0.94), wf.sparkleHue);
@@ -3909,9 +3900,7 @@ ${GLSL_COMPOSITE_SEAM_HELPER}
 float evalHeightFromWeather(DrySurface ds, WeatherField wf, bool includeDetails) {
   float h = ds.dryGroundH + ds.gndMicro + ds.canopyH;
   if (uRainPuddles > 0.002) {
-    float waterH = wf.waterPlaneH
-      + (includeDetails ? wf.rippleHeight : 0.0)
-      - (includeDetails ? wf.iceCrack * 0.0035 * wf.iceMask : 0.0);
+    float waterH = wf.waterPlaneH + (includeDetails ? wf.rippleHeight : 0.0);
     h = mix(wf.solidSurfaceH, waterH, wf.puddleMask);
   }
   if (wf.frostMask > 0.005) {
@@ -3956,8 +3945,8 @@ vec3 evalNormalMap(vec2 uv, WeatherField wf, vec4 cardH) {
     if (wf.puddleMask > 0.005) {
       vec3 waterN = normalize(vec3(-wf.rippleGrad.x * 0.28, -wf.rippleGrad.y * 0.28, 1.0));
       vec3 iceN = normalize(vec3(
-        (wf.iceFrost - 0.5) * 0.08 - dx * wf.iceCrack * 0.45,
-        (wf.iceFrost - 0.5) * 0.08 - dy * wf.iceCrack * 0.45,
+        (wf.iceFrost - 0.5) * 0.06,
+        (wf.iceFrost - 0.5) * 0.06,
         1.0
       ));
       vec3 surfaceN = normalize(mix(waterN, iceN, wf.iceMask));
@@ -4014,7 +4003,7 @@ vec3 evalRoughnessMap(vec2 sUv, vec2 wrappedWorld, WeatherField wf) {
     }
     if (wf.puddleMask > 0.005) {
       float liquidR = mix(0.09, 0.03, smoothstep(0.04, 0.32, wf.puddleMask));
-      float iceR = clamp(0.10 + wf.iceFrost * 0.22 + wf.iceCrack * 0.34 - wf.frostSparkle * 0.05, 0.08, 0.56);
+      float iceR = clamp(0.10 + wf.iceFrost * 0.22 - wf.frostSparkle * 0.05, 0.08, 0.44);
       rough = mix(rough, mix(liquidR, iceR, wf.iceMask), wf.puddleMask);
     }
     if (wf.frostMask > 0.005) {
@@ -4245,6 +4234,7 @@ export class WebGLGrassEngine {
   private emptyVao: WebGLVertexArrayObject | null;
 
   private terrainProg: WebGLProgram;
+  private weatherNoiseProg: WebGLProgram | null = null;
   private groundProg: WebGLProgram;
   private grassProgHigh: WebGLProgram | null = null;
   private grassProgMax: WebGLProgram | null = null;
@@ -4257,6 +4247,7 @@ export class WebGLGrassEngine {
   private playbackProg: WebGLProgram | null = null;
 
   private terrainRT: RenderTarget | null = null;
+  private weatherNoiseRT: RenderTarget | null = null;
   private groundRT: RenderTarget | null = null;
   private grassRT: RenderTarget | null = null;
   private cloverRT: RenderTarget | null = null;
@@ -4275,6 +4266,9 @@ export class WebGLGrassEngine {
   private currentLod: DetailLevel = 'high';
   private currentFilterNearest = false;
   private hasTerrain = false;
+  private hasWeatherNoise = false;
+  private weatherNoiseSeed = -1;
+  private weatherNoiseTile = false;
   private hasGround = false;
   private hasGrass = false;
   private hasClover = false;
@@ -4376,6 +4370,15 @@ export class WebGLGrassEngine {
       this.hasTerrain = false;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+    }
+
+    if (!this.weatherNoiseRT) {
+      this.weatherNoiseRT = createRenderTarget(gl, 512, wrapMode, gl.LINEAR);
+      this.hasWeatherNoise = false;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, this.weatherNoiseRT.tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
     }
@@ -4551,6 +4554,35 @@ export class WebGLGrassEngine {
   }
 
   // -----------------------------------------------------------------------
+  // PASS 1B: Cached Weather Noise LUT (512×512, baked once per seed/tile)
+  // -----------------------------------------------------------------------
+  private ensureWeatherNoise(seed: number, tile: boolean): void {
+    const gl = this.gl;
+    if (!this.weatherNoiseRT) return;
+    if (this.hasWeatherNoise && this.weatherNoiseSeed === seed && this.weatherNoiseTile === tile) {
+      return;
+    }
+    if (!this.weatherNoiseProg) {
+      this.weatherNoiseProg = createProgram(gl, FULLSCREEN_VS, WEATHER_NOISE_FS);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.weatherNoiseRT.fbo);
+    gl.viewport(0, 0, this.weatherNoiseRT.size, this.weatherNoiseRT.size);
+    gl.disable(gl.BLEND);
+
+    gl.useProgram(this.weatherNoiseProg);
+    gl.uniform1ui(this.getLoc(this.weatherNoiseProg, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.getLoc(this.weatherNoiseProg, 'uTile'), tile ? 1 : 0);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    this.hasWeatherNoise = true;
+    this.weatherNoiseSeed = seed;
+    this.weatherNoiseTile = tile;
+  }
+
+  // -----------------------------------------------------------------------
   // PASS 2: Ground / Soil / Pebbles / Thatch / Hill-Shading
   // -----------------------------------------------------------------------
   private renderGroundPass(
@@ -4653,6 +4685,12 @@ export class WebGLGrassEngine {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
     gl.uniform1i(this.getLoc(this.cloverProg, 'uTerrain'), 0);
+
+    if (this.weatherNoiseRT) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.weatherNoiseRT.tex);
+      gl.uniform1i(this.getLoc(this.cloverProg, 'uWeatherNoise'), 1);
+    }
 
     gl.uniform4f(this.getLoc(this.cloverProg, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1i(this.getLoc(this.cloverProg, 'uLod'), lodToInt(detailLevel));
@@ -4822,6 +4860,12 @@ export class WebGLGrassEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
     gl.uniform1i(this.getLoc(prog, 'uTerrain'), 0);
 
+    if (this.weatherNoiseRT) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.weatherNoiseRT.tex);
+      gl.uniform1i(this.getLoc(prog, 'uWeatherNoise'), 1);
+    }
+
     gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1ui(this.getLoc(prog, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
@@ -4968,6 +5012,12 @@ export class WebGLGrassEngine {
       gl.uniform1i(this.getLoc(prog, 'uTerrain'), 3);
     }
 
+    if (this.weatherNoiseRT) {
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.weatherNoiseRT.tex);
+      gl.uniform1i(this.getLoc(prog, 'uWeatherNoise'), 4);
+    }
+
     // Shared compositor & weather uniforms
     gl.uniform1i(this.getLoc(prog, 'uLod'), lodToInt(detailLevel));
     gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
@@ -5047,6 +5097,8 @@ export class WebGLGrassEngine {
   ): void {
     if (this.disposed || this.gl.isContextLost() || !this.groundRT || !this.grassRT || !this.cloverRT) return;
     const gl = this.gl;
+
+    this.ensureWeatherNoise(seed, tile);
 
     const { sunLx, sunLy } = this.computeSunVectors(p);
     const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
@@ -5168,6 +5220,8 @@ export class WebGLGrassEngine {
       scope === 'clover' ||
       scope === 'all-lit' ||
       scope === 'grass';
+
+    this.ensureWeatherNoise(seed, tile);
 
     if (needTerrain) {
       this.renderTerrainPass(p, seed, tile, detailLevel);
@@ -6094,6 +6148,7 @@ export class WebGLGrassEngine {
     const prevWorkRes = this.currentWorkRes;
     const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
     this.ensureTargets(tileRes, tile, false);
+    this.ensureWeatherNoise(seed, tile);
     this.renderTerrainPass(p, seed, tile, detailLevel);
 
     const { slices } = this.computeSlices(p, detailLevel, pixelGridRes);
@@ -6250,6 +6305,8 @@ export class WebGLGrassEngine {
       this.bakedFrames = [];
       this.bakeFbo = null;
       this.terrainRT = null;
+      this.weatherNoiseRT = null;
+      this.hasWeatherNoise = false;
       this.groundRT = null;
       this.grassRT = null;
       this.cloverRT = null;
@@ -6264,15 +6321,19 @@ export class WebGLGrassEngine {
     }
 
     deleteRenderTarget(gl, this.terrainRT);
+    deleteRenderTarget(gl, this.weatherNoiseRT);
     deleteRenderTarget(gl, this.groundRT);
     deleteRenderTarget(gl, this.grassRT);
     deleteRenderTarget(gl, this.cloverRT);
     this.terrainRT = null;
+    this.weatherNoiseRT = null;
+    this.hasWeatherNoise = false;
     this.groundRT = null;
     this.grassRT = null;
     this.cloverRT = null;
 
     gl.deleteProgram(this.terrainProg);
+    if (this.weatherNoiseProg) gl.deleteProgram(this.weatherNoiseProg);
     gl.deleteProgram(this.groundProg);
     if (this.grassProgHigh) gl.deleteProgram(this.grassProgHigh);
     if (this.grassProgMax) gl.deleteProgram(this.grassProgMax);

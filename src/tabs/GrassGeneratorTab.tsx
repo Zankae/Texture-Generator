@@ -402,6 +402,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const animBakeCancelledRef = useRef<boolean>(false);
   const animBakeIdRef = useRef<number>(0);
   const animRefineTimerRef = useRef<number | null>(null);
+  const weatherGrassTimerRef = useRef<number | null>(null);
 
   const latestRef = useRef({
     params,
@@ -495,6 +496,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     if (animRefineTimerRef.current !== null) {
       window.clearTimeout(animRefineTimerRef.current);
       animRefineTimerRef.current = null;
+    }
+    if (weatherGrassTimerRef.current !== null) {
+      window.clearTimeout(weatherGrassTimerRef.current);
+      weatherGrassTimerRef.current = null;
     }
     pendingScopeRef.current = null;
   }, []);
@@ -646,14 +651,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     ) => {
       const engine = engineRef.current;
       if (!engine) return;
-      let scope = SLIDER_BY_KEY[key].scope;
-      // Wetness, puddle submergence & frost/snow dynamically damp static wind lean and animated grass/plant sway
-      if (
+      const scope = SLIDER_BY_KEY[key].scope;
+      const isWindDampingWeather =
         (key === 'wetness' || key === 'rainPuddles' || key === 'frostSnow') &&
-        (nextParams.windStrength > 0 || latestRef.current.animActive)
-      ) {
-        scope = 'grass';
-      }
+        (nextParams.windStrength > 0 || latestRef.current.animActive);
 
       // Ultra-fast (<2ms even at 4K!) single-layer GPU updates: run immediately!
       if (scope === 'composite' || scope === 'clover' || scope === 'ground') {
@@ -671,6 +672,34 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           tile: curTile,
           showProgressUi: false,
         });
+
+        // Two-stage live weather scrubbing: keep dragging 60-120 FPS via instant composite,
+        // then smoothly settle grass/plant wind-mobility damping 140ms after drag pauses!
+        if (isWindDampingWeather) {
+          if (weatherGrassTimerRef.current !== null) {
+            window.clearTimeout(weatherGrassTimerRef.current);
+          }
+          weatherGrassTimerRef.current = window.setTimeout(() => {
+            weatherGrassTimerRef.current = null;
+            const st = latestRef.current;
+            const eng = engineRef.current;
+            if (!eng) return;
+            const settleRes =
+              st.detailLevel === 'low'
+                ? eng.computeEffectivePixelGrid(st.resolution, st.params)
+                : eng.getCurrentWorkResolution() || Math.min(st.resolution, eng.getMaxResolution());
+            executeRender({
+              scope: 'grass',
+              detailLevel: st.detailLevel,
+              params: st.params,
+              resolution: st.resolution,
+              workResolution: settleRes,
+              seed: st.seed,
+              tile: st.tile,
+              showProgressUi: false,
+            });
+          }, 140);
+        }
         return;
       }
 
