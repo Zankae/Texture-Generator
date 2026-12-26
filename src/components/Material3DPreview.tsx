@@ -1525,20 +1525,39 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     if (!st || !maps) return;
     const { gl, textures } = st;
 
+    const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
     const minFilter = pixelated ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR;
     const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
 
+    const prepareSource = (source: HTMLCanvasElement): HTMLCanvasElement => {
+      if (source.width <= maxTex && source.height <= maxTex) return source;
+      const tmp = document.createElement('canvas');
+      tmp.width = Math.min(source.width, maxTex);
+      tmp.height = Math.min(source.height, maxTex);
+      const ctx = tmp.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.imageSmoothingEnabled = !pixelated;
+        ctx.drawImage(source, 0, 0, tmp.width, tmp.height);
+      }
+      return tmp;
+    };
+
     const upload = (tex: WebGLTexture, source: HTMLCanvasElement) => {
+      const safeSrc = prepareSource(source);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, safeSrc);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
       if (!pixelated) {
         gl.generateMipmap(gl.TEXTURE_2D);
+      }
+      if (safeSrc !== source) {
+        safeSrc.width = 0;
+        safeSrc.height = 0;
       }
     };
 
@@ -1573,16 +1592,30 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       return;
     }
 
+    const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
     const minFilter = pixelated ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR;
     const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
 
     const createUploadedTex = (source: HTMLCanvasElement): WebGLTexture => {
+      let safeSrc = source;
+      if (source.width > maxTex || source.height > maxTex) {
+        const tmp = document.createElement('canvas');
+        tmp.width = Math.min(source.width, maxTex);
+        tmp.height = Math.min(source.height, maxTex);
+        const ctx = tmp.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.imageSmoothingEnabled = !pixelated;
+          ctx.drawImage(source, 0, 0, tmp.width, tmp.height);
+        }
+        safeSrc = tmp;
+      }
+
       const tex = gl.createTexture();
       if (!tex) throw new Error('3D anim texture alloc failed');
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, safeSrc);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
@@ -1590,11 +1623,22 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       if (!pixelated) {
         gl.generateMipmap(gl.TEXTURE_2D);
       }
+      if (safeSrc !== source) {
+        safeSrc.width = 0;
+        safeSrc.height = 0;
+      }
+      if (gl.getError() === gl.OUT_OF_MEMORY) {
+        gl.deleteTexture(tex);
+        throw new Error('GPU VRAM exhausted uploading 3D animation textures');
+      }
       return tex;
     };
 
+    const uploaded: PbrTexSet[] = [];
     try {
-      const uploaded: PbrTexSet[] = [];
+      while (gl.getError() !== gl.NO_ERROR) {
+        // drain
+      }
       for (const frame of animFrames) {
         uploaded.push({
           albedo: createUploadedTex(frame.albedo),
@@ -1608,6 +1652,11 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       st.hasMaps = true;
       st.needsRedraw = true;
     } catch {
+      for (const set of uploaded) {
+        for (const t of Object.values(set)) {
+          if (!gl.isContextLost()) gl.deleteTexture(t);
+        }
+      }
       st.animFrameTextures = [];
     }
   }, [animFrames, tile, pixelated]);

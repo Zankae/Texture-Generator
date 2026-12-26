@@ -10,102 +10,60 @@ import {
   X,
 } from 'lucide-react';
 import {
-  DETAIL_LEVEL_BY_KEY,
+  ALL_RESOLUTIONS,
   formatResolutionLabel,
   PBR_MAP_CHANNEL_BY_ID,
   PBR_MAP_CHANNELS,
-  RESOLUTIONS_BY_LOD,
-  type DetailLevel,
+  TEXTURE_STYLE_BY_KEY,
   type PbrMapChannel,
   type TextureResolution,
+  type TextureStyle,
 } from '../engine/schema';
 import {
   ANIMATION_FPS_PRESETS,
   ANIMATION_FRAME_PRESETS,
   computeFlipbookGrid,
   computeSafeFlipbookLayout,
-  formatLodFolderName,
+  formatExportFolderName,
   type AnimationExportFormat,
   type AnimationExportOptions,
 } from '../utils/animationExport';
 
 export interface BatchExportTarget {
-  detailLevel: DetailLevel;
   resolution: TextureResolution;
 }
 
-const LOD_ORDER: DetailLevel[] = ['max', 'high', 'medium', 'low'];
+const DESCENDING_RESOLUTIONS: TextureResolution[] = [...ALL_RESOLUTIONS].reverse();
 
-function targetKey(lod: DetailLevel, res: TextureResolution): string {
-  return `${lod}:${res}`;
-}
-
-function parseTargetKey(k: string): BatchExportTarget {
-  const [lod, resStr] = k.split(':');
-  return {
-    detailLevel: lod as DetailLevel,
-    resolution: Number(resStr) as TextureResolution,
-  };
-}
-
-const QUICK_LOD_BUNDLES: { label: string; items: BatchExportTarget[] }[] = [
+const QUICK_RESOLUTION_BUNDLES: { label: string; items: TextureResolution[] }[] = [
   {
-    label: 'Game LOD (8K→128px)',
-    items: [
-      { detailLevel: 'max', resolution: 8192 },
-      { detailLevel: 'high', resolution: 4096 },
-      { detailLevel: 'medium', resolution: 2048 },
-      { detailLevel: 'low', resolution: 512 },
-      { detailLevel: 'low', resolution: 128 },
-    ],
+    label: 'Game Set (8K→64px)',
+    items: [8192, 4096, 2048, 1024, 512, 256, 64],
   },
   {
-    label: 'Anim LOD (1K→128px)',
-    items: [
-      { detailLevel: 'high', resolution: 1024 },
-      { detailLevel: 'medium', resolution: 1024 },
-      { detailLevel: 'low', resolution: 256 },
-      { detailLevel: 'low', resolution: 128 },
-    ],
+    label: 'HD Set (4K→256px)',
+    items: [4096, 2048, 1024, 512, 256],
   },
   {
-    label: '4K→64px Pack',
-    items: [
-      { detailLevel: 'max', resolution: 4096 },
-      { detailLevel: 'high', resolution: 2048 },
-      { detailLevel: 'medium', resolution: 1024 },
-      { detailLevel: 'low', resolution: 256 },
-      { detailLevel: 'low', resolution: 64 },
-    ],
+    label: 'Full Mips (4K→16px)',
+    items: [4096, 2048, 1024, 512, 256, 128, 64, 32, 16],
   },
   {
-    label: 'Pixel Mips',
-    items: [
-      { detailLevel: 'low', resolution: 512 },
-      { detailLevel: 'low', resolution: 256 },
-      { detailLevel: 'low', resolution: 128 },
-      { detailLevel: 'low', resolution: 64 },
-      { detailLevel: 'low', resolution: 32 },
-    ],
+    label: 'Low-Res (256→16px)',
+    items: [256, 128, 64, 32, 16],
   },
 ];
 
-const DEFAULT_SELECTION: BatchExportTarget[] = [
-  { detailLevel: 'max', resolution: 8192 },
-  { detailLevel: 'high', resolution: 4096 },
-  { detailLevel: 'medium', resolution: 2048 },
-  { detailLevel: 'low', resolution: 512 },
-  { detailLevel: 'low', resolution: 128 },
-];
+const DEFAULT_SELECTION: TextureResolution[] = [4096, 2048, 1024, 512, 256, 64];
 
 const ANIM_FORMAT_OPTIONS: { id: AnimationExportFormat; label: string; desc: string }[] = [
-  { id: 'sequence', label: 'Frames', desc: 'Numbered PNG sequence inside each LOD folder' },
-  { id: 'flipbook', label: 'Flipbook', desc: 'Single grid sprite sheet PNG per LOD' },
-  { id: 'both', label: 'Both', desc: 'Both PNG frame sequence and flipbook sheet per LOD' },
+  { id: 'sequence', label: 'Frames', desc: 'Numbered PNG sequence inside each resolution folder' },
+  { id: 'flipbook', label: 'Flipbook', desc: 'Single grid sprite sheet PNG per resolution' },
+  { id: 'both', label: 'Both', desc: 'Both PNG frame sequence and flipbook sheet per resolution' },
 ];
 
 interface DownloadMenuProps {
-  activeDetailLevel: DetailLevel;
+  activeStyle: TextureStyle;
   activeResolution: TextureResolution;
   activeMapChannel: PbrMapChannel;
   animFrameCount: number;
@@ -123,7 +81,7 @@ interface DownloadMenuProps {
 }
 
 export const DownloadMenu: React.FC<DownloadMenuProps> = ({
-  activeDetailLevel,
+  activeStyle,
   activeResolution,
   activeMapChannel,
   animFrameCount,
@@ -136,8 +94,8 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
   onCancelExport,
 }) => {
   const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(
-    () => new Set(DEFAULT_SELECTION.map((t) => targetKey(t.detailLevel, t.resolution)))
+  const [selected, setSelected] = useState<Set<TextureResolution>>(
+    () => new Set(DEFAULT_SELECTION)
   );
   const [selectedMaps, setSelectedMaps] = useState<Set<PbrMapChannel>>(
     () => new Set<PbrMapChannel>(['albedo'])
@@ -157,7 +115,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     setZipFps(animFps);
   }, [animFps]);
 
-  // If the user currently has live animation active when opening Export, default ZIP animation on if untouched
+  // If the user currently has live animation active when opening Export, default ZIP animation on
   const prevOpenRef = useRef(false);
   useEffect(() => {
     if (open && !prevOpenRef.current && animActive) {
@@ -184,12 +142,11 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     };
   }, [open]);
 
-  const toggleItem = (lod: DetailLevel, res: TextureResolution) => {
-    const k = targetKey(lod, res);
+  const toggleResolution = (res: TextureResolution) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(k)) next.delete(k);
-      else next.add(k);
+      if (next.has(res)) next.delete(res);
+      else next.add(res);
       return next;
     });
   };
@@ -215,40 +172,34 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     });
   };
 
-  const applyQuickBundle = (items: BatchExportTarget[]) => {
-    setSelected(new Set(items.map((t) => targetKey(t.detailLevel, t.resolution))));
+  const applyQuickBundle = (items: TextureResolution[]) => {
+    setSelected(new Set(items));
   };
 
-  const orderedTargets = (() => {
-    const targets = Array.from(selected).map(parseTargetKey);
-    const lodRank: Record<DetailLevel, number> = { max: 3, high: 2, medium: 1, low: 0 };
-    targets.sort((a, b) => {
-      if (b.resolution !== a.resolution) return b.resolution - a.resolution;
-      return lodRank[b.detailLevel] - lodRank[a.detailLevel];
-    });
-    return targets;
-  })();
+  const orderedTargets: BatchExportTarget[] = Array.from(selected)
+    .sort((a, b) => b - a)
+    .map((resolution) => ({ resolution }));
 
   const selectedCount = orderedTargets.length;
   const mapCount = selectedMaps.size;
-  const perLodFiles = !includeAnimation
+  const perTierFiles = !includeAnimation
     ? mapCount
     : zipAnimFormat === 'sequence'
       ? zipFrames * mapCount
       : zipAnimFormat === 'flipbook'
         ? mapCount
         : (zipFrames + 1) * mapCount;
-  const totalPngs = selectedCount * perLodFiles;
+  const totalPngs = selectedCount * perTierFiles;
   const allPbrSelected = mapCount === PBR_MAP_CHANNELS.length;
-  const activeLodInfo = DETAIL_LEVEL_BY_KEY[activeDetailLevel];
+  const activeStyleInfo = TEXTURE_STYLE_BY_KEY[activeStyle];
   const activeMapInfo = PBR_MAP_CHANNEL_BY_ID[activeMapChannel];
 
   const activeFlipbookLayout = computeSafeFlipbookLayout(activeResolution, zipFrames);
   const zipGrid = computeFlipbookGrid(zipFrames);
   const firstTarget = orderedTargets[0];
   const previewFolder = firstTarget
-    ? formatLodFolderName(0, firstTarget.detailLevel, firstTarget.resolution)
-    : 'LOD0_high_1K';
+    ? formatExportFolderName(0, activeStyle, firstTarget.resolution)
+    : `T0_${activeStyle}_1K`;
 
   const handleTriggerZip = () => {
     if (selectedCount === 0 || mapCount === 0 || isExporting) return;
@@ -290,7 +241,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
             ? 'border-[#66b858]/50 bg-[#66b858]/15 text-[#82d474]'
             : 'border-[#1f2b24] bg-[#131917] text-[#e3ebe5] hover:border-[#2d3e34] hover:bg-[#19221e]',
         ].join(' ')}
-        title="Download PNG, Flipbook Sprite Sheet, or Multi-LOD ZIP Pack"
+        title="Download PNG, Flipbook Sprite Sheet, or Multi-Resolution ZIP Pack"
         aria-label="Download options"
         aria-expanded={open}
         aria-haspopup="menu"
@@ -329,7 +280,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     Download Active PNG
                   </div>
                   <div className="truncate text-[11px] text-[#8a9b90]">
-                    {activeLodInfo.label} ·{' '}
+                    {activeStyleInfo.label} ·{' '}
                     <span className="font-mono tabular-nums text-[#a9c4b0]">
                       {formatResolutionLabel(activeResolution)}
                     </span>{' '}
@@ -378,18 +329,18 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
 
           <div className="border-t border-[#1f2b24]" />
 
-          {/* Option 3: Multi-LOD · PBR · Animation ZIP Pack Builder */}
+          {/* Option 3: Multi-Resolution · PBR · Animation ZIP Pack Builder */}
           <div className="flex flex-col p-2.5">
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <FolderArchive className="h-3.5 w-3.5 text-[#82d474]" />
                 <span className="text-xs font-semibold text-[#e3ebe5]">
-                  Multi-LOD ZIP Pack
+                  Multi-Resolution ZIP ({activeStyleInfo.label})
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="font-mono text-[10.5px] tabular-nums text-[#8a9b90]">
-                  {selectedCount} LOD · {totalPngs} PNG
+                  {selectedCount} Res · {totalPngs} PNG
                 </span>
                 {selectedCount > 0 && (
                   <button
@@ -508,7 +459,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                       </div>
                     )}
                     <div className="truncate text-[#6e8075]">
-                      + manifest.json · 1 folder per LOD
+                      + manifest.json · 1 folder per resolution
                     </div>
                   </div>
                 </div>
@@ -558,9 +509,9 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
               </div>
             </div>
 
-            {/* Quick Game LOD Presets */}
+            {/* Quick Resolution Presets */}
             <div className="mb-2 flex flex-wrap gap-1">
-              {QUICK_LOD_BUNDLES.map((b) => (
+              {QUICK_RESOLUTION_BUNDLES.map((b) => (
                 <button
                   key={b.label}
                   type="button"
@@ -572,52 +523,38 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
               ))}
             </div>
 
-            {/* Per-LOD Resolution Matrix */}
-            <div className="studio-scroll max-h-[28dvh] space-y-2 overflow-y-auto pr-0.5">
-              {LOD_ORDER.map((lod) => {
-                const info = DETAIL_LEVEL_BY_KEY[lod];
-                const resOptions = RESOLUTIONS_BY_LOD[lod];
+            {/* Unified 8K → 16px Resolution Matrix */}
+            <div className="rounded-lg border border-[#1d2822] bg-[#121815] p-2">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#dbe6de]">
+                  Resolutions (8K → 16px)
+                </span>
+                <span className="text-[10.5px] text-[#788a7f]">
+                  {activeStyleInfo.label} Style
+                </span>
+              </div>
 
-                return (
-                  <div
-                    key={lod}
-                    className="rounded-lg border border-[#1d2822] bg-[#121815] p-2"
-                  >
-                    <div className="mb-1.5 flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[11.5px] font-semibold text-[#dbe6de]">
-                          {info.label}
-                        </span>
-                        <span className="text-[10.5px] text-[#788a7f]">
-                          · {info.subtitle}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1">
-                      {resOptions.map((opt) => {
-                        const isChecked = selected.has(targetKey(lod, opt.value));
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() => toggleItem(lod, opt.value)}
-                            className={[
-                              'inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-1 font-mono text-[11px] font-medium tabular-nums transition',
-                              isChecked
-                                ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
-                                : 'border-[#202d25] bg-[#0d1110] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
-                            ].join(' ')}
-                          >
-                            {isChecked && <Check className="h-2.5 w-2.5 shrink-0" />}
-                            <span>{opt.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
+              <div className="flex flex-wrap gap-1">
+                {DESCENDING_RESOLUTIONS.map((res) => {
+                  const isChecked = selected.has(res);
+                  return (
+                    <button
+                      key={res}
+                      type="button"
+                      onClick={() => toggleResolution(res)}
+                      className={[
+                        'inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-1 font-mono text-[11px] font-medium tabular-nums transition',
+                        isChecked
+                          ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
+                          : 'border-[#202d25] bg-[#0d1110] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
+                      ].join(' ')}
+                    >
+                      {isChecked && <Check className="h-2.5 w-2.5 shrink-0" />}
+                      <span>{formatResolutionLabel(res)}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Download ZIP CTA */}
@@ -632,7 +569,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                 {selectedCount === 0
                   ? 'Select at least 1 resolution'
                   : includeAnimation
-                    ? `Download Animated ZIP (${totalPngs} PNGs · ${selectedCount} ${selectedCount === 1 ? 'LOD' : 'LODs'})`
+                    ? `Download Animated ZIP (${totalPngs} PNGs · ${selectedCount} ${selectedCount === 1 ? 'Res' : 'Sizes'})`
                     : mapCount > 1
                       ? `Download ZIP (${totalPngs} PNGs · ${mapCount} PBR Maps)`
                       : `Download ZIP (${totalPngs} ${totalPngs === 1 ? 'image' : 'images'})`}

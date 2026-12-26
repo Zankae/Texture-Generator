@@ -1,6 +1,6 @@
 import { formatTimeOfDay } from './timeOfDay';
 
-export type DetailLevel = 'low' | 'medium' | 'high' | 'max';
+export type TextureStyle = 'raw' | 'painterly' | 'stylized';
 
 export type PbrMapChannel = 'albedo' | 'normal' | 'height' | 'roughness' | 'ao';
 
@@ -58,50 +58,45 @@ export const PBR_MAP_CHANNEL_BY_ID: Record<PbrMapChannel, PbrMapChannelInfo> = {
   ao: PBR_MAP_CHANNELS[4],
 };
 
-export interface DetailLevelInfo {
-  value: DetailLevel;
+export interface TextureStyleInfo {
+  value: TextureStyle;
   label: string;
   shortLabel: string;
   subtitle: string;
 }
 
-export const DETAIL_LEVELS: DetailLevelInfo[] = [
-  { value: 'low', label: 'Low', shortLabel: 'Low', subtitle: 'Pixel Art' },
-  { value: 'medium', label: 'Medium', shortLabel: 'Med', subtitle: 'Painterly Oil' },
-  { value: 'high', label: 'High', shortLabel: 'High', subtitle: 'Detailed 3D' },
-  { value: 'max', label: 'Max', shortLabel: 'Max', subtitle: 'Ultra Botanical' },
+export const TEXTURE_STYLES: TextureStyleInfo[] = [
+  { value: 'raw', label: 'Raw', shortLabel: 'Raw', subtitle: 'Botanical Procedural' },
+  { value: 'painterly', label: 'Painterly', shortLabel: 'Painterly', subtitle: 'Oil Brushwork' },
+  { value: 'stylized', label: 'Stylized', shortLabel: 'Stylized', subtitle: 'Cartoon & Anime' },
 ];
 
-export const DETAIL_LEVEL_BY_KEY: Record<DetailLevel, DetailLevelInfo> = {
-  low: DETAIL_LEVELS[0],
-  medium: DETAIL_LEVELS[1],
-  high: DETAIL_LEVELS[2],
-  max: DETAIL_LEVELS[3],
+export const TEXTURE_STYLE_BY_KEY: Record<TextureStyle, TextureStyleInfo> = {
+  raw: TEXTURE_STYLES[0],
+  painterly: TEXTURE_STYLES[1],
+  stylized: TEXTURE_STYLES[2],
 };
 
-export function getNextDetailLevel(cur: DetailLevel): DetailLevel {
-  if (cur === 'low') return 'medium';
-  if (cur === 'medium') return 'high';
-  if (cur === 'high') return 'max';
-  return 'low';
+export function isValidTextureStyle(v: unknown): v is TextureStyle {
+  return v === 'raw' || v === 'painterly' || v === 'stylized';
 }
 
-export function isValidDetailLevel(v: unknown): v is DetailLevel {
-  return v === 'low' || v === 'medium' || v === 'high' || v === 'max';
+/**
+ * Migrate legacy saved workspaces/presets (low/medium/high/max detail levels)
+ * cleanly onto the unified TextureStyle model.
+ */
+export function migrateLegacyStyle(style: unknown, legacyDetailLevel?: unknown): TextureStyle {
+  if (isValidTextureStyle(style)) return style;
+  if (legacyDetailLevel === 'medium') return 'painterly';
+  return 'raw';
 }
 
 export type ParamKey =
-  // Pixel Art (Low LOD)
-  | 'pixelSize'
-  | 'pixelPaletteStyle'
-  | 'pixelPaletteColors'
-  | 'pixelHueRamp'
-  | 'pixelDitherPattern'
-  | 'pixelDitherAmount'
-  | 'pixelOutline'
-  | 'pixelClusterSimplify'
-  | 'pixelContrast'
-  // Painterly Oil (Medium LOD)
+  // Botanical Detail (Raw style)
+  | 'maxSubsurface'
+  | 'maxLeafVeins'
+  | 'maxGroundThatch'
+  // Painterly Oil (Painterly style)
   | 'oilBrushType'
   | 'oilPaintStyle'
   | 'oilBrushScale'
@@ -111,10 +106,15 @@ export type ParamKey =
   | 'oilImpasto'
   | 'oilToneSteps'
   | 'oilColorJitter'
-  // Botanical Realism (Max LOD)
-  | 'maxSubsurface'
-  | 'maxLeafVeins'
-  | 'maxGroundThatch'
+  // Stylized Art (Stylized style — cartoon / anime / illustration)
+  | 'stylizedLook'
+  | 'stylizedBands'
+  | 'stylizedBandSoftness'
+  | 'stylizedOutline'
+  | 'stylizedHueShift'
+  | 'stylizedSimplify'
+  | 'stylizedRimPop'
+  | 'stylizedChunkiness'
   // Ground & Terrain Height
   | 'largeTerrainRelief'
   | 'largeTerrainScale'
@@ -194,7 +194,7 @@ export type ParamKey =
 
 /**
  * Exact minimal GPU layer set invalidated when a parameter changes:
- * - 'composite': <0.5ms fullscreen shader only (color grading, cloud shade, weather/surface, pixel art & oil post)
+ * - 'composite': <0.5ms fullscreen shader only (color grading, cloud shade, weather/surface, painterly/stylized post)
  * - 'clover':    <1ms other-plants FBO (clovers, weeds & wildflowers) + composite only (zero grass/ground redraw!)
  * - 'ground':    ~1ms ground/soil FBO + composite only (zero grass/plants redraw!)
  * - 'grass':     GPU instanced grass FBO + composite (reuses cached terrain & ground!)
@@ -222,20 +222,21 @@ export interface SliderDef {
   fmt: (v: number) => string;
   /** Optional discrete option labels rendered as compact selector buttons instead of a range slider */
   options?: string[];
-  /** If defined, slider is shown only in these detail levels */
-  lods?: DetailLevel[];
+  /** If defined, slider is shown only in these texture styles */
+  styles?: TextureStyle[];
 }
 
 export interface SliderSection {
   id: string;
   title: string;
   defaultOpen: boolean;
-  /** If defined, section is shown only in these detail levels */
-  lods?: DetailLevel[];
+  /** If defined, section is shown only in these texture styles */
+  styles?: TextureStyle[];
   sliders: SliderDef[];
 }
 
 export type TextureResolution =
+  | 16
   | 32
   | 48
   | 64
@@ -259,49 +260,28 @@ export interface ResolutionOption {
 }
 
 export const ALL_RESOLUTIONS: TextureResolution[] = [
-  32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 3072, 4096, 8192,
+  16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 3072, 4096, 8192,
 ];
 
-export const RESOLUTIONS_BY_LOD: Record<DetailLevel, ResolutionOption[]> = {
-  low: [
-    { value: 32, label: '32px' },
-    { value: 48, label: '48px' },
-    { value: 64, label: '64px' },
-    { value: 96, label: '96px' },
-    { value: 128, label: '128px' },
-    { value: 192, label: '192px' },
-    { value: 256, label: '256px' },
-    { value: 384, label: '384px' },
-    { value: 512, label: '512px' },
-    { value: 1024, label: '1K' },
-    { value: 2048, label: '2K' },
-  ],
-  medium: [
-    { value: 1024, label: '1K' },
-    { value: 2048, label: '2K' },
-    { value: 3072, label: '3K' },
-    { value: 4096, label: '4K' },
-  ],
-  high: [
-    { value: 1024, label: '1K' },
-    { value: 2048, label: '2K' },
-    { value: 3072, label: '3K' },
-    { value: 4096, label: '4K' },
-  ],
-  max: [
-    { value: 2048, label: '2K' },
-    { value: 3072, label: '3K' },
-    { value: 4096, label: '4K' },
-    { value: 8192, label: '8K' },
-  ],
-};
+export const RESOLUTION_OPTIONS: ResolutionOption[] = [
+  { value: 16, label: '16px' },
+  { value: 32, label: '32px' },
+  { value: 48, label: '48px' },
+  { value: 64, label: '64px' },
+  { value: 96, label: '96px' },
+  { value: 128, label: '128px' },
+  { value: 192, label: '192px' },
+  { value: 256, label: '256px' },
+  { value: 384, label: '384px' },
+  { value: 512, label: '512px' },
+  { value: 1024, label: '1K' },
+  { value: 2048, label: '2K' },
+  { value: 3072, label: '3K' },
+  { value: 4096, label: '4K' },
+  { value: 8192, label: '8K' },
+];
 
-export const DEFAULT_RESOLUTION_BY_LOD: Record<DetailLevel, TextureResolution> = {
-  low: 128,
-  medium: 1024,
-  high: 1024,
-  max: 2048,
-};
+export const DEFAULT_RESOLUTION: TextureResolution = 1024;
 
 export function isValidResolution(v: unknown): v is TextureResolution {
   return ALL_RESOLUTIONS.includes(Number(v) as TextureResolution);
@@ -314,39 +294,20 @@ export function formatResolutionLabel(res: TextureResolution): string {
   return `${res}px`;
 }
 
-export function clampResolutionForLod(
-  res: number,
-  lod: DetailLevel
-): TextureResolution {
-  const options = RESOLUTIONS_BY_LOD[lod];
-  const exact = options.find((o) => o.value === res);
-  if (exact) return exact.value;
-  let best = options[0].value;
+export function clampResolution(res: number): TextureResolution {
+  const exact = ALL_RESOLUTIONS.find((r) => r === res);
+  if (exact !== undefined) return exact;
+  let best = ALL_RESOLUTIONS[0];
   let bestDist = Math.abs(best - res);
-  for (const o of options) {
-    const d = Math.abs(o.value - res);
+  for (const r of ALL_RESOLUTIONS) {
+    const d = Math.abs(r - res);
     if (d < bestDist) {
       bestDist = d;
-      best = o.value;
+      best = r;
     }
   }
   return best;
 }
-
-export const PIXEL_PALETTE_LABELS = [
-  'Natural',
-  '16-Bit RPG',
-  'Game Boy',
-  'PICO-8',
-  'Autumn',
-];
-
-export const PIXEL_DITHER_LABELS = [
-  'Off',
-  'Bayer 4×4',
-  'Bayer 2×2',
-  'Checker',
-];
 
 export const OIL_BRUSH_TYPE_LABELS = [
   'Flat Hog',
@@ -362,6 +323,14 @@ export const OIL_PAINT_STYLE_LABELS = [
   'Impressionist',
   'Ghibli',
   'Heavy Impasto',
+];
+
+export const STYLIZED_LOOK_LABELS = [
+  'Anime Meadow',
+  'Cel Cartoon',
+  'Ghibli Lush',
+  'Comic Ink',
+  'Pastel Art',
 ];
 
 export const WEED_VARIETY_LABELS = [
@@ -381,110 +350,48 @@ export const FLOWER_PALETTE_LABELS = [
 
 export const SLIDER_SECTIONS: SliderSection[] = [
   {
-    id: 'pixelArt',
-    title: 'Pixel Art',
-    defaultOpen: true,
-    lods: ['low'],
+    id: 'botanicalDetail',
+    title: 'Botanical Detail',
+    defaultOpen: false,
+    styles: ['raw'],
     sliders: [
       {
-        key: 'pixelSize',
-        label: 'Pixel Scale',
-        min: 1,
-        max: 8,
-        step: 1,
-        def: 1,
-        scope: 'all-lit',
-        fmt: (v) => `${v}×`,
-      },
-      {
-        key: 'pixelPaletteStyle',
-        label: 'Palette Style',
-        min: 0,
-        max: 4,
-        step: 1,
-        def: 1,
-        scope: 'composite',
-        options: PIXEL_PALETTE_LABELS,
-        fmt: (v) => PIXEL_PALETTE_LABELS[Math.round(v)] ?? 'Natural',
-      },
-      {
-        key: 'pixelPaletteColors',
-        label: 'Color Steps',
-        min: 3,
-        max: 24,
-        step: 1,
-        def: 8,
-        scope: 'composite',
-        fmt: (v) => `${v}`,
-      },
-      {
-        key: 'pixelHueRamp',
-        label: 'Hue-Shift Ramp',
+        key: 'maxSubsurface',
+        label: 'Backlit Glow',
         min: 0,
         max: 100,
         step: 1,
         def: 52,
-        scope: 'composite',
-        fmt: (v) => `${v}%`,
-      },
-      {
-        key: 'pixelDitherPattern',
-        label: 'Dither Pattern',
-        min: 0,
-        max: 3,
-        step: 1,
-        def: 1,
-        scope: 'composite',
-        options: PIXEL_DITHER_LABELS,
-        fmt: (v) => PIXEL_DITHER_LABELS[Math.round(v)] ?? 'Off',
-      },
-      {
-        key: 'pixelDitherAmount',
-        label: 'Dither Strength',
-        min: 0,
-        max: 100,
-        step: 1,
-        def: 36,
-        scope: 'composite',
-        fmt: (v) => `${v}%`,
-      },
-      {
-        key: 'pixelOutline',
-        label: 'Tuft Outline',
-        min: 0,
-        max: 100,
-        step: 1,
-        def: 35,
-        scope: 'composite',
-        fmt: (v) => `${v}%`,
-      },
-      {
-        key: 'pixelClusterSimplify',
-        label: 'Tuft Chunkiness',
-        min: 0,
-        max: 100,
-        step: 1,
-        def: 55,
         scope: 'grass',
         fmt: (v) => `${v}%`,
       },
       {
-        key: 'pixelContrast',
-        label: 'Pixel Contrast',
+        key: 'maxLeafVeins',
+        label: 'Leaf Veins & Rib',
         min: 0,
         max: 100,
         step: 1,
-        def: 45,
-        scope: 'composite',
+        def: 64,
+        scope: 'grass',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'maxGroundThatch',
+        label: 'Ground Thatch',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 50,
+        scope: 'ground',
         fmt: (v) => `${v}%`,
       },
     ],
   },
   {
     id: 'painterlyOil',
-    title: 'Painterly Oil',
+    title: 'Painterly',
     defaultOpen: true,
-    lods: ['medium'],
+    styles: ['painterly'],
     sliders: [
       {
         key: 'oilBrushType',
@@ -581,39 +488,90 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     ],
   },
   {
-    id: 'maxBotanical',
-    title: 'Botanical Realism',
+    id: 'stylizedArt',
+    title: 'Stylized',
     defaultOpen: true,
-    lods: ['max'],
+    styles: ['stylized'],
     sliders: [
       {
-        key: 'maxSubsurface',
-        label: 'Backlit Glow',
+        key: 'stylizedLook',
+        label: 'Art Direction',
+        min: 0,
+        max: 4,
+        step: 1,
+        def: 0,
+        scope: 'composite',
+        options: STYLIZED_LOOK_LABELS,
+        fmt: (v) => STYLIZED_LOOK_LABELS[Math.round(v)] ?? 'Anime Meadow',
+      },
+      {
+        key: 'stylizedBands',
+        label: 'Cel Tone Bands',
+        min: 2,
+        max: 10,
+        step: 1,
+        def: 5,
+        scope: 'composite',
+        fmt: (v) => `${v}`,
+      },
+      {
+        key: 'stylizedBandSoftness',
+        label: 'Shade Softness',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 22,
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'stylizedOutline',
+        label: 'Ink Outline',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 42,
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'stylizedHueShift',
+        label: 'Anime Color Ramp',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 62,
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'stylizedSimplify',
+        label: 'Clump Simplify',
         min: 0,
         max: 100,
         step: 1,
         def: 58,
-        scope: 'grass',
+        scope: 'composite',
         fmt: (v) => `${v}%`,
       },
       {
-        key: 'maxLeafVeins',
-        label: 'Leaf Veins & Rib',
-        min: 0,
-        max: 100,
-        step: 1,
-        def: 68,
-        scope: 'grass',
-        fmt: (v) => `${v}%`,
-      },
-      {
-        key: 'maxGroundThatch',
-        label: 'Ground Thatch',
+        key: 'stylizedRimPop',
+        label: 'Rim & Specular',
         min: 0,
         max: 100,
         step: 1,
         def: 55,
-        scope: 'ground',
+        scope: 'composite',
+        fmt: (v) => `${v}%`,
+      },
+      {
+        key: 'stylizedChunkiness',
+        label: 'Blade Boldness',
+        min: 0,
+        max: 100,
+        step: 1,
+        def: 52,
+        scope: 'grass',
         fmt: (v) => `${v}%`,
       },
     ],
@@ -627,7 +585,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'largeTerrainScale', label: 'Large Scale', min: 0.5, max: 3.0, step: 0.1, def: 1.5, scope: 'terrain', fmt: (v) => `${v.toFixed(1)}×` },
       { key: 'terrainRelief', label: 'Small Bumps', min: 0, max: 100, step: 1, def: 25, scope: 'terrain', fmt: (v) => `${v}%` },
       { key: 'terrainScale', label: 'Small Scale', min: 0.5, max: 3.0, step: 0.1, def: 1.2, scope: 'terrain', fmt: (v) => `${v.toFixed(1)}×` },
-      { key: 'terrainMicroBump', label: 'Micro Roughness', min: 0, max: 100, step: 1, def: 30, scope: 'terrain', lods: ['medium', 'high', 'max'], fmt: (v) => `${v}%` },
+      { key: 'terrainMicroBump', label: 'Micro Roughness', min: 0, max: 100, step: 1, def: 30, scope: 'terrain', fmt: (v) => `${v}%` },
       { key: 'terrainShadow', label: 'Terrain Shadows', min: 0, max: 100, step: 1, def: 55, scope: 'all-lit', fmt: (v) => `${v}%` },
       { key: 'heightGrassInfluence', label: 'Height → Grass', min: 0, max: 100, step: 1, def: 65, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'soilBrightness', label: 'Soil Brightness', min: 0, max: 100, step: 1, def: 26, scope: 'ground', fmt: (v) => `${v}%` },
@@ -642,7 +600,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     defaultOpen: true,
     sliders: [
       { key: 'density', label: 'Density', min: 20, max: 500, step: 5, def: 120, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'depthSlices', label: 'Depth Layers', min: 4, max: 16, step: 1, def: 10, scope: 'grass', lods: ['medium', 'high', 'max'], fmt: (v) => `${v}` },
+      { key: 'depthSlices', label: 'Depth Layers', min: 4, max: 16, step: 1, def: 10, scope: 'grass', fmt: (v) => `${v}` },
       { key: 'grassScale', label: 'Scale', min: 0.4, max: 2.2, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'tuftClustering', label: 'Tuft Clustering', min: 0, max: 100, step: 1, def: 65, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'tuftSpread', label: 'Tuft Spread', min: 0.4, max: 2.2, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
@@ -657,9 +615,9 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'bladeLength', label: 'Length', min: 0.3, max: 2.5, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'lengthVar', label: 'Length Variation', min: 0, max: 100, step: 1, def: 45, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'bladeWidth', label: 'Width', min: 0.4, max: 2.4, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
-      { key: 'tipTaper', label: 'Tip Taper', min: 0, max: 100, step: 1, def: 85, scope: 'grass', lods: ['medium', 'high', 'max'], fmt: (v) => `${v}%` },
+      { key: 'tipTaper', label: 'Tip Taper', min: 0, max: 100, step: 1, def: 85, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'bladeCurvature', label: 'Curvature', min: 0, max: 100, step: 1, def: 35, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'bladeSBend', label: 'S-Bend', min: 0, max: 100, step: 1, def: 12, scope: 'grass', lods: ['medium', 'high', 'max'], fmt: (v) => `${v}%` },
+      { key: 'bladeSBend', label: 'S-Bend', min: 0, max: 100, step: 1, def: 12, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'uprightness', label: 'Uprightness', min: 0, max: 100, step: 1, def: 74, scope: 'grass', fmt: (v) => `${v}%` },
     ],
   },

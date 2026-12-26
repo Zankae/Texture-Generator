@@ -12,7 +12,7 @@ interface ZoomableCanvasViewportProps {
 }
 
 const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 16;
+const MAX_ZOOM = 32;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;

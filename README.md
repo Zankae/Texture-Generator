@@ -1,4 +1,4 @@
-# Texture Generator (v12)
+# Texture Generator (v13)
 
 GPU-accelerated procedural texture generator Progressive Web App built for **PC Desktop**, **Tablet**, and **Phone**.
 

@@ -1,4 +1,4 @@
-import type { DetailLevel, GrassParams, TextureResolution } from '../engine/schema';
+import type { GrassParams, TextureResolution, TextureStyle } from '../engine/schema';
 import type { TextureTabId } from '../tabs/registry';
 
 export interface UserPreset<TParams = GrassParams> {
@@ -11,7 +11,9 @@ export interface UserPreset<TParams = GrassParams> {
   seed: number;
   tile: boolean;
   resolution: TextureResolution;
-  detailLevel?: DetailLevel;
+  style?: TextureStyle;
+  /** @deprecated Legacy field kept optional only for migrating older saved presets */
+  detailLevel?: string;
   createdAt: number;
 }
 

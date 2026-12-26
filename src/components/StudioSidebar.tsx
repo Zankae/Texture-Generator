@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -11,18 +11,18 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_PARAMS,
+  formatResolutionLabel,
   SLIDER_SECTIONS,
-  type DetailLevel,
   type GrassParams,
   type ParamKey,
+  type TextureResolution,
+  type TextureStyle,
 } from '../engine/schema';
 import { getTimeOfDayPhase } from '../engine/timeOfDay';
 import type { UserPreset } from '../presets/presetStore';
 import {
   ANIM_PLAYBACK_FPS_OPTIONS,
-  ANIM_PREVIEW_QUALITY_OPTIONS,
   formatFrameIndex,
-  type AnimPreviewQuality,
 } from '../utils/animationExport';
 import { PresetDropdown } from './PresetDropdown';
 
@@ -34,11 +34,10 @@ export interface SidebarAnimationControls {
   bakedReady: boolean;
   bakeStale: boolean;
   bakedResolution: number;
-  effectiveBakeRes: number;
+  workspaceResolution: TextureResolution;
   phase: number;
   frameCount: number;
   playbackFps: number;
-  previewQuality: AnimPreviewQuality;
   onTogglePlay: () => void;
   onBakeLoop: () => void;
   onCancelBake: () => void;
@@ -46,7 +45,6 @@ export interface SidebarAnimationControls {
   onStepFrame: (delta: number) => void;
   onChangeFrameCount: (count: number) => void;
   onChangePlaybackFps: (fps: number) => void;
-  onChangePreviewQuality: (quality: AnimPreviewQuality) => void;
   onResetPose: () => void;
 }
 
@@ -55,7 +53,7 @@ const SIDEBAR_FRAME_OPTIONS = [8, 12, 16, 24, 32] as const;
 interface StudioSidebarProps {
   open: boolean;
   onClose: () => void;
-  detailLevel: DetailLevel;
+  textureStyle: TextureStyle;
   params: GrassParams;
   presets: UserPreset<GrassParams>[];
   activePresetId: string | null;
@@ -75,7 +73,7 @@ interface StudioSidebarProps {
 export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   open,
   onClose,
-  detailLevel,
+  textureStyle,
   params,
   presets,
   activePresetId,
@@ -98,6 +96,15 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
     }, {})
   );
 
+  // Auto-open the dedicated style controls panel when user switches into Painterly or Stylized
+  useEffect(() => {
+    if (textureStyle === 'painterly') {
+      setOpenSections((prev) => (prev.painterlyOil ? prev : { ...prev, painterlyOil: true }));
+    } else if (textureStyle === 'stylized') {
+      setOpenSections((prev) => (prev.stylizedArt ? prev : { ...prev, stylizedArt: true }));
+    }
+  }, [textureStyle]);
+
   const toggleSection = (id: string) => {
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   };
@@ -105,7 +112,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   if (!open) return null;
 
   const visibleSections = SLIDER_SECTIONS.filter(
-    (sec) => !sec.lods || sec.lods.includes(detailLevel)
+    (sec) => !sec.styles || sec.styles.includes(textureStyle)
   );
 
   return (
@@ -168,7 +175,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
         {visibleSections.map((sec) => {
           const isOpen = !!openSections[sec.id];
           const visibleSliders = sec.sliders.filter(
-            (s) => !s.lods || s.lods.includes(detailLevel)
+            (s) => !s.styles || s.styles.includes(textureStyle)
           );
           if (visibleSliders.length === 0) return null;
 
@@ -212,7 +219,10 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                       </span>
                     ) : animationControls.bakedReady ? (
                       <span className="font-mono text-[10px] font-medium tabular-nums text-[#8a9b90]">
-                        Baked · {animationControls.bakedResolution}px
+                        Baked ·{' '}
+                        {formatResolutionLabel(
+                          animationControls.bakedResolution as TextureResolution
+                        )}
                       </span>
                     ) : animationControls.active ? (
                       <span className="font-mono text-[10px] font-medium text-[#8a9b90]">
@@ -376,34 +386,8 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         />
                       </div>
 
-                      {/* Preview Quality, Loop Frames & Locked Playback FPS */}
+                      {/* Loop Frames & Locked Playback FPS */}
                       <div className="mt-2.5 flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] text-[#8a9b90]">Preview Quality</span>
-                          <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
-                            {ANIM_PREVIEW_QUALITY_OPTIONS.map((opt) => {
-                              const active = animationControls.previewQuality === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={animationControls.baking}
-                                  title={opt.description}
-                                  onClick={() => animationControls.onChangePreviewQuality(opt.id)}
-                                  className={[
-                                    'cursor-pointer rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-40',
-                                    active
-                                      ? 'bg-[#66b858]/20 text-[#92e084]'
-                                      : 'text-[#8a9b90] hover:text-[#e3ebe5]',
-                                  ].join(' ')}
-                                >
-                                  {opt.shortLabel}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] text-[#8a9b90]">Loop Frames</span>
                           <div className="inline-flex items-center gap-0.5 rounded-[6px] border border-[#1f2b24] bg-[#0d1110] p-0.5">
@@ -454,11 +438,11 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                         </div>
 
                         <div className="pt-0.5 text-[10px] leading-snug text-[#6f8276]">
-                          Preview bakes at{' '}
+                          Bakes at active resolution (
                           <span className="font-mono tabular-nums text-[#8a9b90]">
-                            {animationControls.effectiveBakeRes}px
-                          </span>{' '}
-                          for smooth playback · Export always uses full resolution
+                            {formatResolutionLabel(animationControls.workspaceResolution)}
+                          </span>
+                          )
                         </div>
                       </div>
                     </div>

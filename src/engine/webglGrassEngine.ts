@@ -1,9 +1,9 @@
 import type {
-  DetailLevel,
   GrassParams,
   LayerDirtyScope,
   PbrMapChannel,
   TextureResolution,
+  TextureStyle,
   TileGridSize,
 } from './schema';
 
@@ -47,7 +47,7 @@ export interface PbrSnapshotSet {
 
 export interface IncrementalRenderOptions {
   scope: LayerDirtyScope | 'all';
-  detailLevel: DetailLevel;
+  style: TextureStyle;
   params: GrassParams;
   resolution: TextureResolution;
   /** Optional internal render resolution override (e.g. 1280 while scrubbing 4K/8K grass) */
@@ -63,11 +63,9 @@ export interface IncrementalRenderOptions {
 }
 
 export interface BakeAnimationOptions {
-  detailLevel: DetailLevel;
+  style: TextureStyle;
   params: GrassParams;
   resolution: TextureResolution;
-  /** Preview resolution for each baked VRAM frame (export always uses full workspace/LOD resolution). */
-  bakeResolution: number;
   frameCount: number;
   seed: number;
   tile: boolean;
@@ -78,11 +76,9 @@ export interface BakeAnimationOptions {
 }
 
 export interface BakePbrAnimationOptions {
-  detailLevel: DetailLevel;
+  style: TextureStyle;
   params: GrassParams;
   resolution: TextureResolution;
-  /** Target preview resolution per baked 5-map PBR frame (safely capped for 3D VRAM budget). */
-  bakeResolution: number;
   frameCount: number;
   seed: number;
   tile: boolean;
@@ -92,11 +88,10 @@ export interface BakePbrAnimationOptions {
   isCancelled?: () => boolean;
 }
 
-function lodToInt(lod: DetailLevel): number {
-  if (lod === 'low') return 0;
-  if (lod === 'medium') return 1;
-  if (lod === 'high') return 2;
-  return 3;
+function styleToInt(style: TextureStyle): number {
+  if (style === 'painterly') return 1;
+  if (style === 'stylized') return 2;
+  return 0;
 }
 
 function mapChannelToInt(ch?: PbrMapChannel): number {
@@ -500,7 +495,7 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 2: GROUND / SOIL / PEBBLES / THATCH / HILL-SHADING (All 4 LODs)
+// PASS 2: GROUND / SOIL / PEBBLES / THATCH / HILL-SHADING (Raw / Painterly / Stylized)
 // =========================================================================
 const GROUND_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -510,8 +505,7 @@ out vec4 outColor;
 
 uniform sampler2D uTerrain;
 uniform vec4 uUvRect;
-uniform int uLod;
-uniform float uPixelGridRes;
+uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform uint uSeed;
 uniform bool uTile;
 uniform float uSoilBri;
@@ -528,32 +522,30 @@ ${GLSL_NOISE_LIB}
 
 void main() {
   vec2 uv = uUvRect.xy + vUv * uUvRect.zw;
-  if (uLod == 0) {
-    uv = (floor(uv * uPixelGridRes) + 0.5) / uPixelGridRes;
-  }
 
-  float gritGrid = uLod == 0 ? max(16.0, uPixelGridRes) : (uLod == 1 ? 160.0 : (uLod == 3 ? 2048.0 : 1024.0));
+  float gritGrid = uStyle == 1 ? 160.0 : (uStyle == 2 ? 128.0 : 1440.0);
   vec2 gCoord = floor(uv * gritGrid);
   if (uTile) gCoord = mod(gCoord, gritGrid);
   float grain = randFrom(uint(gCoord.x), uint(gCoord.y), uSeed + 101u);
 
-  float pebbleGrid = uLod == 0 ? max(8.0, floor(uPixelGridRes * 0.5)) : (uLod == 1 ? 72.0 : (uLod == 3 ? 640.0 : 384.0));
+  float pebbleGrid = uStyle == 1 ? 72.0 : (uStyle == 2 ? 64.0 : 480.0);
   vec2 pCoord = floor(uv * pebbleGrid);
   if (uTile) pCoord = mod(pCoord, pebbleGrid);
   float pebble = randFrom(uint(pCoord.x), uint(pCoord.y), uSeed + 233u);
 
-  // Medium painterly smooths harsh sand speckles into lush oil wash patches
-  if (uLod == 1) {
-    float wash = fbm2(uv + vec2(0.11, 0.27), 10.0, 3, uTile, uSeed + 149u);
-    grain = mix(grain, wash, 0.72);
-    pebble = mix(pebble, fbm2(uv + vec2(0.41, 0.19), 18.0, 2, uTile, uSeed + 263u), 0.75);
+  // Painterly & Stylized smooth harsh sand speckles into organic wash patches
+  if (uStyle == 1 || uStyle == 2) {
+    float washFreq = uStyle == 2 ? 8.0 : 10.0;
+    float wash = fbm2(uv + vec2(0.11, 0.27), washFreq, 3, uTile, uSeed + 149u);
+    grain = mix(grain, wash, uStyle == 2 ? 0.84 : 0.72);
+    pebble = mix(pebble, fbm2(uv + vec2(0.41, 0.19), 16.0, 2, uTile, uSeed + 263u), 0.78);
   }
 
   float g2 = grain * grain;
   float gritPulse = 1.0;
   if (uSoilGrit > 0.01) {
-    if (uLod == 1) {
-      gritPulse = 0.86 + grain * 0.30;
+    if (uStyle == 1 || uStyle == 2) {
+      gritPulse = 0.84 + grain * 0.34;
     } else {
       if (grain > 0.962 || pebble > 0.985) gritPulse = 1.52;
       else if (grain < 0.06) gritPulse = 0.54;
@@ -597,9 +589,8 @@ void main() {
     col *= 1.0 + (gritPulse - 1.0) * uSoilGrit;
   }
 
-  // Max LOD: Multi-scale pebble relief, damp moss/humus pockets, and micro fallen thatch fibers
-  if (uLod == 3) {
-    // Organic humus clumps & subtle damp moss micro-patches
+  // Raw botanical ground: multi-scale pebble relief, damp moss/humus pockets, and micro fallen thatch fibers
+  if (uStyle == 0) {
     float humus = fbm2(uv + vec2(0.17, 0.83), 24.0, 3, uTile, uSeed + 1777u);
     col *= 0.84 + humus * 0.34;
     if (uSoilMoisture > 0.05) {
@@ -608,13 +599,12 @@ void main() {
       col = mix(col, vec3(24.0, 44.0, 14.0) * soilBri, mossMask * 0.55);
     }
 
-    // Fine directional fallen straw / dead grass thatch in understory (100% tile-seamless integer lattice)
     if (uMaxThatch > 0.01) {
       vec2 tCellA = floor(uv * vec2(180.0, 540.0));
       vec2 tCellB = floor(vec2((uv.x + uv.y) * 180.0, (uv.x - uv.y) * 480.0));
       if (uTile) {
         tCellA = mod(tCellA, vec2(180.0, 540.0));
-        tCellB = mod(tCellB, vec2(180.0, 480.0));
+        tCellB = mod(tCellB, vec2(180.0, 540.0));
       } else {
         tCellB = abs(tCellB);
       }
@@ -628,7 +618,6 @@ void main() {
       col = mix(col, thatchCol, strawMask * 0.72);
     }
 
-    // Subtle directional sun catch on coarser pebbles (tile-seamless)
     if (uSoilGrit > 0.05) {
       vec2 stonePos = fract(uv * 320.0) - 0.5;
       float stoneDist = length(stonePos);
@@ -653,11 +642,12 @@ void main() {
 
   col *= terrainMul;
 
-  // Painterly ground temperature shift (cool mossy shadow crevices, warm sunlit earth)
-  if (uLod == 1) {
-    float coolShadow = clamp(1.0 - terrainMul, 0.0, 0.6);
-    col.r -= coolShadow * 6.0;
-    col.b += coolShadow * 10.0;
+  // Painterly & Stylized ground temperature shift (cool emerald/teal shadow crevices, warm sunlit earth)
+  if (uStyle == 1 || uStyle == 2) {
+    float coolShadow = clamp(1.0 - terrainMul, 0.0, 0.65);
+    col.r -= coolShadow * (uStyle == 2 ? 7.0 : 6.0);
+    col.g += coolShadow * (uStyle == 2 ? 4.0 : 0.0);
+    col.b += coolShadow * (uStyle == 2 ? 13.0 : 10.0);
   }
 
   outColor = vec4(clamp(col / 255.0, vec3(2.0 / 255.0), vec3(1.0)), 1.0);
@@ -665,406 +655,13 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 3A: HIGH LOD DETAILED 3D GRASS BLADES (3-Segment Ribbons — 33 Verts/Inst)
-// Crisp three-segment curved blades with cast shadows and central midrib highlight.
-// =========================================================================
-const GRASS_HIGH_VS = /* glsl */ `#version 300 es
-precision highp float;
-precision highp int;
-
-uniform sampler2D uTerrain;
-uniform sampler2D uWeatherNoise;
-uniform vec4 uUvRect;
-uniform uint uSeed;
-uniform uint uInstanceOffset;
-uniform uint uSliceIndex;
-uniform bool uTile;
-uniform float uWrapMargin;
-
-uniform float uSliceZ;
-uniform float uTBase;
-uniform float uTMid;
-uniform float uTTip;
-uniform float uLenMul;
-uniform float uWMul;
-uniform float uShadowAlpha;
-uniform bool uIsUpperLayer;
-
-uniform float uTuftCells;
-uniform float uTuftProb;
-uniform float uTuftRadMax;
-uniform float uBareAmt;
-uniform float uSplay;
-uniform float uChaos;
-uniform float uWindStr;
-uniform float uWindRad;
-uniform float uFlowStr;
-uniform float uFlowFreq;
-uniform float uUpright;
-uniform float uLenBase;
-uniform float uLenVar;
-uniform float uWidthBase;
-uniform float uTipTaper;
-uniform float uCurvBase;
-uniform float uSBendBase;
-
-uniform float uColorVar;
-uniform float uDryProb;
-uniform float uEmProb;
-uniform float uTipSpecular;
-uniform vec3 uSunDir;
-uniform vec2 uSunShadowDir;
-uniform float uShadowScale;
-uniform float uTerrainShadow;
-uniform float uHeightCoupling;
-uniform bool uUseTerrain;
-
-uniform float uAnimPhase;
-uniform float uAnimActive;
-uniform float uAnimGust;
-uniform float uAnimFlutter;
-uniform float uAnimSwirl;
-uniform float uAnimWaveScale;
-uniform float uWetness;
-uniform float uRainPuddles;
-uniform float uFrostSnow;
-uniform float uReliefAmt;
-
-out vec4 vColor;
-out float vAcross;
-out float vIsShadow;
-
-${GLSL_NOISE_LIB}
-${GLSL_GRASS_SHARED}
-
-void main() {
-  vColor = vec4(0.0);
-  vAcross = 0.0;
-  vIsShadow = 0.0;
-
-  int vid = gl_VertexID;
-  bool isShadow = vid < 15;
-
-  if (isShadow && uShadowAlpha <= 0.005) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    vIsShadow = 1.0;
-    return;
-  }
-
-  uint wrapCount = uTile ? 9u : 1u;
-  uint rawInst = uint(gl_InstanceID);
-  uint bladeId = (rawInst / wrapCount) + uInstanceOffset;
-  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
-  vec2 wrapOffset = getWrapOffset(wrapIdx);
-
-  uint baseHash = pcgHash(bladeId * 1664525u + uSliceIndex * 1013904223u + uSeed * 747796405u);
-
-  uint h1 = pcgHash(baseHash + 1u);
-  uint h2 = pcgHash(baseHash + 2u);
-  uint h3 = pcgHash(baseHash + 3u);
-  uint h4 = pcgHash(baseHash + 4u);
-  uint h5 = pcgHash(baseHash + 5u);
-  uint h6 = pcgHash(baseHash + 6u);
-  uint h7 = pcgHash(baseHash + 7u);
-
-  float rTuft = hashToFloat(h1);
-  float rPosA = hashToFloat(h2);
-  float rPosB = hashToFloat(h3);
-  float rAngA = hashToFloat(h4);
-  float rAngB = hashToFloat(h5);
-
-  const float PI2 = 6.28318530718;
-  vec2 pos;
-  float azimuth;
-  float localScale;
-  float localTint;
-
-  if (rTuft < uTuftProb) {
-    float totalCells = uTuftCells * uTuftCells;
-    uint ti = uint(floor(rPosA * totalCells));
-    uint cellsU = uint(uTuftCells);
-    uint gx = ti % cellsU;
-    uint gy = ti / cellsU;
-    uint th0 = pcgHash(gx * 374761393u + gy * 668265263u + (uSeed + 307u) * 2246822519u);
-    uint th1 = pcgHash(th0 + 17u);
-    uint th2 = pcgHash(th0 + 31u);
-    uint th3 = pcgHash(th0 + 53u);
-
-    vec2 tuftCenter = (vec2(float(gx), float(gy)) + vec2(0.08 + hashToFloat(th0) * 0.84, 0.08 + hashToFloat(th1) * 0.84)) / uTuftCells;
-    float rAng = rAngA * PI2;
-    float rDist = sqrt(rPosB) * uTuftRadMax;
-    pos = tuftCenter + vec2(cos(rAng), sin(rAng)) * rDist;
-    if (uTile) {
-      pos = fract(pos);
-      if (pos.x >= 1.0) pos.x = 0.0;
-      if (pos.y >= 1.0) pos.y = 0.0;
-    }
-
-    azimuth = rAng * uSplay + rAngB * PI2 * (1.0 - uSplay) + (hashToFloat(h6) - 0.5) * 1.4 * uChaos;
-    localScale = 0.86 + hashToFloat(th2) * 0.28;
-    localTint = (hashToFloat(th3) - 0.5) * 0.55;
-  } else {
-    pos = vec2(rPosA, rPosB);
-    azimuth = rAngA * PI2;
-    localScale = 0.88 + rAngB * 0.24;
-    localTint = (hashToFloat(h6) - 0.5) * 0.45;
-  }
-
-  vec2 root = pos + wrapOffset;
-
-  // Early edge-wrap and quadrant cull
-  if (root.x + uWrapMargin < uUvRect.x || root.x - uWrapMargin > uUvRect.x + uUvRect.z ||
-      root.y + uWrapMargin < uUvRect.y || root.y - uWrapMargin > uUvRect.y + uUvRect.w) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-
-  vec4 tData = texture(uTerrain, pos);
-  if (uBareAmt > 0.001 && tData.a > 1.0 - uBareAmt * 0.86) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-
-  if (uFlowStr > 0.001) {
-    float fAng = fbm2(pos, uFlowFreq, 2, uTile, uSeed + 503u) * PI2 * 2.0;
-    float fDiff = atan(sin(fAng - azimuth), cos(fAng - azimuth));
-    azimuth += fDiff * uFlowStr;
-  }
-
-  float bladeTopH = mix(0.14, 0.54, clamp(uSliceZ * 0.78 + (localScale - 0.85) * 0.5, 0.0, 1.0));
-  vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
-    ? texture(uWeatherNoise, uTile ? fract(pos) : clamp(pos, 0.0, 1.0))
-    : vec4(0.5);
-  float windMobility = evalWeatherWindMobility(
-    wNoise,
-    tData.r,
-    uWetness,
-    uRainPuddles,
-    uFrostSnow,
-    uReliefAmt,
-    bladeTopH
-  );
-
-  vec4 windAnim = vec4(0.0);
-  if (uAnimActive > 0.5 && windMobility > 0.001) {
-    windAnim = evalPeriodicWindField(
-      pos,
-      uWindRad,
-      uAnimWaveScale,
-      uAnimPhase,
-      uTile,
-      localTint * 11.42,
-      hashToFloat(h6) * PI2
-    );
-    azimuth += (windAnim.y * uAnimSwirl * 0.42 + (windAnim.z * 0.22 + windAnim.w * 0.28) * uAnimFlutter) * windMobility;
-  }
-
-  float effWindRad = uWindRad + windAnim.y * uAnimSwirl * 0.55 * uAnimActive * windMobility;
-  float gustPull = (windAnim.x * 0.5 + 0.5) * uAnimGust * 0.62 * uAnimActive * windMobility;
-  float effWindStr = clamp(uWindStr * windMobility + gustPull, 0.0, 1.0);
-  if (effWindStr > 0.001) {
-    float diff = atan(sin(effWindRad - azimuth), cos(effWindRad - azimuth));
-    azimuth += diff * effWindStr * (1.0 - uChaos * 0.35);
-  }
-
-  float terrainShadeMul = 1.0;
-  float terrainHeightScale = 1.0;
-  float terrainTiltBoost = 0.0;
-  float terrainShMul = 1.0;
-
-  if (uUseTerrain && uHeightCoupling > 0.005) {
-    float h = tData.r;
-    float nx = tData.g * 2.0 - 1.0;
-    float ny = tData.b * 2.0 - 1.0;
-    float nz = sqrt(max(0.01, 1.0 - nx * nx - ny * ny));
-    float ndotl = nx * uSunDir.x + ny * uSunDir.y + nz * uSunDir.z;
-
-    float slopeLight = 1.0 + (ndotl - uSunDir.z) * 1.35 * uTerrainShadow * uHeightCoupling;
-    float creviceShade = 1.0 + (h - 0.5) * (0.68 * uTerrainShadow * uHeightCoupling * (1.25 - uSliceZ * 0.55));
-    terrainShadeMul = clamp(slopeLight * creviceShade, 0.32, 1.48);
-
-    float slopeMag = length(vec2(nx, ny));
-    if (slopeMag > 0.04) {
-      float slopeAng = atan(ny, nx);
-      float sDiff = atan(sin(slopeAng - azimuth), cos(slopeAng - azimuth));
-      azimuth += sDiff * min(0.65, slopeMag * 1.15 * uHeightCoupling);
-      terrainTiltBoost = slopeMag * 18.0 * uHeightCoupling;
-    }
-
-    terrainHeightScale = 1.0 + (h - 0.5) * 0.34 * uHeightCoupling;
-    terrainShMul = clamp(1.0 - (ndotl - uSunDir.z) * 0.65 * uHeightCoupling, 0.65, 1.55);
-  }
-
-  uint h8  = pcgHash(baseHash + 8u);
-  uint h9  = pcgHash(baseHash + 9u);
-  uint h10 = pcgHash(baseHash + 10u);
-  uint h11 = pcgHash(baseHash + 11u);
-  uint h12 = pcgHash(baseHash + 12u);
-  uint h13 = pcgHash(baseHash + 13u);
-  uint h14 = pcgHash(baseHash + 14u);
-  uint h15 = pcgHash(baseHash + 15u);
-
-  float uHigh = smoothstep(0.55, 1.0, uUpright);
-  float steepProb = mix(0.18 + uUpright * 0.45, 0.985, uHigh);
-  bool isSteep = hashToFloat(h7) < steepProb;
-  float steepMin = mix(7.0, 0.8, uHigh);
-  float steepSpan = mix(18.0 + (1.0 - uUpright) * 20.0, 4.2, uHigh);
-  float flatMin = mix(22.0, 3.0, uHigh);
-  float flatSpan = mix(56.0 - uUpright * 26.0, 8.5, uHigh);
-  float inclDeg = isSteep
-    ? (steepMin + hashToFloat(h8) * steepSpan)
-    : (flatMin + hashToFloat(h8) * flatSpan);
-  float animLeanDeg = ((windAnim.x * 0.5 + 0.5) * uAnimGust * 20.0 + (windAnim.z * 0.45 + windAnim.w * 0.55) * uAnimFlutter * 9.0) * uAnimActive * windMobility;
-  inclDeg = clamp(inclDeg + (uWindStr * windMobility) * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 0.8, 84.0);
-  float inclRad = inclDeg * 0.01745329252;
-
-  float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.3 * uLenVar) * uLenMul * localScale * terrainHeightScale;
-  float projLen = max(0.00045, len3D * sin(inclRad));
-  float tipHeightZ = len3D * cos(inclRad);
-  float halfW = uWidthBase * (0.68 + hashToFloat(h10) * 0.64) * uWMul;
-
-  float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 1.0) * (1.0 - uHigh * 0.55);
-  float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * (1.0 - uHigh * 0.45);
-  if (uAnimActive > 0.5 && windMobility > 0.001) {
-    curveAmt += (windAnim.x * uAnimGust * 0.30 + windAnim.w * uAnimFlutter * 0.22) * windMobility;
-    sBendAmt += (windAnim.w * uAnimFlutter * 0.24 + windAnim.y * uAnimSwirl * 0.14) * windMobility;
-  }
-
-  vec2 dir = vec2(cos(azimuth), sin(azimuth));
-  vec2 perp = vec2(-dir.y, dir.x);
-
-  float bend = projLen * curveAmt;
-  float wave = projLen * sBendAmt;
-
-  vec2 p0 = root;
-  vec2 p1 = root + dir * (projLen * 0.35) + perp * (bend * 0.24 + wave * 0.55);
-  vec2 p2 = root + dir * (projLen * 0.70) + perp * (bend * 0.62 - wave * 0.45);
-  vec2 p3 = root + dir * projLen + perp * (bend + wave * 0.15);
-
-  vec2 finalPos;
-
-  if (isShadow) {
-    float shLen = tipHeightZ * uShadowScale * terrainShMul;
-    vec2 s0 = p0 + uSunShadowDir * (shLen * 0.08);
-    vec2 s1 = p1 + uSunShadowDir * (shLen * 0.38);
-    vec2 s2 = p2 + uSunShadowDir * (shLen * 0.72);
-    vec2 s3 = p3 + uSunShadowDir * shLen;
-
-    float sw = halfW * 1.12;
-    vec2 sl0 = s0 + perp * sw;
-    vec2 sr0 = s0 - perp * sw;
-    vec2 sl1 = s1 + perp * (sw * 0.75);
-    vec2 sr1 = s1 - perp * (sw * 0.75);
-    vec2 sl2 = s2 + perp * (sw * 0.42);
-    vec2 sr2 = s2 - perp * (sw * 0.42);
-
-    if      (vid == 0)  { finalPos = sl0; vAcross =  1.0; }
-    else if (vid == 1)  { finalPos = sl1; vAcross =  1.0; }
-    else if (vid == 2)  { finalPos = sr1; vAcross = -1.0; }
-    else if (vid == 3)  { finalPos = sl0; vAcross =  1.0; }
-    else if (vid == 4)  { finalPos = sr1; vAcross = -1.0; }
-    else if (vid == 5)  { finalPos = sr0; vAcross = -1.0; }
-    else if (vid == 6)  { finalPos = sl1; vAcross =  1.0; }
-    else if (vid == 7)  { finalPos = sl2; vAcross =  1.0; }
-    else if (vid == 8)  { finalPos = sr2; vAcross = -1.0; }
-    else if (vid == 9)  { finalPos = sl1; vAcross =  1.0; }
-    else if (vid == 10) { finalPos = sr2; vAcross = -1.0; }
-    else if (vid == 11) { finalPos = sr1; vAcross = -1.0; }
-    else if (vid == 12) { finalPos = sl2; vAcross =  1.0; }
-    else if (vid == 13) { finalPos = s3;  vAcross =  0.0; }
-    else                { finalPos = sr2; vAcross = -1.0; }
-
-    vColor = vec4(5.0 / 255.0, 11.0 / 255.0, 3.0 / 255.0, uShadowAlpha);
-    vIsShadow = 1.0;
-  } else {
-    float vr = hashToFloat(h13);
-    int variant = vr < uDryProb ? 2 : (vr < uEmProb ? 1 : 0);
-    float warmth = localTint + (hashToFloat(h14) - 0.5) * 0.8;
-    float jit = (hashToFloat(h15) - 0.5) * 0.08;
-    bool tipSpec = uIsUpperLayer && (hashToFloat(pcgHash(baseHash + 16u)) < 0.35);
-
-    vec3 colBase = evalNeutralBladeColor(uTBase + jit * 0.5, warmth, variant, terrainShadeMul, false, uColorVar, uTipSpecular);
-    vec3 colMid  = evalNeutralBladeColor(uTMid  + jit, warmth, variant, terrainShadeMul, false, uColorVar, uTipSpecular);
-    vec3 colTip  = evalNeutralBladeColor(uTTip  + jit + (isSteep ? 0.03 : 0.0), warmth + 0.08, variant, terrainShadeMul, tipSpec, uColorVar, uTipSpecular);
-
-    float w0 = halfW;
-    float w1 = halfW * (0.78 - uTipTaper * 0.10);
-    float w2 = halfW * (0.56 - uTipTaper * 0.24);
-    float w3 = halfW * (1.0 - uTipTaper) * 0.42;
-
-    vec2 bl0 = p0 + perp * w0;
-    vec2 br0 = p0 - perp * w0;
-    vec2 bl1 = p1 + perp * w1;
-    vec2 br1 = p1 - perp * w1;
-    vec2 bl2 = p2 + perp * w2;
-    vec2 br2 = p2 - perp * w2;
-    vec2 bl3 = p3 + perp * w3;
-    vec2 br3 = p3 - perp * w3;
-
-    int bvid = vid - 15;
-    vec3 segCol;
-
-    if      (bvid == 0)  { finalPos = bl0; vAcross =  1.0; segCol = colBase; }
-    else if (bvid == 1)  { finalPos = bl1; vAcross =  1.0; segCol = colBase; }
-    else if (bvid == 2)  { finalPos = br1; vAcross = -1.0; segCol = colBase; }
-    else if (bvid == 3)  { finalPos = bl0; vAcross =  1.0; segCol = colBase; }
-    else if (bvid == 4)  { finalPos = br1; vAcross = -1.0; segCol = colBase; }
-    else if (bvid == 5)  { finalPos = br0; vAcross = -1.0; segCol = colBase; }
-    else if (bvid == 6)  { finalPos = bl1; vAcross =  1.0; segCol = colMid; }
-    else if (bvid == 7)  { finalPos = bl2; vAcross =  1.0; segCol = colMid; }
-    else if (bvid == 8)  { finalPos = br2; vAcross = -1.0; segCol = colMid; }
-    else if (bvid == 9)  { finalPos = bl1; vAcross =  1.0; segCol = colMid; }
-    else if (bvid == 10) { finalPos = br2; vAcross = -1.0; segCol = colMid; }
-    else if (bvid == 11) { finalPos = br1; vAcross = -1.0; segCol = colMid; }
-    else if (bvid == 12) { finalPos = bl2; vAcross =  1.0; segCol = colTip; }
-    else if (bvid == 13) { finalPos = bl3; vAcross =  0.3; segCol = colTip; }
-    else if (bvid == 14) { finalPos = br3; vAcross = -0.3; segCol = colTip; }
-    else if (bvid == 15) { finalPos = bl2; vAcross =  1.0; segCol = colTip; }
-    else if (bvid == 16) { finalPos = br3; vAcross = -0.3; segCol = colTip; }
-    else                 { finalPos = br2; vAcross = -1.0; segCol = colTip; }
-
-    vColor = vec4(segCol, 1.0);
-    vIsShadow = 0.0;
-  }
-
-  vec2 subPos = (finalPos - uUvRect.xy) / uUvRect.zw;
-  gl_Position = vec4(subPos * 2.0 - 1.0, 0.0, 1.0);
-}
-`;
-
-const GRASS_HIGH_FS = /* glsl */ `#version 300 es
-precision highp float;
-precision highp int;
-in vec4 vColor;
-in float vAcross;
-in float vIsShadow;
-out vec4 outColor;
-
-void main() {
-  float a = vColor.a;
-  float fw = min(0.45, fwidth(vAcross));
-  if (vIsShadow > 0.5) {
-    float edge = 1.0 - smoothstep(0.55, 1.05, abs(vAcross));
-    a *= mix(0.65, 1.0, edge);
-    outColor = vec4(vColor.rgb * a, a);
-  } else {
-    float aa = 1.0 - smoothstep(1.0 - fw * 0.75, 1.0 + fw * 0.25, abs(vAcross));
-    float midrib = 1.0 + (1.0 - abs(vAcross)) * 0.045;
-    float finalA = a * aa;
-    if (finalA < 0.01) discard;
-    outColor = vec4(clamp(vColor.rgb * midrib, 0.0, 1.0) * finalA, finalA);
-  }
-}
-`;
-
-// =========================================================================
-// PASS 3B: MAX LOD ULTRA-BOTANICAL 6-SEGMENT GRASS (69 Verts/Instance)
+// PASS 3A: UNIFIED RAW BOTANICAL 6-SEGMENT GRASS (69 Verts/Instance)
 // • 6 smooth cubic-arch segments + organic ribbon twist & V-fold cross-section
 // • 6-segment tapered penumbra shadow
 // • Continuous root-to-tip botanical color gradient + sheath darkening + dry micro-tips
 // • Longitudinal leaf veins, raised central midrib, backlit SSS & cuticle/dew sheen
 // =========================================================================
-const GRASS_MAX_VS = /* glsl */ `#version 300 es
+const GRASS_RAW_VS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
@@ -1477,7 +1074,7 @@ void main() {
 }
 `;
 
-const GRASS_MAX_FS = /* glsl */ `#version 300 es
+const GRASS_RAW_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
@@ -1571,23 +1168,23 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 3C: LOW (PIXEL ART) & MEDIUM (PAINTERLY OIL) 2-SEGMENT GRASS (21 Verts)
-// Fast, expressive, stylistically distinct while anchored to the exact same
-// tuft grid, terrain heightmap, wind flow, and base colors!
+// PASS 3B: PAINTERLY OIL & STYLIZED CARTOON/ANIME GRASS (2-Segment, 21 Verts)
+// Anchored to the exact same tuft grid, terrain heightmap, wind flow & base colors!
+// uStyle == 1: Painterly Oil (5 studio brushes + pigment mix)
+// uStyle == 2: Stylized Art (bold anime/cartoon tapered ribbons & cel tufts)
 // =========================================================================
-const GRASS_STYLIZED_VS = /* glsl */ `#version 300 es
+const GRASS_ART_VS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
-uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil
-uniform float uPixelGridRes;
-uniform float uPixelCluster;
+uniform int uStyle; // 1 = Painterly Oil, 2 = Stylized Cartoon/Anime
 uniform float uOilBrushScale;
 uniform int uOilBrushType;
 uniform float uOilColorJitter;
+uniform float uStylizedChunkiness;
 
 uniform uint uSeed;
 uniform uint uInstanceOffset;
@@ -1649,6 +1246,7 @@ out float vAcross;
 out float vAlong;
 out float vIsShadow;
 out float vBladeRand;
+out float vCrossLight;
 
 ${GLSL_NOISE_LIB}
 ${GLSL_GRASS_SHARED}
@@ -1659,6 +1257,7 @@ void main() {
   vAlong = 0.0;
   vIsShadow = 0.0;
   vBladeRand = 0.0;
+  vCrossLight = 0.0;
 
   // 9 shadow verts (1 quad + 1 tip tri) + 12 blade verts (2 quads) = 21 verts
   int vid = gl_VertexID;
@@ -1698,9 +1297,13 @@ void main() {
   float localScale;
   float localTint;
 
-  // In Low Pixel Art, stronger cluster cohesion creates readable iconic pixel-art tufts
-  float effectiveTuftProb = uLod == 0 ? mix(uTuftProb, min(1.0, uTuftProb + 0.25), uPixelCluster) : uTuftProb;
-  float effectiveRadMax = uLod == 0 ? uTuftRadMax * (1.0 - uPixelCluster * 0.42) : uTuftRadMax;
+  // Stylized art gathers blades gently into cohesive iconic anime/cartoon grass tufts
+  float effectiveTuftProb = uStyle == 2
+    ? mix(uTuftProb, min(1.0, uTuftProb + 0.22), uStylizedChunkiness)
+    : uTuftProb;
+  float effectiveRadMax = uStyle == 2
+    ? uTuftRadMax * (1.0 - uStylizedChunkiness * 0.28)
+    : uTuftRadMax;
 
   if (rTuft < effectiveTuftProb) {
     float totalCells = uTuftCells * uTuftCells;
@@ -1731,11 +1334,6 @@ void main() {
     azimuth = rAngA * PI2;
     localScale = 0.88 + rAngB * 0.24;
     localTint = (hashToFloat(h6) - 0.5) * 0.45;
-  }
-
-  // Snap roots to pixel centers in Low mode for clean non-shimmering pixel placement
-  if (uLod == 0) {
-    pos = (floor(pos * uPixelGridRes) + 0.5) / uPixelGridRes;
   }
 
   vec2 root = pos + wrapOffset;
@@ -1825,6 +1423,7 @@ void main() {
   uint h9  = pcgHash(baseHash + 9u);
   uint h10 = pcgHash(baseHash + 10u);
   uint h11 = pcgHash(baseHash + 11u);
+  uint h12 = pcgHash(baseHash + 12u);
   uint h13 = pcgHash(baseHash + 13u);
   uint h14 = pcgHash(baseHash + 14u);
   uint h15 = pcgHash(baseHash + 15u);
@@ -1843,65 +1442,64 @@ void main() {
   inclDeg = clamp(inclDeg + (uWindStr * windMobility) * (24.0 * (1.0 - uHigh * 0.45)) + animLeanDeg * (1.0 - uHigh * 0.35) + terrainTiltBoost * (1.0 - uHigh * 0.5), 1.0, 84.0);
   float inclRad = inclDeg * 0.01745329252;
 
-  float pxUnit = 1.0 / max(16.0, uPixelGridRes);
   float len3D = uLenBase * (1.0 + (hashToFloat(h9) - 0.5) * 1.2 * uLenVar) * uLenMul * localScale * terrainHeightScale;
   float projLen = max(0.0006, len3D * sin(inclRad));
   float tipHeightZ = len3D * cos(inclRad);
   float halfW = uWidthBase * (0.72 + hashToFloat(h10) * 0.58) * uWMul;
 
-  if (uLod == 1) {
-    // Medium Painterly Oil: expressive oil brushwork scaling smoothly up to bold 4.5x impasto strokes
+  if (uStyle == 1) {
+    // Painterly Oil: expressive oil brushwork scaling smoothly up to bold 4.5x impasto strokes
     projLen *= 1.08 * (0.76 + 0.24 * uOilBrushScale);
     halfW *= 2.08 * uOilBrushScale;
 
     if (uOilBrushType == 1) {
-      // Round Dab: plump, shorter impressionist dabs
       projLen *= 0.84;
       halfW *= 1.32;
     } else if (uOilBrushType == 2) {
-      // Palette Knife: broad chiseled angular slabs
       projLen *= 1.06;
       halfW *= 1.44;
     } else if (uOilBrushType == 3) {
-      // Fan Brush: longer sweeping splayed tufts
       projLen *= 1.18;
       halfW *= 1.26;
     } else if (uOilBrushType == 4) {
-      // Gouache: crisp graphic strokes
       projLen *= 1.02;
       halfW *= 1.05;
     }
   } else {
-    // Low Pixel Art: guarantee blades stay visibly chunky & crisp relative to pixel grid!
-    float chunkScale = 1.0 + uPixelCluster * 0.85;
-    projLen = max(pxUnit * (1.6 + uPixelCluster * 1.3), projLen * (1.05 + uPixelCluster * 0.35));
-    halfW = max(pxUnit * (0.58 + uPixelCluster * 0.34), halfW * 1.55 * chunkScale);
+    // Stylized Cartoon / Anime: bold, clean, sweeping graphic grass ribbons
+    float bold = uStylizedChunkiness;
+    projLen *= 1.08 + bold * 0.26;
+    halfW *= 1.42 + bold * 1.15;
   }
 
-  float brushCurveMul = (uLod == 1 && uOilBrushType == 2) ? 0.35 : 1.0;
+  float brushCurveMul = (uStyle == 1 && uOilBrushType == 2) ? 0.35 : (uStyle == 2 ? 1.18 : 1.0);
   float curveAmt = (hashToFloat(h11) - 0.5) * 2.0 * uCurvBase * (isSteep ? 0.45 : 0.95) * (1.0 - uHigh * 0.55) * brushCurveMul;
+  float sBendAmt = (hashToFloat(h12) - 0.5) * 2.0 * uSBendBase * (1.0 - uHigh * 0.45) * brushCurveMul;
   if (uAnimActive > 0.5 && windMobility > 0.001) {
     curveAmt += (windAnim.x * uAnimGust * 0.28 + windAnim.w * uAnimFlutter * 0.20) * brushCurveMul * windMobility;
+    sBendAmt += (windAnim.w * uAnimFlutter * 0.20 + windAnim.y * uAnimSwirl * 0.12) * brushCurveMul * windMobility;
   }
   vec2 dir = vec2(cos(azimuth), sin(azimuth));
   vec2 perp = vec2(-dir.y, dir.x);
+  vCrossLight = dot(perp, normalize(uSunDir.xy + vec2(0.0001)));
+
   float bend = projLen * curveAmt;
+  float wave = projLen * sBendAmt;
 
   vec2 p0 = root;
-  vec2 p1 = root + dir * (projLen * 0.52) + perp * (bend * 0.42);
-  vec2 p2 = root + dir * projLen + perp * bend;
+  vec2 p1 = root + dir * (projLen * 0.52) + perp * (bend * 0.42 + wave * 0.52);
+  vec2 p2 = root + dir * projLen + perp * (bend - wave * 0.22);
 
   vec2 finalPos;
   vBladeRand = hashToFloat(h15);
 
   if (isShadow) {
     float shLen = tipHeightZ * uShadowScale * terrainShMul;
-    if (uLod == 0) shLen = max(pxUnit * 1.1, shLen);
     vec2 s0 = p0 + uSunShadowDir * (shLen * 0.12);
     vec2 s1 = p1 + uSunShadowDir * (shLen * 0.55);
     vec2 s2 = p2 + uSunShadowDir * shLen;
 
-    float sw = halfW * (uLod == 1 ? 1.14 : 1.02);
+    float sw = halfW * (uStyle == 1 ? 1.14 : 1.06);
     vec2 sl0 = s0 + perp * sw;
     vec2 sr0 = s0 - perp * sw;
     vec2 sl1 = s1 + perp * (sw * 0.62);
@@ -1917,10 +1515,10 @@ void main() {
     else if (vid == 7) { finalPos = s2;  vAcross =  0.0; vAlong = 1.0; }
     else               { finalPos = sr1; vAcross = -1.0; vAlong = 0.5; }
 
-    // Painterly oil shadows carry a rich cool teal-forest shadow temperature
-    vec3 shCol = uLod == 1
+    // Painterly & Stylized shadows use rich cool teal-emerald shadow temperatures (never muddy black)
+    vec3 shCol = uStyle == 1
       ? vec3(7.0 / 255.0, 18.0 / 255.0, 15.0 / 255.0)
-      : vec3(5.0 / 255.0, 12.0 / 255.0, 6.0 / 255.0);
+      : vec3(6.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0);
     vColor = vec4(shCol, uShadowAlpha);
     vIsShadow = 1.0;
   } else {
@@ -1934,8 +1532,8 @@ void main() {
     vec3 colMid  = evalNeutralBladeColor(uTMid  + jit, warmth, variant, terrainShadeMul, false, uColorVar, uTipSpecular);
     vec3 colTip  = evalNeutralBladeColor(uTTip  + jit + (isSteep ? 0.03 : 0.0), warmth + 0.10, variant, terrainShadeMul, tipSpec, uColorVar, uTipSpecular);
 
-    // Painterly oil: cool-shadow / warm-sunlit chroma split + hand-mixed pigment variation per stroke
-    if (uLod == 1) {
+    if (uStyle == 1) {
+      // Painterly oil: cool-shadow / warm-sunlit chroma split + hand-mixed pigment variation per stroke
       colBase *= vec3(0.90, 1.02, 1.14);
       colTip  *= vec3(1.07, 1.03, 0.90);
 
@@ -1947,39 +1545,44 @@ void main() {
         colMid  = clamp(colMid  * (1.0 + vShift) + pigmentBias, 0.0, 1.0);
         colTip  = clamp(colTip  * (1.0 + vShift * 0.8) + pigmentBias * 1.15, 0.0, 1.0);
       }
+    } else {
+      // Stylized anime/cartoon: clean luminous emerald-teal shadow base → bright sunny warm-lime tip
+      colBase *= vec3(0.84, 1.04, 1.22);
+      colMid  *= vec3(0.96, 1.08, 0.96);
+      colTip  *= vec3(1.12, 1.08, 0.84);
     }
 
     float w0 = halfW;
-    float w1 = halfW * (uLod == 0 ? 0.72 : (0.76 - uTipTaper * 0.14));
-    float w2 = halfW * (uLod == 0 ? 0.22 : (1.0 - uTipTaper) * 0.45);
+    float w1 = halfW * (0.78 - uTipTaper * 0.16);
+    float w2 = halfW * (1.0 - uTipTaper) * 0.36;
 
-    if (uLod == 1) {
+    if (uStyle == 1) {
       if (uOilBrushType == 0) {
-        // Flat Hog: broad loaded brush, moderate square painterly tip
         w0 = halfW * 1.10;
         w1 = halfW * (0.98 - uTipTaper * 0.10);
         w2 = halfW * mix(0.84, 0.42, uTipTaper);
       } else if (uOilBrushType == 1) {
-        // Round Dab: full rounded oval belly
         w0 = halfW * 0.72;
         w1 = halfW * 1.25;
         w2 = halfW * 0.70;
       } else if (uOilBrushType == 2) {
-        // Palette Knife: bold chiseled slab width
         w0 = halfW * 1.25;
         w1 = halfW * 1.15;
         w2 = halfW * mix(0.95, 0.58, uTipTaper);
       } else if (uOilBrushType == 3) {
-        // Fan Brush: flares outward into splayed feathery bristles
         w0 = halfW * 0.58;
         w1 = halfW * 1.08;
         w2 = halfW * 1.48;
       } else {
-        // Gouache: crisp clean graphic blade
         w0 = halfW * 1.04;
         w1 = halfW * (0.90 - uTipTaper * 0.12);
         w2 = halfW * mix(0.65, 0.24, uTipTaper);
       }
+    } else {
+      // Stylized anime blade: fuller sculpted base & crisp pointed sword-leaf tip
+      w0 = halfW * 1.06;
+      w1 = halfW * (0.82 - uTipTaper * 0.18);
+      w2 = halfW * mix(0.32, 0.04, uTipTaper);
     }
 
     vec2 bl0 = p0 + perp * w0;
@@ -1999,10 +1602,10 @@ void main() {
     else if (bvid == 4)  { finalPos = br1; vAcross = -1.0; vAlong = 0.5; segCol = colMid; }
     else if (bvid == 5)  { finalPos = br0; vAcross = -1.0; vAlong = 0.0; segCol = colBase; }
     else if (bvid == 6)  { finalPos = bl1; vAcross =  1.0; vAlong = 0.5; segCol = colMid; }
-    else if (bvid == 7)  { finalPos = bl2; vAcross =  0.3; vAlong = 1.0; segCol = colTip; }
-    else if (bvid == 8)  { finalPos = br2; vAcross = -0.3; vAlong = 1.0; segCol = colTip; }
+    else if (bvid == 7)  { finalPos = bl2; vAcross =  0.2; vAlong = 1.0; segCol = colTip; }
+    else if (bvid == 8)  { finalPos = br2; vAcross = -0.2; vAlong = 1.0; segCol = colTip; }
     else if (bvid == 9)  { finalPos = bl1; vAcross =  1.0; vAlong = 0.5; segCol = colMid; }
-    else if (bvid == 10) { finalPos = br2; vAcross = -0.3; vAlong = 1.0; segCol = colTip; }
+    else if (bvid == 10) { finalPos = br2; vAcross = -0.2; vAlong = 1.0; segCol = colTip; }
     else                 { finalPos = br1; vAcross = -1.0; vAlong = 0.5; segCol = colMid; }
 
     vColor = vec4(clamp(segCol, 0.0, 1.0), 1.0);
@@ -2014,11 +1617,11 @@ void main() {
 }
 `;
 
-const GRASS_STYLIZED_FS = /* glsl */ `#version 300 es
+const GRASS_ART_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
-uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil
+uniform int uStyle; // 1 = Painterly Oil, 2 = Stylized Cartoon/Anime
 uniform int uOilBrushType;
 uniform float uOilWetness;
 
@@ -2027,28 +1630,38 @@ in float vAcross;
 in float vAlong;
 in float vIsShadow;
 in float vBladeRand;
+in float vCrossLight;
 
 out vec4 outColor;
 
 void main() {
-  if (uLod == 0) {
-    // Low Pixel Art: razor-crisp hard pixel alpha with zero muddy AA feathering!
+  float a = vColor.a;
+  float fw = min(0.45, fwidth(vAcross));
+
+  if (uStyle == 2) {
+    // Stylized Cartoon / Anime: clean crisp graphic blades with subtle two-tone cel ridge
     if (vIsShadow > 0.5) {
-      if (abs(vAcross) > 0.92) discard;
-      float a = vColor.a;
-      outColor = vec4(vColor.rgb * a, a);
-    } else {
-      if (abs(vAcross) > 0.96) discard;
-      float centerPop = abs(vAcross) < 0.35 ? 1.05 : 0.97;
-      vec3 col = clamp(vColor.rgb * centerPop, 0.0, 1.0);
-      outColor = vec4(col, 1.0);
+      float edge = 1.0 - smoothstep(0.52, 1.02, abs(vAcross));
+      float shA = a * mix(0.62, 1.0, edge) * (1.0 - vAlong * 0.16);
+      outColor = vec4(vColor.rgb * shA, shA);
+      return;
     }
+
+    float crispEdge = 1.0 - smoothstep(0.92 - fw, 1.0 + fw * 0.25, abs(vAcross));
+    if (crispEdge < 0.03) discard;
+
+    // Clean graphic two-plane anime leaf crease (sunlit plane vs shadow plane)
+    float planeLit = step(0.0, vAcross * (vCrossLight >= 0.0 ? 1.0 : -1.0));
+    float celRidge = mix(0.94, 1.07, planeLit);
+    // Clean subtle tip bright catch
+    float tipCatch = smoothstep(0.68, 0.96, vAlong) * 0.07;
+    vec3 col = clamp(vColor.rgb * celRidge + vec3(tipCatch * 0.85, tipCatch, tipCatch * 0.35), 0.0, 1.0);
+    float finalA = a * crispEdge;
+    outColor = vec4(col * finalA, finalA);
     return;
   }
 
-  // Medium Painterly Oil: 5 distinct studio brush profiles!
-  float a = vColor.a;
-  float fw = min(0.45, fwidth(vAcross));
+  // Painterly Oil: 5 distinct studio brush profiles!
   if (vIsShadow > 0.5) {
     float edge = 1.0 - smoothstep(0.32, 1.05, abs(vAcross));
     a *= mix(0.40, 1.0, edge);
@@ -2064,14 +1677,12 @@ void main() {
   float paintBody = 1.0;
 
   if (uOilBrushType == 0) {
-    // 0: Flat Hog — bold loaded bristle tracks + dry-brush feathered tip
     float edgeW = 0.84 - max(0.0, vAlong - 0.74) * 0.32;
     float brushEdge = 1.0 - smoothstep(edgeW - fw - uOilWetness * 0.16, 1.02 + bristle * 0.08, abs(vAcross));
     float dryTip = 1.0 - smoothstep(0.84, 1.02, vAlong - bristle * 0.08);
     finalA = a * brushEdge * mix(0.78, 1.0, dryTip);
     paintBody = 1.0 + bristle * 0.085 + (1.0 - abs(vAcross)) * 0.055;
   } else if (uOilBrushType == 1) {
-    // 1: Round Dab — plump creamy elliptical impressionist dab
     vec2 ell = vec2(vAcross * 0.96, (vAlong - 0.5) * 1.96);
     float d = length(ell);
     float softEdge = 0.72 - uOilWetness * 0.24;
@@ -2079,7 +1690,6 @@ void main() {
     float dome = max(0.0, 1.0 - d * d);
     paintBody = 0.95 + dome * 0.13 + bristle * 0.035;
   } else if (uOilBrushType == 2) {
-    // 2: Palette Knife — sculpted hard-edged angular slab with raised outer paint bead
     float chiselEnd = 1.0 - smoothstep(0.90, 1.01, vAlong + abs(vAcross) * 0.08);
     float knifeEdge = 1.0 - smoothstep(0.90 - fw, 1.0, abs(vAcross));
     finalA = a * knifeEdge * chiselEnd;
@@ -2087,7 +1697,6 @@ void main() {
     float scrape = sin(vAlong * 26.0 + vBladeRand * 19.0) * 0.03;
     paintBody = 1.0 + ridgeBead + scrape;
   } else if (uOilBrushType == 3) {
-    // 3: Fan Brush — splayed multi-strand feathery bristle separation toward tip
     float fanFreq = 16.0 + vBladeRand * 6.0;
     float strands = sin(vAcross * fanFreq + vBladeRand * 11.0) * 0.5 + 0.5;
     float splayMask = smoothstep(0.22, 0.88, vAlong);
@@ -2097,7 +1706,6 @@ void main() {
     finalA = a * outerEdge * strandAlpha * tipFade;
     paintBody = 0.96 + strands * 0.11 + (1.0 - abs(vAcross)) * 0.04;
   } else {
-    // 4: Gouache — crisp velvety opaque graphic brushwork
     float tooth = sin(vAcross * 18.0 + vAlong * 14.0 + vBladeRand * 9.0) * 0.04;
     float crispEdge = 1.0 - smoothstep(0.88 - fw, 0.98 + tooth, abs(vAcross));
     float tipCut = 1.0 - smoothstep(0.90, 1.01, vAlong);
@@ -2107,7 +1715,6 @@ void main() {
 
   if (finalA < 0.03) discard;
 
-  // Wet paint softens opacity gently so strokes blend luminously wet-on-wet
   float wetBlendA = finalA * mix(1.0, 0.84, uOilWetness * 0.55);
   vec3 col = clamp(vColor.rgb * paintBody, 0.0, 1.0);
   outColor = vec4(col * wetBlendA, wetBlendA);
@@ -2127,8 +1734,7 @@ precision highp int;
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
-uniform int uLod;
-uniform float uPixelGridRes;
+uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform uint uSeed;
 uniform bool uTile;
 uniform float uScaleFactor;
@@ -2294,12 +1900,10 @@ void main() {
   vSpecies = float(species);
   float r = basePx * uScaleFactor * uPlantScale / 1024.0;
 
-  if (uLod == 0) {
-    float pxUnit = 1.0 / max(16.0, uPixelGridRes);
-    pos = (floor(pos * uPixelGridRes) + 0.5) / uPixelGridRes;
-    r = max(pxUnit * (uPlantKind == 1 ? 1.85 : 1.25), r * 1.32);
-  } else if (uLod == 1) {
+  if (uStyle == 1) {
     r *= 1.25;
+  } else if (uStyle == 2) {
+    r *= 1.18;
   }
 
   vec4 tData = texture(uTerrain, pos);
@@ -2325,7 +1929,6 @@ void main() {
   // Exact same sun shadow direction & length law as grass blades!
   float plantHeightZ = (11.5 * uScaleFactor * uPlantScale / 1024.0) * heightFactor;
   float shLen = plantHeightZ * uShadowScale * terrainShMul;
-  if (uLod == 0) shLen = max((1.0 / max(16.0, uPixelGridRes)) * 0.9, shLen);
 
   float plantTopH = clamp(0.28 + heightFactor * 0.22, 0.28, 0.62);
   vec4 wNoise = (uRainPuddles > 0.002 || uFrostSnow > 0.002)
@@ -2373,9 +1976,11 @@ void main() {
   float tint = (r6 - 0.5) * 24.0 * (0.45 + uColorVar * 0.85);
 
   if (isShadow) {
-    vec3 shCol = uLod == 1
+    vec3 shCol = uStyle == 1
       ? vec3(7.0 / 255.0, 18.0 / 255.0, 15.0 / 255.0)
-      : vec3(5.0 / 255.0, 11.0 / 255.0, 3.0 / 255.0);
+      : (uStyle == 2
+        ? vec3(6.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0)
+        : vec3(5.0 / 255.0, 11.0 / 255.0, 3.0 / 255.0));
     vColor = vec4(shCol, uShadowAlpha);
     vIsShadow = 1.0;
   } else if (uPlantKind == 0) {
@@ -2463,7 +2068,7 @@ const CLOVER_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
-uniform int uLod;
+uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform vec3 uSunDir;
 
 in vec2 vLocal;
@@ -2507,8 +2112,8 @@ vec4 evalPlantShape(vec2 p, int kind, int species) {
       vec2 rel = p - center;
       float d = length(rel) - leafR;
 
-      // Heart-notch at outer leaflet edge (High & Max)
-      if (uLod >= 2) {
+      // Heart-notch at outer leaflet edge
+      if (uStyle == 0 || uStyle == 2) {
         vec2 notchPos = center + dir * (leafR * 0.96);
         float notch = length(p - notchPos) - leafR * 0.27;
         d = max(d, -notch);
@@ -2518,9 +2123,9 @@ vec4 evalPlantShape(vec2 p, int kind, int species) {
         if (dMin < 0.14) overlapAO = 0.84;
         dMin = d;
         sunDot = dot(dir, sunXY);
-        if (uLod >= 2) {
+        if (uStyle == 0 || uStyle == 2) {
           float chevRing = abs(length(p - center * 0.62) - leafR * 0.50);
-          detail = (1.0 - smoothstep(0.02, 0.12, chevRing)) * (uLod == 3 ? 1.0 : 0.55);
+          detail = (1.0 - smoothstep(0.02, 0.12, chevRing)) * (uStyle == 0 ? 0.88 : 0.65);
         }
       }
     }
@@ -2543,7 +2148,7 @@ vec4 evalPlantShape(vec2 p, int kind, int species) {
         float len = 1.08 + fract(vRand * 7.3 + fk * 0.37) * 0.28;
         float t = clamp(lp.x / len, 0.0, 1.0);
         // Toothed runcinate serrated lobes along dandelion leaf margin
-        float tooth = uLod >= 1 ? (0.075 * sin(t * 21.0) * smoothstep(0.14, 0.35, t) * (1.0 - smoothstep(0.82, 1.0, t))) : 0.0;
+        float tooth = 0.075 * sin(t * 21.0) * smoothstep(0.14, 0.35, t) * (1.0 - smoothstep(0.82, 1.0, t));
         float halfW = (0.16 + 0.14 * sin(t * 3.14159)) * (1.0 - t * 0.32) + tooth;
         float dx = max(-lp.x, lp.x - len);
         float d = max(dx, abs(lp.y) - halfW);
@@ -2641,7 +2246,7 @@ vec4 evalPlantShape(vec2 p, int kind, int species) {
       vec2 base = rot2(vec2(along, side * 0.36), vAngle);
       vec2 rel = p - base;
       float ang = atan(rel.y, rel.x);
-      float scallop = uLod >= 2 ? (0.032 * cos(ang * 6.0)) : 0.0;
+      float scallop = uStyle != 1 ? (0.032 * cos(ang * 6.0)) : 0.0;
       float rad = (k == 4 ? 0.34 : 0.36) + scallop;
       float d = length(rel) - rad;
       if (d < dMin) {
@@ -2750,27 +2355,6 @@ void main() {
   int kind = int(round(vKind));
   int species = int(round(vSpecies));
 
-  // Low Pixel Art: crisp hard-edged pixel silhouettes for clovers, weeds, flowers & their cast shadows
-  if (uLod == 0) {
-    vec4 s = evalPlantShape(vLocal, kind, species);
-    if (vIsShadow > 0.5) {
-      if (s.x > 0.06) discard;
-      float a = vColor.a;
-      outColor = vec4(vColor.rgb * a, a);
-      return;
-    }
-    if (s.x > 0.02) discard;
-    vec3 col = vColor.rgb;
-    if (kind == 2 && s.y > 0.42) {
-      col = vAccent;
-    } else if (kind == 1 && s.y > 0.55) {
-      col = mix(col, vAccent, 0.42);
-    }
-    col *= clamp(0.92 + s.z * 0.14, 0.82, 1.12);
-    outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-    return;
-  }
-
   vec4 shape = evalPlantShape(vLocal, kind, species);
   float dMin = shape.x;
   float detail = shape.y;
@@ -2778,8 +2362,7 @@ void main() {
   float overlapAO = shape.w;
 
   if (vIsShadow > 0.5) {
-    // Soft penumbra shadow matching grass shadow softness & color
-    float penumbra = uLod == 1 ? 0.26 : 0.18;
+    float penumbra = uStyle == 1 ? 0.26 : (uStyle == 2 ? 0.14 : 0.18);
     float shMask = 1.0 - smoothstep(-0.04, penumbra, dMin);
     if (shMask < 0.01) discard;
     float a = vColor.a * shMask;
@@ -2794,29 +2377,31 @@ void main() {
   vec3 col = vColor.rgb;
 
   // Directional sun modeling across leaves & petals + overlap self-shadowing
-  float dirLight = clamp(0.90 + sunDot * 0.18, 0.76, 1.16);
+  float dirLight = uStyle == 2
+    ? mix(0.88, 1.16, smoothstep(-0.25, 0.35, sunDot))
+    : clamp(0.90 + sunDot * 0.18, 0.76, 1.16);
   float edgeCup = clamp(1.0 + dMin * 0.42, 0.76, 1.08);
   col *= dirLight * overlapAO * edgeCup;
 
   if (kind == 0) {
-    // Clover botanical pale V-chevron marking
     col = mix(col, vAccent, detail * 0.44);
   } else if (kind == 1) {
-    // Weed midribs / longitudinal veins / sorrel margin tint
-    float veinStrength = species == 2 ? 0.52 : (uLod == 3 ? 0.48 : 0.34);
+    float veinStrength = species == 2 ? 0.52 : (uStyle == 0 ? 0.46 : 0.34);
     col = mix(col, vAccent, detail * veinStrength);
   } else {
-    // Small flower pollen center / glossy petal sheen
     col = mix(col, vAccent, detail);
-    if (uLod >= 2) {
-      float petalLift = clamp(0.92 + length(vLocal) * 0.14, 0.88, 1.14);
+    if (uStyle == 0 || uStyle == 2) {
+      float petalLift = clamp(0.92 + length(vLocal) * (uStyle == 2 ? 0.18 : 0.14), 0.88, 1.18);
       col *= petalLift;
     }
   }
 
-  // Painterly oil medium softness & warm-cool accent
-  if (uLod == 1) {
+  if (uStyle == 1) {
     col *= 1.0 + (sunDot * 0.06);
+  } else if (uStyle == 2 && kind == 2) {
+    // Crisp anime flower vibrancy lift
+    float fl = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(fl), col, 1.16);
   }
 
   float a = vColor.a * mask;
@@ -2840,13 +2425,12 @@ uniform sampler2D uClover;
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
 
-uniform int uLod; // 0 = Low Pixel Art, 1 = Medium Painterly Oil, 2 = High, 3 = Max
+uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform vec4 uUvRect;
 uniform float uWorkRes;
 uniform float uReliefAmt;
 uniform bool uTile;
 uniform uint uSeed;
-uniform float uPixelGridRes;
 uniform vec2 uSunDirXY;
 
 // Weather & Surface uniforms (shared identically across all 4 LODs + all 5 PBR channels)
@@ -3114,7 +2698,7 @@ vec4 evalRainRipples(vec2 worldUv) {
 // Tile-seamless periodic morning dew droplets beaded on upper blades & leaves
 vec3 evalDewBead(vec2 worldUv, float canopyMask) {
   if (uDewDrops <= 0.005 || canopyMask < 0.08) return vec3(0.0);
-  float grid = uLod == 0 ? max(16.0, uPixelGridRes) : (uLod == 1 ? 26.0 : 48.0);
+  float grid = uStyle == 1 ? 26.0 : (uStyle == 2 ? 32.0 : 48.0);
   vec2 gp = worldUv * grid;
   vec2 cell = floor(gp);
   vec2 wCell = uTile ? mod(cell, grid) : abs(cell);
@@ -3148,7 +2732,7 @@ vec2 evalDynamicSnowGlitter(vec2 wrappedWorld, float coverMask, vec2 sunDirXY) {
   float hueAcc = 0.5;
 
   // Layer 1: Primary sunlit crystal facets
-  float gridA = uLod == 0 ? max(16.0, uPixelGridRes) : 148.0;
+  const float gridA = 148.0;
   vec2 cellA = floor(wrappedWorld * gridA);
   if (uTile) cellA = mod(cellA, gridA);
   uint hA0 = pcgHash(uint(cellA.x) * 374761393u + uint(cellA.y) * 668265263u + (uSeed + 4517u) * 2246822519u);
@@ -3167,8 +2751,8 @@ vec2 evalDynamicSnowGlitter(vec2 wrappedWorld, float coverMask, vec2 sunDirXY) {
     hueAcc = prism;
   }
 
-  // Layer 2: Ultra-fine pinpoint diamond dust facets (Medium/High/Max LODs)
-  if (uLod != 0) {
+  // Layer 2: Ultra-fine pinpoint diamond dust facets
+  {
     const float gridB = 264.0;
     vec2 cellB = floor(wrappedWorld * gridB);
     if (uTile) cellB = mod(cellB, gridB);
@@ -3215,8 +2799,7 @@ WeatherField evalWeatherFull(vec2 wrappedWorld, DrySurface ds) {
 
     wf.rippleGrad = (rip.xy + breezeGrad) * wf.puddleMask * liquidFrac;
     wf.rippleGlint = rip.z * wf.puddleMask * liquidFrac;
-    float ripAmp = uLod == 0 ? 0.0 : 0.0065;
-    wf.rippleHeight = clamp(rip.w + (w1 + w2) * 0.25 * uPuddleRipples, -1.0, 1.0) * ripAmp * wf.puddleMask * liquidFrac;
+    wf.rippleHeight = clamp(rip.w + (w1 + w2) * 0.25 * uPuddleRipples, -1.0, 1.0) * 0.0065 * wf.puddleMask * liquidFrac;
   }
 
   // Morning dew beads on upper blades & leaves
@@ -3499,104 +3082,35 @@ void main() {
 `;
 
 // -------------------------------------------------------------------------
-// PASS 5B: LOW LOD PIXEL ART COMPOSITOR (Lazily compiled on first Low LOD use)
+// PASS 5B: STYLIZED CARTOON / ANIME COMPOSITOR (Lazily compiled on Stylized use)
+// Edge-preserving clump simplification, cel tone bands, anime hue-shifted color ramp,
+// 5 art directions (Anime Meadow / Cel Cartoon / Ghibli Lush / Comic Ink / Pastel Art),
+// sunlit rim & cel specular pop, and clean depth/luma-aware tinted ink contours.
 // -------------------------------------------------------------------------
-const COMPOSITE_COLOR_PIXEL_FS = /* glsl */ `#version 300 es
+const COMPOSITE_COLOR_STYLIZED_FS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 in vec2 vUv;
 out vec4 outColor;
 
 ${GLSL_COMPOSITE_COMMON_UNIFORMS}
-uniform int uPixelPaletteStyle;
-uniform float uPixelColors;
-uniform float uPixelHueRamp;
-uniform int uPixelDitherPattern;
-uniform float uPixelDitherAmt;
-uniform float uPixelOutline;
-uniform float uPixelContrast;
+uniform int uStylizedLook;          // 0=Anime Meadow, 1=Cel Cartoon, 2=Ghibli Lush, 3=Comic Ink, 4=Pastel Art
+uniform float uStylizedBands;       // 2..10 cel steps
+uniform float uStylizedBandSoft;    // 0..1 band edge softness
+uniform float uStylizedOutline;     // 0..1 ink contour strength
+uniform float uStylizedHueShift;    // 0..1 anime cool-shadow / warm-highlight hue shift
+uniform float uStylizedSimplify;    // 0..1 edge-preserving clump simplification
+uniform float uStylizedRimPop;      // 0..1 sunlit rim & cel specular pop
 
 ${GLSL_NOISE_LIB}
 ${GLSL_COMPOSITE_WEATHER_LIB}
 ${GLSL_COMPOSITE_COLOR_BASE}
 ${GLSL_COMPOSITE_SEAM_HELPER}
 
-float bayer4x4(ivec2 p) {
-  int x = p.x & 3;
-  int y = p.y & 3;
-  int idx = y * 4 + x;
-  if (idx == 0)  return  0.0 / 16.0;
-  if (idx == 1)  return  8.0 / 16.0;
-  if (idx == 2)  return  2.0 / 16.0;
-  if (idx == 3)  return 10.0 / 16.0;
-  if (idx == 4)  return 12.0 / 16.0;
-  if (idx == 5)  return  4.0 / 16.0;
-  if (idx == 6)  return 14.0 / 16.0;
-  if (idx == 7)  return  6.0 / 16.0;
-  if (idx == 8)  return  3.0 / 16.0;
-  if (idx == 9)  return 11.0 / 16.0;
-  if (idx == 10) return  1.0 / 16.0;
-  if (idx == 11) return  9.0 / 16.0;
-  if (idx == 12) return 15.0 / 16.0;
-  if (idx == 13) return  7.0 / 16.0;
-  if (idx == 14) return 13.0 / 16.0;
-  return 5.0 / 16.0;
-}
-
-float evalDither(ivec2 px, int pattern) {
-  if (pattern == 1) return bayer4x4(px) - 0.5;
-  if (pattern == 2) {
-    int i = ((px.y & 1) << 1) | (px.x & 1);
-    float b = (i == 0) ? 0.0 : (i == 1 ? 0.5 : (i == 2 ? 0.75 : 0.25));
-    return b - 0.375;
-  }
-  if (pattern == 3) {
-    return (((px.x + px.y) & 1) == 0) ? 0.35 : -0.35;
-  }
-  return 0.0;
-}
-
-vec3 applyPixelPaletteStyle(vec3 c, float lum, int style) {
-  if (style == 0) return c;
-  if (style == 1) {
-    vec3 rpgDark  = vec3(0.07, 0.16, 0.14);
-    vec3 rpgMid   = vec3(0.18, 0.44, 0.18);
-    vec3 rpgLight = vec3(0.56, 0.78, 0.24);
-    vec3 ramp = lum < 0.5
-      ? mix(rpgDark, rpgMid, lum * 2.0)
-      : mix(rpgMid, rpgLight, (lum - 0.5) * 2.0);
-    float greenness = clamp((c.g - max(c.r, c.b)) * 4.5 + 0.55, 0.25, 1.0);
-    return mix(c, ramp, greenness * 0.62);
-  }
-  if (style == 2) {
-    vec3 gb0 = vec3(0.06, 0.22, 0.06);
-    vec3 gb1 = vec3(0.19, 0.38, 0.19);
-    vec3 gb2 = vec3(0.55, 0.67, 0.06);
-    vec3 gb3 = vec3(0.61, 0.74, 0.06);
-    vec3 outGb = lum < 0.33
-      ? mix(gb0, gb1, lum / 0.33)
-      : (lum < 0.68 ? mix(gb1, gb2, (lum - 0.33) / 0.35) : mix(gb2, gb3, (lum - 0.68) / 0.32));
-    return clamp(rotateHueRGB(outGb, uHueShift * 0.65), 0.0, 1.0);
-  }
-  if (style == 3) {
-    vec3 p0 = vec3(0.11, 0.17, 0.32);
-    vec3 p1 = vec3(0.00, 0.53, 0.32);
-    vec3 p2 = vec3(0.00, 0.89, 0.21);
-    vec3 p3 = vec3(1.00, 0.93, 0.15);
-    vec3 ramp = lum < 0.34
-      ? mix(p0, p1, lum / 0.34)
-      : (lum < 0.75 ? mix(p1, p2, (lum - 0.34) / 0.41) : mix(p2, p3, (lum - 0.75) / 0.25));
-    float greenness = clamp((c.g - c.r * 0.8) * 3.2 + 0.45, 0.2, 1.0);
-    return mix(c, ramp, greenness * 0.72);
-  }
-  vec3 a0 = vec3(0.16, 0.12, 0.08);
-  vec3 a1 = vec3(0.42, 0.38, 0.12);
-  vec3 a2 = vec3(0.76, 0.58, 0.18);
-  vec3 a3 = vec3(0.92, 0.82, 0.36);
-  vec3 ramp = lum < 0.35
-    ? mix(a0, a1, lum / 0.35)
-    : (lum < 0.72 ? mix(a1, a2, (lum - 0.35) / 0.37) : mix(a2, a3, (lum - 0.72) / 0.28));
-  return mix(c, ramp, 0.68);
+vec3 sampleStyUv(vec2 uv, vec2 offset, mat3 hueMat, bool hasHue) {
+  vec2 p = uv + offset;
+  p = uTile ? fract(p) : clamp(p, 0.0, 1.0);
+  return composeBasePixel(p, hueMat, hasHue);
 }
 
 void main() {
@@ -3605,72 +3119,163 @@ void main() {
   bool hasHue = abs(uHueShift) >= 0.01;
   mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
 
-  float grid = max(16.0, uPixelGridRes);
-  vec2 cellF = floor(uv * grid);
-  ivec2 cellI = ivec2(cellF);
-  vec2 snapUv = (cellF + 0.5) / grid;
-  float stepUv = 1.0 / grid;
+  vec3 raw = composeBasePixel(uv, hueMat, hasHue);
 
-  vec3 col = composeBasePixel(snapUv, hueMat, hasHue);
+  // UV-space filter step calibrated identically from 16px (supersampled) all the way to 8K quadrants
+  float uvScale = 1.0 / max(0.25, uUvRect.z);
+  float baseStep = (1.0 / 360.0) * uvScale;
 
-  if (uPixelOutline > 0.01) {
+  // 1. Edge-preserving 4-quadrant Kuwahara clump simplification (clean graphic anime tufts!)
+  vec3 col = raw;
+  float effSimplify = clamp(uStylizedSimplify + (uStylizedLook == 1 ? 0.14 : (uStylizedLook == 2 ? 0.10 : 0.0)), 0.0, 1.0);
+  if (effSimplify > 0.01) {
+    float rad = baseStep * (0.55 + effSimplify * 1.15);
+    vec3 nR  = sampleStyUv(uv, vec2( rad,  0.0), hueMat, hasHue);
+    vec3 nL  = sampleStyUv(uv, vec2(-rad,  0.0), hueMat, hasHue);
+    vec3 nU  = sampleStyUv(uv, vec2( 0.0,  rad), hueMat, hasHue);
+    vec3 nD  = sampleStyUv(uv, vec2( 0.0, -rad), hueMat, hasHue);
+    vec3 nRU = sampleStyUv(uv, vec2( rad,  rad), hueMat, hasHue);
+    vec3 nLU = sampleStyUv(uv, vec2(-rad,  rad), hueMat, hasHue);
+    vec3 nRD = sampleStyUv(uv, vec2( rad, -rad), hueMat, hasHue);
+    vec3 nLD = sampleStyUv(uv, vec2(-rad, -rad), hueMat, hasHue);
+
+    vec3 c2 = raw * raw;
+    vec3 m0 = (raw + nR + nU + nRU) * 0.25;
+    vec3 m1 = (raw + nL + nU + nLU) * 0.25;
+    vec3 m2 = (raw + nR + nD + nRD) * 0.25;
+    vec3 m3 = (raw + nL + nD + nLD) * 0.25;
+
+    vec3 v0 = max(vec3(0.0), (c2 + nR * nR + nU * nU + nRU * nRU) * 0.25 - m0 * m0);
+    vec3 v1 = max(vec3(0.0), (c2 + nL * nL + nU * nU + nLU * nLU) * 0.25 - m1 * m1);
+    vec3 v2 = max(vec3(0.0), (c2 + nR * nR + nD * nD + nRD * nRD) * 0.25 - m2 * m2);
+    vec3 v3 = max(vec3(0.0), (c2 + nL * nL + nD * nD + nLD * nLD) * 0.25 - m3 * m3);
+
+    float s0 = v0.r + v0.g + v0.b + 1e-4;
+    float s1 = v1.r + v1.g + v1.b + 1e-4;
+    float s2 = v2.r + v2.g + v2.b + 1e-4;
+    float s3 = v3.r + v3.g + v3.b + 1e-4;
+
+    float kSharp = uStylizedLook == 1 || uStylizedLook == 3 ? 28.0 : 18.0;
+    float w0 = exp(-s0 * kSharp * 16.0);
+    float w1 = exp(-s1 * kSharp * 16.0);
+    float w2 = exp(-s2 * kSharp * 16.0);
+    float w3 = exp(-s3 * kSharp * 16.0);
+    vec3 clean = (m0 * w0 + m1 * w1 + m2 * w2 + m3 * w3) / max(1e-5, w0 + w1 + w2 + w3);
+
+    col = mix(raw, clean, clamp(effSimplify * 0.95, 0.0, 0.96));
+  }
+
+  // Apply sweeping cloud shadows before cel quantization so shadow bands read like anime films
+  col = applyMacroShade(col, uv);
+
+  // 2. Cel Tone Banding (preserves hue vibrancy while stepping luminance cleanly)
+  float lum = dot(col, vec3(0.299, 0.587, 0.114));
+  float bands = max(2.0, uStylizedBands);
+  float soft = clamp(uStylizedBandSoft * 0.46 + (uStylizedLook == 2 ? 0.08 : (uStylizedLook == 1 ? -0.08 : 0.0)), 0.02, 0.48);
+  float scaledL = lum * bands;
+  float steppedLum = (floor(scaledL) + smoothstep(0.5 - soft, 0.5 + soft, fract(scaledL))) / bands;
+  float bandStrength = uStylizedLook == 1 ? 0.92 : (uStylizedLook == 3 ? 0.88 : (uStylizedLook == 2 ? 0.72 : 0.82));
+  float targetLum = mix(lum, steppedLum, bandStrength);
+  col *= targetLum / max(0.015, lum);
+  lum = targetLum;
+
+  // 3. Anime / Cartoon Hue-Shifted Color Ramp (cool teal-indigo shadows -> vivid midtones -> sunlit gold tips)
+  if (uStylizedHueShift > 0.01) {
+    float rampDeg = (0.44 - lum) * 34.0 * uStylizedHueShift;
+    col = rotateHueRGB(col, rampDeg);
+
+    float shAmt = clamp(1.0 - lum * 2.15, 0.0, 1.0) * uStylizedHueShift;
+    float hiAmt = clamp((lum - 0.44) * 1.95, 0.0, 1.0) * uStylizedHueShift;
+    // Cool luminous shadow bounce + warm sunlit tip glow
+    col += vec3(-0.028, 0.018, 0.056) * shAmt;
+    col += vec3(0.052, 0.042, -0.024) * hiAmt;
+
     float cLum = dot(col, vec3(0.299, 0.587, 0.114));
-    vec2 uvU = uTile ? fract(snapUv + vec2(0.0, stepUv)) : clamp(snapUv + vec2(0.0, stepUv), 0.0, 1.0);
-    vec2 uvD = uTile ? fract(snapUv - vec2(0.0, stepUv)) : clamp(snapUv - vec2(0.0, stepUv), 0.0, 1.0);
-    vec2 uvL = uTile ? fract(snapUv - vec2(stepUv, 0.0)) : clamp(snapUv - vec2(stepUv, 0.0), 0.0, 1.0);
-    vec2 uvR = uTile ? fract(snapUv + vec2(stepUv, 0.0)) : clamp(snapUv + vec2(stepUv, 0.0), 0.0, 1.0);
+    col = mix(vec3(cLum), col, 1.0 + uStylizedHueShift * 0.24);
+  }
 
-    float maxNeighborLum = max(
-      max(dot(composeBasePixel(uvU, hueMat, hasHue), vec3(0.299, 0.587, 0.114)), dot(composeBasePixel(uvD, hueMat, hasHue), vec3(0.299, 0.587, 0.114))),
-      max(dot(composeBasePixel(uvL, hueMat, hasHue), vec3(0.299, 0.587, 0.114)), dot(composeBasePixel(uvR, hueMat, hasHue), vec3(0.299, 0.587, 0.114)))
-    );
-    float edgeJump = maxNeighborLum - cLum;
-    if (edgeJump > 0.075) {
-      float outlineAmt = clamp((edgeJump - 0.075) * 4.2, 0.0, 1.0) * uPixelOutline;
-      col *= 1.0 - outlineAmt * 0.52;
+  // 4. Art Direction Look Grading
+  if (uStylizedLook == 0) {
+    // 0: Anime Meadow — crisp Makoto Shinkai / Breath of the Wild emerald vibrancy
+    float aLum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(aLum), col, 1.18);
+    col = clamp((col - 0.34) * 1.10 + 0.36, 0.0, 1.0);
+  } else if (uStylizedLook == 1) {
+    // 1: Cel Cartoon — punchy bright saturated graphic shapes
+    float cLum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(cLum), col, 1.26);
+    col = clamp((col - 0.35) * 1.18 + 0.37, 0.0, 1.0);
+  } else if (uStylizedLook == 2) {
+    // 2: Ghibli Lush — velvety rich forest-teal lows & golden sunlit meadow warmth
+    float ghLo = clamp(1.0 - lum * 2.1, 0.0, 1.0);
+    float ghHi = clamp((lum - 0.42) * 1.9, 0.0, 1.0);
+    col = mix(col, vec3(col.r * 0.90, col.g * 1.08, col.b * 0.96), 0.34);
+    col += vec3(-0.020, 0.024, 0.058) * ghLo;
+    col += vec3(0.056, 0.048, -0.018) * ghHi;
+  } else if (uStylizedLook == 3) {
+    // 3: Comic Ink — graphic high-contrast stylized illustration
+    float cmLum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(cmLum), col, 1.12);
+    col = clamp((col - 0.36) * 1.24 + 0.36, 0.0, 1.0);
+  } else {
+    // 4: Pastel Art — airy dreamy storybook mint & butter-cream palette
+    float pLum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(pLum), col, 0.88);
+    col = mix(col, vec3(0.74, 0.90, 0.78), 0.16);
+    col = clamp(col * 0.92 + vec3(0.07, 0.09, 0.08), 0.0, 1.0);
+  }
+
+  // 5. Directional Sunlit Rim & Cel Specular Pop + Tinted Ink Contours
+  float effOutline = clamp(uStylizedOutline + (uStylizedLook == 3 ? 0.32 : (uStylizedLook == 4 ? -0.18 : 0.0)), 0.0, 1.25);
+  if (effOutline > 0.01 || uStylizedRimPop > 0.01) {
+    float edgeStep = baseStep * (uStylizedLook == 3 ? 0.92 : 0.78);
+    vec3 eL = sampleStyUv(uv, vec2(-edgeStep, 0.0), hueMat, hasHue);
+    vec3 eR = sampleStyUv(uv, vec2( edgeStep, 0.0), hueMat, hasHue);
+    vec3 eD = sampleStyUv(uv, vec2(0.0, -edgeStep), hueMat, hasHue);
+    vec3 eU = sampleStyUv(uv, vec2(0.0,  edgeStep), hueMat, hasHue);
+
+    float lL = dot(eL, vec3(0.299, 0.587, 0.114));
+    float lR = dot(eR, vec3(0.299, 0.587, 0.114));
+    float lD = dot(eD, vec3(0.299, 0.587, 0.114));
+    float lU = dot(eU, vec3(0.299, 0.587, 0.114));
+    float lC = dot(raw, vec3(0.299, 0.587, 0.114));
+
+    // Sunlit rim light & crisp anime cel highlight flecks along sun-facing edges
+    if (uStylizedRimPop > 0.01) {
+      vec2 sunN = normalize(uSunDirXY + vec2(0.0001));
+      float dirDiff = (lC - lL) * max(0.0, sunN.x) + (lC - lR) * max(0.0, -sunN.x)
+                    + (lC - lD) * max(0.0, sunN.y) + (lC - lU) * max(0.0, -sunN.y);
+      float rimEdge = smoothstep(0.045, 0.16, dirDiff) * smoothstep(0.22, 0.55, lum);
+      float topSpec = smoothstep(0.56, 0.74, lum) * smoothstep(0.02, 0.10, max(0.0, lC - 0.25 * (lL + lR + lD + lU)));
+      vec3 rimCol = uStylizedLook == 4 ? vec3(0.98, 0.99, 0.88) : vec3(0.86, 0.98, 0.54);
+      col = mix(col, rimCol, clamp((rimEdge * 0.42 + topSpec * 0.36) * uStylizedRimPop, 0.0, 0.65));
+    }
+
+    // Tinted deep-teal / forest ink contours on significant tuft & flower silhouettes
+    if (effOutline > 0.01) {
+      float gx = lR - lL;
+      float gy = lU - lD;
+      float grad = length(vec2(gx, gy));
+      // Accentuate outer edge on the darker side so lines stay razor-thin and never bloat bright tips
+      float maxNeigh = max(max(lL, lR), max(lD, lU));
+      float darkSide = smoothstep(0.03, 0.14, maxNeigh - lC);
+      float edgeThresh = uStylizedLook == 3 ? 0.085 : 0.115;
+      float inkMask = smoothstep(edgeThresh, edgeThresh + 0.14, grad * 0.72 + darkSide * 0.55);
+      vec3 inkColor = uStylizedLook == 3
+        ? vec3(0.03, 0.08, 0.08)
+        : (uStylizedLook == 4 ? vec3(0.16, 0.28, 0.26) : vec3(0.04, 0.14, 0.13));
+      col = mix(col, inkColor, clamp(inkMask * effOutline * 0.76, 0.0, 0.88));
     }
   }
 
-  col = applyMacroShade(col, snapUv);
-  col = applyWeatherToColor(col, snapUv, true);
-
-  if (uPixelContrast > 0.01) {
-    float ctr = 1.0 + uPixelContrast * 0.72;
-    col = clamp((col - 0.34) * ctr + 0.34, 0.0, 1.0);
-  }
-
-  float steps = max(2.0, uPixelColors - 1.0);
-  float dither = 0.0;
-  if (uPixelDitherPattern > 0 && uPixelDitherAmt > 0.01) {
-    dither = evalDither(cellI, uPixelDitherPattern) * (uPixelDitherAmt * 0.85 / steps);
-  }
-
-  float lum = clamp(dot(col, vec3(0.299, 0.587, 0.114)) + dither, 0.0, 1.0);
-  float qLum = floor(lum * steps + 0.5) / steps;
-
-  vec3 shifted = col;
-  if (uPixelHueRamp > 0.01) {
-    float shiftDeg = (0.45 - qLum) * 38.0 * uPixelHueRamp;
-    shifted = rotateHueRGB(shifted, shiftDeg);
-    float sLum = dot(shifted, vec3(0.299, 0.587, 0.114));
-    shifted = mix(vec3(sLum), shifted, 1.0 + uPixelHueRamp * 0.22);
-  }
-
-  float baseLum = max(0.015, dot(shifted, vec3(0.299, 0.587, 0.114)));
-  vec3 quantized = shifted * (qLum / baseLum);
-  quantized = floor(clamp(quantized, 0.0, 1.0) * (steps + 1.0) + 0.5) / (steps + 1.0);
-
-  vec3 styled = applyPixelPaletteStyle(quantized, qLum, uPixelPaletteStyle);
-  float finalSteps = max(3.0, uPixelColors);
-  styled = floor(clamp(styled, 0.0, 1.0) * finalSteps + 0.5) / finalSteps;
-
-  styled = applyTileSeamOverlay(clamp(styled, 0.0, 1.0), vUv);
-  outColor = vec4(clamp(styled, 0.0, 1.0), 1.0);
+  col = applyWeatherToColor(clamp(col, 0.0, 1.0), uv, false);
+  col = applyTileSeamOverlay(clamp(col, 0.0, 1.0), vUv);
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 `;
 
 // -------------------------------------------------------------------------
-// PASS 5C: MEDIUM LOD PAINTERLY OIL COMPOSITOR (Lazily compiled on first Medium LOD use)
+// PASS 5C: PAINTERLY OIL COMPOSITOR (Lazily compiled on Painterly use)
 // -------------------------------------------------------------------------
 const COMPOSITE_COLOR_OIL_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -3706,9 +3311,10 @@ void main() {
   mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
 
   vec3 raw = composeBasePixel(uv, hueMat, hasHue);
-  float texel = 1.0 / max(256.0, uWorkRes);
+  // UV-space brushstroke unit calibrated identically across 16px..8K (including 8K quadrants!)
+  float uvScale = 1.0 / max(0.25, uUvRect.z);
   float sizeScale = clamp(0.72 + uOilBrushScale * 0.42, 0.75, 2.45);
-  float baseUnit = texel * max(1.0, uWorkRes / 380.0) * sizeScale;
+  float baseUnit = (1.0 / 380.0) * uvScale * sizeScale;
 
   float effWet = clamp(uOilWetness + (uOilPaintStyle == 1 ? 0.42 : (uOilPaintStyle == 4 ? 0.12 : 0.0)), 0.0, 1.35);
   float effSmudge = clamp(uOilSmudge + (uOilPaintStyle == 1 ? 0.25 : 0.0), 0.0, 1.25);
@@ -3910,13 +3516,8 @@ float evalHeightFromWeather(DrySurface ds, WeatherField wf, bool includeDetails)
 }
 
 float evalSurfaceHeightBase(vec2 uv) {
-  vec2 sUv = uv;
-  if (uLod == 0) {
-    float grid = max(16.0, uPixelGridRes);
-    sUv = (floor(uv * grid) + 0.5) / grid;
-  }
-  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + sUv * uUvRect.zw);
-  DrySurface ds = evalDrySurface(sUv, wrappedWorld);
+  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + uv * uUvRect.zw);
+  DrySurface ds = evalDrySurface(uv, wrappedWorld);
   float h = ds.dryGroundH + ds.gndMicro + ds.canopyH;
   if (uRainPuddles > 0.002 || uFrostSnow > 0.002) {
     WeatherField wf = evalWeatherHeightOnly(wrappedWorld, ds);
@@ -3930,7 +3531,9 @@ vec3 evalNormalMap(vec2 uv, WeatherField wf, vec4 cardH) {
   float dx = (cardH.y - cardH.x) * 4.0;
   float dy = (cardH.z - cardH.w) * 4.0;
 
-  float microStrength = uLod == 0 ? 1.55 : (uLod == 1 ? (1.45 + uOilImpasto * 1.1) : 2.35);
+  float microStrength = uStyle == 1
+    ? (1.45 + uOilImpasto * 1.1)
+    : (uStyle == 2 ? 1.65 : 2.35);
   vec2 worldUv = uUvRect.xy + uv * uUvRect.zw;
   vec4 terr = texture(uTerrain, wrapWeatherUv(worldUv));
   vec2 terrN = (terr.gb * 2.0 - 1.0) * (0.45 + uReliefAmt * 0.75);
@@ -3989,7 +3592,7 @@ vec3 evalRoughnessMap(vec2 sUv, vec2 wrappedWorld, WeatherField wf) {
     rough = mix(rough, plantR, clamp(plant.a * isPlant, 0.0, 1.0));
   }
 
-  if (uLod == 1 && uOilWetness > 0.02) {
+  if (uStyle == 1 && uOilWetness > 0.02) {
     rough = mix(rough, max(0.18, rough * 0.45), uOilWetness * 0.72);
   }
 
@@ -4060,20 +3663,18 @@ vec3 evalAoMap(vec2 sUv, vec2 wrappedWorld, DrySurface ds, WeatherField wf, vec4
 void main() {
   float g = float(max(1, uTileGrid));
   vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
-  vec2 sUv = uLod == 0
-    ? (floor(uv * max(16.0, uPixelGridRes)) + 0.5) / max(16.0, uPixelGridRes)
-    : uv;
-  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + sUv * uUvRect.zw);
-  DrySurface ds = evalDrySurface(sUv, wrappedWorld);
+  vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + uv * uUvRect.zw);
+  DrySurface ds = evalDrySurface(uv, wrappedWorld);
   WeatherField wf = evalWeatherFull(wrappedWorld, ds);
 
   // Sample 4 cardinal neighbor heights in a compact loop ONLY when Normal or AO channel is active
   vec4 cardH = vec4(0.0);
   if (uMapChannel == 1 || uMapChannel == 4) {
+    float uvScale = 1.0 / max(0.25, uUvRect.z);
+    float baseRes = clamp(uWorkRes, 512.0, 2048.0);
     float stepUv = uMapChannel == 1
-      ? (uLod == 0 ? (1.0 / max(16.0, uPixelGridRes)) : (1.0 / max(256.0, uWorkRes)) * (uLod == 1 ? 1.85 : 1.15))
-      : (uLod == 0 ? (1.0 / max(16.0, uPixelGridRes)) : (2.2 / max(256.0, uWorkRes)));
-    vec2 centerUv = uMapChannel == 1 ? uv : sUv;
+      ? (1.0 / baseRes) * uvScale * (uStyle == 1 ? 1.85 : (uStyle == 2 ? 1.55 : 1.15))
+      : (2.2 / baseRes) * uvScale;
     vec2 offsets[4];
     offsets[0] = vec2(-stepUv, 0.0);
     offsets[1] = vec2( stepUv, 0.0);
@@ -4081,7 +3682,7 @@ void main() {
     offsets[3] = vec2( 0.0, -stepUv);
     float hs[4];
     for (int i = 0; i < 4; i++) {
-      hs[i] = evalSurfaceHeightBase(wrapWeatherUv(centerUv + offsets[i]));
+      hs[i] = evalSurfaceHeightBase(wrapWeatherUv(uv + offsets[i]));
     }
     cardH = vec4(hs[0], hs[1], hs[2], hs[3]);
   }
@@ -4090,11 +3691,11 @@ void main() {
   if (uMapChannel == 1) {
     col = evalNormalMap(uv, wf, cardH);
   } else if (uMapChannel == 2) {
-    col = vec3(evalHeightFromWeather(ds, wf, uLod != 0));
+    col = vec3(evalHeightFromWeather(ds, wf, true));
   } else if (uMapChannel == 3) {
-    col = evalRoughnessMap(sUv, wrappedWorld, wf);
+    col = evalRoughnessMap(uv, wrappedWorld, wf);
   } else {
-    col = evalAoMap(sUv, wrappedWorld, ds, wf, cardH);
+    col = evalAoMap(uv, wrappedWorld, ds, wf, cardH);
   }
 
   col = applyTileSeamOverlay(clamp(col, 0.0, 1.0), vUv);
@@ -4103,7 +3704,70 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 6: <0.1ms GPU BAKED ANIMATION PLAYBACK BLIT (1×1..4×4 + Seams)
+// PASS 6A: AREA-AVERAGING MIPMAP DOWNSAMPLE BLIT (Strict 8K -> 16px Continuity)
+// Samples a 2x2 sub-cell box filter at the exact mip level of the supersampled
+// work FBO so every resolution step (512 -> 384 -> 256 -> ... -> 32 -> 16px)
+// faithfully adheres to its step up with zero blade aliasing or shimmering!
+// =========================================================================
+const DOWNSAMPLE_BLIT_FS = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 outColor;
+
+uniform sampler2D uSrcTex;
+uniform float uSrcRes;
+uniform float uOutRes;
+uniform int uTileGrid;
+uniform bool uShowSeams;
+uniform float uCanvasSize;
+uniform bool uIsNormalMap;
+
+void main() {
+  float g = float(max(1, uTileGrid));
+  vec2 tileUv = uTileGrid > 1 ? fract(vUv * g) : clamp(vUv, 0.0, 1.0);
+
+  // Snap to exact output pixel grid cell centers so 2x2..4x4 tiled previews at 16px..256px stay razor-crisp
+  float outR = max(16.0, uOutRes);
+  vec2 cellCenter = (floor(tileUv * outR) + 0.5) / outR;
+  float ratio = max(1.0, uSrcRes / outR);
+  float mipLod = max(0.0, log2(ratio) - 1.0);
+  float qOff = 0.25 / outR;
+
+  vec3 s0 = textureLod(uSrcTex, cellCenter + vec2(-qOff, -qOff), mipLod).rgb;
+  vec3 s1 = textureLod(uSrcTex, cellCenter + vec2( qOff, -qOff), mipLod).rgb;
+  vec3 s2 = textureLod(uSrcTex, cellCenter + vec2(-qOff,  qOff), mipLod).rgb;
+  vec3 s3 = textureLod(uSrcTex, cellCenter + vec2( qOff,  qOff), mipLod).rgb;
+  vec3 col = (s0 + s1 + s2 + s3) * 0.25;
+
+  if (uIsNormalMap) {
+    vec3 n = col * 2.0 - 1.0;
+    float len = max(0.0001, length(n));
+    col = (n / len) * 0.5 + 0.5;
+  }
+
+  if (uTileGrid > 1 && uShowSeams) {
+    vec2 px = vUv * uCanvasSize;
+    float cellPx = uCanvasSize / g;
+    float lineW = max(1.1, uCanvasSize / 720.0);
+    float dashPeriod = max(10.0, uCanvasSize / 90.0);
+    float modX = mod(px.x + lineW, cellPx) - lineW;
+    float modY = mod(px.y + lineW, cellPx) - lineW;
+    bool innerX = px.x > cellPx * 0.5 && px.x < uCanvasSize - cellPx * 0.5;
+    bool innerY = px.y > cellPx * 0.5 && px.y < uCanvasSize - cellPx * 0.5;
+    bool onV = innerX && abs(modX) < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
+    bool onH = innerY && abs(modY) < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
+    if (onV || onH) {
+      col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
+    }
+  }
+
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+`;
+
+// =========================================================================
+// PASS 6B: <0.1ms GPU BAKED ANIMATION PLAYBACK BLIT (1×1..4×4 + Seams)
 // =========================================================================
 const PLAYBACK_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -4187,9 +3851,16 @@ function createRenderTarget(
   wrapMode: number,
   filterMode: number
 ): RenderTarget {
+  while (gl.getError() !== gl.NO_ERROR) {
+    // Clear any pre-existing GL error before verifying this allocation
+  }
   const tex = gl.createTexture();
   const fbo = gl.createFramebuffer();
-  if (!tex || !fbo) throw new Error('Failed to allocate GPU framebuffer');
+  if (!tex || !fbo) {
+    if (tex) gl.deleteTexture(tex);
+    if (fbo) gl.deleteFramebuffer(fbo);
+    throw new Error('Failed to allocate GPU framebuffer');
+  }
 
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -4200,8 +3871,16 @@ function createRenderTarget(
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  const err = gl.getError();
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.bindTexture(gl.TEXTURE_2D, null);
+
+  if (status !== gl.FRAMEBUFFER_COMPLETE || err === gl.OUT_OF_MEMORY) {
+    gl.deleteFramebuffer(fbo);
+    gl.deleteTexture(tex);
+    throw new Error(`GPU framebuffer allocation failed at ${size}px`);
+  }
 
   return { fbo, tex, size };
 }
@@ -4213,7 +3892,7 @@ function deleteRenderTarget(gl: WebGL2RenderingContext, rt: RenderTarget | null)
 }
 
 // =========================================================================
-// MAIN WEBGL2 MULTI-LOD GRASS ENGINE
+// MAIN WEBGL2 UNIFIED MULTI-STYLE GRASS ENGINE (16px – 8K)
 // =========================================================================
 
 interface SliceSpec {
@@ -4236,14 +3915,14 @@ export class WebGLGrassEngine {
   private terrainProg: WebGLProgram;
   private weatherNoiseProg: WebGLProgram | null = null;
   private groundProg: WebGLProgram;
-  private grassProgHigh: WebGLProgram | null = null;
-  private grassProgMax: WebGLProgram | null = null;
-  private grassProgStylized: WebGLProgram | null = null;
+  private grassProgRaw: WebGLProgram | null = null;
+  private grassProgArt: WebGLProgram | null = null;
   private cloverProg: WebGLProgram;
   private compositeColorStdProg: WebGLProgram;
-  private compositeColorPixelProg: WebGLProgram | null = null;
+  private compositeColorStylizedProg: WebGLProgram | null = null;
   private compositeColorOilProg: WebGLProgram | null = null;
   private compositePbrProg: WebGLProgram | null = null;
+  private downsampleBlitProg: WebGLProgram | null = null;
   private playbackProg: WebGLProgram | null = null;
 
   private terrainRT: RenderTarget | null = null;
@@ -4251,6 +3930,7 @@ export class WebGLGrassEngine {
   private groundRT: RenderTarget | null = null;
   private grassRT: RenderTarget | null = null;
   private cloverRT: RenderTarget | null = null;
+  private compositeTempRT: RenderTarget | null = null;
 
   // Off-screen GPU frame cache for zero-stutter baked animation playback
   private bakeFbo: WebGLFramebuffer | null = null;
@@ -4263,8 +3943,7 @@ export class WebGLGrassEngine {
   private currentWorkRes = 0;
   private currentSeed = 0;
   private currentTile = false;
-  private currentLod: DetailLevel = 'high';
-  private currentFilterNearest = false;
+  private currentStyle: TextureStyle = 'raw';
   private hasTerrain = false;
   private hasWeatherNoise = false;
   private weatherNoiseSeed = -1;
@@ -4317,12 +3996,19 @@ export class WebGLGrassEngine {
       throw new Error('WebGL2 is not supported on this device or browser.');
     }
     this.gl = gl;
-    // Cap live preview FBOs safely at 4096px; 8K exports use seamless quadrant stitching!
-    this.maxTextureSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) as number);
+    // Allow true native 8K (8192×8192) live FBOs whenever the GPU hardware supports it;
+    // older 4K-capped GPUs automatically fall back to seamless 2×2 quadrant stitching on export.
+    const hwMaxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
+    const hwMaxRb = (gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number) || hwMaxTex;
+    const hwMaxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | number[] | null;
+    const hwMaxVpDim = hwMaxVp
+      ? Math.min(hwMaxVp[0] || hwMaxTex, hwMaxVp[1] || hwMaxTex)
+      : hwMaxTex;
+    this.maxTextureSize = Math.min(8192, hwMaxTex, hwMaxRb, hwMaxVpDim);
     this.emptyVao = gl.createVertexArray();
 
-    // Compile only the lightweight core startup shaders eagerly; LOD-specific,
-    // PBR, and playback programs compile lazily on first use to prevent GPU watchdog timeouts!
+    // Compile lightweight core startup shaders eagerly; style-specific, PBR, downsample,
+    // and playback programs compile lazily on first use to prevent GPU watchdog timeouts!
     this.terrainProg = createProgram(gl, FULLSCREEN_VS, TERRAIN_FS);
     this.groundProg = createProgram(gl, FULLSCREEN_VS, GROUND_FS);
     this.cloverProg = createProgram(gl, CLOVER_VS, CLOVER_FS);
@@ -4353,16 +4039,10 @@ export class WebGLGrassEngine {
     return map.get(name) ?? null;
   }
 
-  public computeEffectivePixelGrid(resolution: TextureResolution, p: GrassParams): number {
-    const scale = Math.max(1, Math.round(p.pixelSize));
-    return Math.max(16, Math.round(resolution / scale));
-  }
-
-  private ensureTargets(workRes: number, tile: boolean, nearest: boolean): boolean {
+  private ensureTargets(workRes: number, tile: boolean): boolean {
     const gl = this.gl;
-    const clampedRes = Math.max(16, Math.min(workRes, this.maxTextureSize));
+    const clampedRes = Math.max(256, Math.min(workRes, this.maxTextureSize));
     const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-    const filterMode = nearest ? gl.NEAREST : gl.LINEAR;
     let reallocated = false;
 
     if (!this.terrainRT) {
@@ -4392,13 +4072,37 @@ export class WebGLGrassEngine {
       deleteRenderTarget(gl, this.groundRT);
       deleteRenderTarget(gl, this.grassRT);
       deleteRenderTarget(gl, this.cloverRT);
+      deleteRenderTarget(gl, this.compositeTempRT);
+      this.groundRT = null;
+      this.grassRT = null;
+      this.cloverRT = null;
+      this.compositeTempRT = null;
 
-      this.groundRT = createRenderTarget(gl, clampedRes, wrapMode, filterMode);
-      this.grassRT = createRenderTarget(gl, clampedRes, wrapMode, filterMode);
-      this.cloverRT = createRenderTarget(gl, clampedRes, wrapMode, filterMode);
+      let allocatedRes = clampedRes;
+      try {
+        this.groundRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+        this.grassRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+        this.cloverRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+      } catch (err) {
+        deleteRenderTarget(gl, this.groundRT);
+        deleteRenderTarget(gl, this.grassRT);
+        deleteRenderTarget(gl, this.cloverRT);
+        this.groundRT = null;
+        this.grassRT = null;
+        this.cloverRT = null;
+        if (allocatedRes > 4096) {
+          // Graceful fallback if this device's GPU VRAM cannot hold three simultaneous 8K FBOs
+          allocatedRes = 4096;
+          this.maxTextureSize = Math.min(this.maxTextureSize, 4096);
+          this.groundRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+          this.grassRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+          this.cloverRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
+        } else {
+          throw err;
+        }
+      }
 
-      this.currentWorkRes = clampedRes;
-      this.currentFilterNearest = nearest;
+      this.currentWorkRes = allocatedRes;
       this.hasGround = false;
       this.hasGrass = false;
       this.hasClover = false;
@@ -4408,16 +4112,50 @@ export class WebGLGrassEngine {
         gl.bindTexture(gl.TEXTURE_2D, rt.tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
-        if (this.currentFilterNearest !== nearest) {
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
-        }
       }
-      this.currentFilterNearest = nearest;
+      if (this.compositeTempRT) {
+        gl.bindTexture(gl.TEXTURE_2D, this.compositeTempRT.tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+      }
     }
 
     gl.bindTexture(gl.TEXTURE_2D, null);
     return reallocated;
+  }
+
+  private ensureCompositeTempTarget(size: number, tile: boolean): RenderTarget | null {
+    const gl = this.gl;
+    const clamped = Math.max(64, Math.min(size, this.maxTextureSize));
+    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+
+    if (!this.compositeTempRT || this.compositeTempRT.size !== clamped) {
+      deleteRenderTarget(gl, this.compositeTempRT);
+      const tex = gl.createTexture();
+      const fbo = gl.createFramebuffer();
+      if (!tex || !fbo) return null;
+
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, clamped, clamped, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+
+      this.compositeTempRT = { fbo, tex, size: clamped };
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, this.compositeTempRT.tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+
+    return this.compositeTempRT;
   }
 
   private computeSunVectors(p: GrassParams) {
@@ -4444,31 +4182,29 @@ export class WebGLGrassEngine {
 
   private computeSlices(
     p: GrassParams,
-    detailLevel: DetailLevel,
-    pixelGridRes: number
+    style: TextureStyle
   ): { slices: SliceSpec[]; totalBlades: number } {
     let numSlices = Math.round(p.depthSlices);
     let densityMul = 1.0;
 
-    if (detailLevel === 'low') {
-      // Scale blade count smartly to pixel grid so 32px-256px stays clean & legible (never noisy mud)
-      numSlices = Math.max(3, Math.min(6, Math.round(numSlices * 0.5)));
-      const gridFactor = Math.min(1.0, Math.pow(pixelGridRes / 256, 1.15));
-      const simplifyMul = 1.0 - (p.pixelClusterSimplify / 100) * 0.58;
-      densityMul = Math.max(0.018, 0.36 * gridFactor * simplifyMul);
-    } else if (detailLevel === 'medium') {
+    if (style === 'painterly') {
       // Painterly oil: fewer, bolder brushstrokes scaling cleanly with thick brush sizes up to 4.5x
       numSlices = Math.max(4, Math.min(8, Math.round(numSlices * 0.65)));
       const brushComp = 1.0 / Math.pow(Math.max(0.75, p.oilBrushScale), 1.08);
       densityMul = 0.46 * brushComp;
-    } else if (detailLevel === 'max') {
-      // Max botanical: denser depth stratification & fuller lush foliage
-      numSlices = Math.min(22, Math.max(8, Math.round(numSlices * 1.45)));
-      densityMul = 1.16;
+    } else if (style === 'stylized') {
+      // Stylized anime / cartoon: bold graphic ribbon clumps that scale smoothly with Blade Boldness
+      numSlices = Math.max(4, Math.min(10, Math.round(numSlices * 0.72)));
+      const chunkComp = 1.0 / (1.0 + (p.stylizedChunkiness / 100) * 0.52);
+      densityMul = 0.62 * chunkComp;
+    } else {
+      // Unified Raw botanical detail (resolution-independent so 8K -> 16px stays 100% consistent)
+      numSlices = Math.max(4, Math.min(18, numSlices));
+      densityMul = 1.04;
     }
 
     const baseBladeTarget = Math.max(
-      detailLevel === 'low' ? 140 : 1200,
+      1200,
       Math.round(220000 * (p.density / 100) * densityMul)
     );
 
@@ -4483,16 +4219,13 @@ export class WebGLGrassEngine {
     const aoFactor = p.rootAO / 100;
     const shBaseAlpha =
       (p.shadowOpacity / 100) *
-      (detailLevel === 'low' ? 0.46 : detailLevel === 'medium' ? 0.36 : 0.42);
+      (style === 'painterly' ? 0.36 : style === 'stylized' ? 0.4 : 0.42);
 
     let totalBlades = 0;
     for (let s = 0; s < numSlices; s++) {
       const z = (s + 0.5) / numSlices;
       const w = 1.15 - z * 0.45;
-      const count = Math.max(
-        detailLevel === 'low' ? 24 : 80,
-        Math.round(baseBladeTarget * (w / totalWeight))
-      );
+      const count = Math.max(80, Math.round(baseBladeTarget * (w / totalWeight)));
       totalBlades += count;
 
       const layerBaseT = Math.max(
@@ -4526,8 +4259,7 @@ export class WebGLGrassEngine {
   private renderTerrainPass(
     p: GrassParams,
     seed: number,
-    tile: boolean,
-    detailLevel: DetailLevel
+    tile: boolean
   ): void {
     const gl = this.gl;
     if (!this.terrainRT) return;
@@ -4543,10 +4275,7 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.terrainProg, 'uLargeScale'), p.largeTerrainScale);
     gl.uniform1f(this.getLoc(this.terrainProg, 'uSmallRelief'), p.terrainRelief / 100);
     gl.uniform1f(this.getLoc(this.terrainProg, 'uSmallScale'), p.terrainScale);
-    gl.uniform1f(
-      this.getLoc(this.terrainProg, 'uMicro'),
-      detailLevel === 'low' ? 0 : p.terrainMicroBump / 100
-    );
+    gl.uniform1f(this.getLoc(this.terrainProg, 'uMicro'), p.terrainMicroBump / 100);
 
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -4589,8 +4318,7 @@ export class WebGLGrassEngine {
     p: GrassParams,
     seed: number,
     tile: boolean,
-    detailLevel: DetailLevel,
-    pixelGridRes: number,
+    style: TextureStyle,
     uvRect: [number, number, number, number] = [0, 0, 1, 1]
   ): void {
     const gl = this.gl;
@@ -4609,8 +4337,7 @@ export class WebGLGrassEngine {
     gl.uniform1i(this.getLoc(this.groundProg, 'uTerrain'), 0);
 
     gl.uniform4f(this.getLoc(this.groundProg, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
-    gl.uniform1i(this.getLoc(this.groundProg, 'uLod'), lodToInt(detailLevel));
-    gl.uniform1f(this.getLoc(this.groundProg, 'uPixelGridRes'), pixelGridRes);
+    gl.uniform1i(this.getLoc(this.groundProg, 'uStyle'), styleToInt(style));
     gl.uniform1ui(this.getLoc(this.groundProg, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(this.groundProg, 'uTile'), tile ? 1 : 0);
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilBri'), p.soilBrightness / 100);
@@ -4636,8 +4363,7 @@ export class WebGLGrassEngine {
     p: GrassParams,
     seed: number,
     tile: boolean,
-    detailLevel: DetailLevel,
-    pixelGridRes: number,
+    style: TextureStyle,
     uvRect: [number, number, number, number] = [0, 0, 1, 1],
     anim?: AnimationRenderState
   ): void {
@@ -4655,14 +4381,7 @@ export class WebGLGrassEngine {
     }
 
     const baseBladeTarget = Math.round(220000 * (p.density / 100));
-    let lodMul = 1.0;
-    if (detailLevel === 'low') {
-      lodMul = Math.max(0.06, Math.min(0.62, pixelGridRes / 320));
-    } else if (detailLevel === 'medium') {
-      lodMul = 0.68;
-    } else if (detailLevel === 'max') {
-      lodMul = 1.15;
-    }
+    const styleMul = style === 'painterly' ? 0.72 : style === 'stylized' ? 0.84 : 1.05;
 
     const { sunLx, sunLy, sunLz, sunShX, sunShY, shadowScale } = this.computeSunVectors(p);
     const reliefAmt = this.getCombinedRelief(p);
@@ -4675,7 +4394,7 @@ export class WebGLGrassEngine {
       0.86,
       (p.shadowOpacity / 100) *
         (p.plantShadow / 100) *
-        (detailLevel === 'low' ? 0.62 : detailLevel === 'medium' ? 0.58 : 0.68)
+        (style === 'painterly' ? 0.58 : style === 'stylized' ? 0.64 : 0.68)
     );
 
     gl.enable(gl.BLEND);
@@ -4693,8 +4412,7 @@ export class WebGLGrassEngine {
     }
 
     gl.uniform4f(this.getLoc(this.cloverProg, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
-    gl.uniform1i(this.getLoc(this.cloverProg, 'uLod'), lodToInt(detailLevel));
-    gl.uniform1f(this.getLoc(this.cloverProg, 'uPixelGridRes'), pixelGridRes);
+    gl.uniform1i(this.getLoc(this.cloverProg, 'uStyle'), styleToInt(style));
     gl.uniform1ui(this.getLoc(this.cloverProg, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(this.cloverProg, 'uTile'), tile ? 1 : 0);
     gl.uniform1f(this.getLoc(this.cloverProg, 'uScaleFactor'), p.grassScale);
@@ -4732,7 +4450,7 @@ export class WebGLGrassEngine {
     if (p.cloverFlecks > 0) {
       const cloverCount = Math.max(
         4,
-        Math.round(baseBladeTarget * 0.24 * (p.cloverFlecks / 100) * 0.014 * lodMul)
+        Math.round(baseBladeTarget * 0.24 * (p.cloverFlecks / 100) * 0.014 * styleMul)
       );
       gl.uniform1i(locKind, 0);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, cloverCount * wrapMultiplier);
@@ -4742,7 +4460,7 @@ export class WebGLGrassEngine {
     if (p.weeds > 0) {
       const weedCount = Math.max(
         3,
-        Math.round(baseBladeTarget * 0.24 * (p.weeds / 100) * 0.0052 * lodMul)
+        Math.round(baseBladeTarget * 0.24 * (p.weeds / 100) * 0.0052 * styleMul)
       );
       gl.uniform1i(locKind, 1);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, weedCount * wrapMultiplier);
@@ -4752,7 +4470,7 @@ export class WebGLGrassEngine {
     if (p.wildflowers > 0) {
       const flowerCount = Math.max(
         3,
-        Math.round(baseBladeTarget * 0.24 * (p.wildflowers / 100) * 0.0095 * lodMul)
+        Math.round(baseBladeTarget * 0.24 * (p.wildflowers / 100) * 0.0095 * styleMul)
       );
       gl.uniform1i(locKind, 2);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, flowerCount * wrapMultiplier);
@@ -4761,45 +4479,50 @@ export class WebGLGrassEngine {
     this.hasClover = true;
   }
 
-  private getGrassProgramForLod(detailLevel: DetailLevel): { prog: WebGLProgram; vertsPerInstance: number } {
-    if (detailLevel === 'max') {
-      if (!this.grassProgMax) {
-        this.grassProgMax = createProgram(this.gl, GRASS_MAX_VS, GRASS_MAX_FS);
+  private getGrassProgramForStyle(style: TextureStyle): { prog: WebGLProgram; vertsPerInstance: number } {
+    if (style === 'raw') {
+      if (!this.grassProgRaw) {
+        this.grassProgRaw = createProgram(this.gl, GRASS_RAW_VS, GRASS_RAW_FS);
       }
-      return { prog: this.grassProgMax, vertsPerInstance: 69 };
+      return { prog: this.grassProgRaw, vertsPerInstance: 69 };
     }
-    if (detailLevel === 'high') {
-      if (!this.grassProgHigh) {
-        this.grassProgHigh = createProgram(this.gl, GRASS_HIGH_VS, GRASS_HIGH_FS);
-      }
-      return { prog: this.grassProgHigh, vertsPerInstance: 33 };
+    if (!this.grassProgArt) {
+      this.grassProgArt = createProgram(this.gl, GRASS_ART_VS, GRASS_ART_FS);
     }
-    if (!this.grassProgStylized) {
-      this.grassProgStylized = createProgram(this.gl, GRASS_STYLIZED_VS, GRASS_STYLIZED_FS);
-    }
-    return { prog: this.grassProgStylized, vertsPerInstance: 21 };
+    return { prog: this.grassProgArt, vertsPerInstance: 21 };
   }
 
-  private getCompositeProgram(channel: PbrMapChannel | undefined, detailLevel: DetailLevel): WebGLProgram {
+  private getCompositeProgram(channel: PbrMapChannel | undefined, style: TextureStyle): WebGLProgram {
     if (mapChannelToInt(channel) !== 0) {
       if (!this.compositePbrProg) {
         this.compositePbrProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_PBR_FS);
       }
       return this.compositePbrProg;
     }
-    if (detailLevel === 'low') {
-      if (!this.compositeColorPixelProg) {
-        this.compositeColorPixelProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_COLOR_PIXEL_FS);
+    if (style === 'stylized') {
+      if (!this.compositeColorStylizedProg) {
+        this.compositeColorStylizedProg = createProgram(
+          this.gl,
+          FULLSCREEN_VS,
+          COMPOSITE_COLOR_STYLIZED_FS
+        );
       }
-      return this.compositeColorPixelProg;
+      return this.compositeColorStylizedProg;
     }
-    if (detailLevel === 'medium') {
+    if (style === 'painterly') {
       if (!this.compositeColorOilProg) {
         this.compositeColorOilProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_COLOR_OIL_FS);
       }
       return this.compositeColorOilProg;
     }
     return this.compositeColorStdProg;
+  }
+
+  private getDownsampleBlitProgram(): WebGLProgram {
+    if (!this.downsampleBlitProg) {
+      this.downsampleBlitProg = createProgram(this.gl, FULLSCREEN_VS, DOWNSAMPLE_BLIT_FS);
+    }
+    return this.downsampleBlitProg;
   }
 
   private getPlaybackProgram(): WebGLProgram {
@@ -4814,8 +4537,7 @@ export class WebGLGrassEngine {
     p: GrassParams,
     seed: number,
     tile: boolean,
-    detailLevel: DetailLevel,
-    pixelGridRes: number,
+    style: TextureStyle,
     uvRect: [number, number, number, number],
     anim?: AnimationRenderState
   ): void {
@@ -4837,15 +4559,20 @@ export class WebGLGrassEngine {
     const lenVar = p.lengthVar / 100;
 
     let maxLenUV = lenBaseUV * (1 + 0.65 * lenVar) * 1.15 * 1.15 * 1.18;
-    if (detailLevel === 'low') {
-      maxLenUV = Math.max(maxLenUV * 1.4, (4.0 / Math.max(16, pixelGridRes)));
-    } else if (detailLevel === 'medium') {
+    if (style === 'painterly') {
       maxLenUV *= 1.35 * Math.max(1, 0.76 + 0.24 * p.oilBrushScale);
+    } else if (style === 'stylized') {
+      maxLenUV *= 1.25 * (1 + (p.stylizedChunkiness / 100) * 0.35);
     }
     const maxCurveMul = 1.0 + (p.bladeCurvature / 100) * 0.9 + (p.bladeSBend / 100) * 0.6;
     const maxShadowMul = p.shadowOpacity > 0 ? shadowScale * 1.55 : 0;
-    const extraOilWidth = detailLevel === 'medium' ? widthBaseUV * 10 * Math.max(1, p.oilBrushScale) : 0;
-    const wrapMargin = Math.min(1.0, maxLenUV * (maxCurveMul + maxShadowMul) + widthBaseUV * 6 + extraOilWidth);
+    const extraArtWidth =
+      style === 'painterly'
+        ? widthBaseUV * 10 * Math.max(1, p.oilBrushScale)
+        : style === 'stylized'
+          ? widthBaseUV * 8 * (1 + (p.stylizedChunkiness / 100) * 0.85)
+          : 0;
+    const wrapMargin = Math.min(1.0, maxLenUV * (maxCurveMul + maxShadowMul) + widthBaseUV * 6 + extraArtWidth);
 
     const dryProb = p.dryStrawMix / 100;
     const emProb = dryProb + p.emeraldMix / 100;
@@ -4911,27 +4638,26 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(prog, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
     gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), reliefAmt);
 
-    if (detailLevel === 'max') {
+    if (style === 'raw') {
       gl.uniform1f(this.getLoc(prog, 'uMaxSubsurface'), p.maxSubsurface / 100);
       gl.uniform1f(this.getLoc(prog, 'uMaxLeafVeins'), p.maxLeafVeins / 100);
-    } else if (detailLevel === 'low' || detailLevel === 'medium') {
-      gl.uniform1i(this.getLoc(prog, 'uLod'), lodToInt(detailLevel));
-      gl.uniform1f(this.getLoc(prog, 'uPixelGridRes'), pixelGridRes);
-      gl.uniform1f(this.getLoc(prog, 'uPixelCluster'), p.pixelClusterSimplify / 100);
+    } else {
+      gl.uniform1i(this.getLoc(prog, 'uStyle'), styleToInt(style));
       gl.uniform1f(this.getLoc(prog, 'uOilBrushScale'), p.oilBrushScale);
       gl.uniform1i(this.getLoc(prog, 'uOilBrushType'), Math.round(p.oilBrushType));
       gl.uniform1f(this.getLoc(prog, 'uOilColorJitter'), p.oilColorJitter / 100);
       gl.uniform1f(this.getLoc(prog, 'uOilWetness'), p.oilWetness / 100);
+      gl.uniform1f(this.getLoc(prog, 'uStylizedChunkiness'), p.stylizedChunkiness / 100);
     }
 
     gl.bindVertexArray(this.emptyVao);
   }
 
   // -----------------------------------------------------------------------
-  // PASS 5: <0.5ms Compositor + Grading + Pixel Art + Oil Paint + Grid
+  // PASS 5: <0.5ms Compositor + Raw/Painterly/Stylized + Mipmap Downsample
   // -----------------------------------------------------------------------
   public compositeToCanvas(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -4941,13 +4667,12 @@ export class WebGLGrassEngine {
     uvRect: [number, number, number, number] = [0, 0, 1, 1]
   ): void {
     if (this.disposed || this.gl.isContextLost() || !this.groundRT || !this.grassRT || !this.cloverRT) return;
-    const gl = this.gl;
 
     let targetSize: number;
     if (outputSize !== undefined) {
       targetSize = Math.max(16, Math.min(outputSize, this.maxTextureSize));
-    } else if (detailLevel === 'low') {
-      // In Low mode, keep exact native resolution at 1×1, and scale up cleanly during 2×2..4×4 preview so tiles stay razor-sharp!
+    } else if (resolution < this.currentWorkRes) {
+      // For low resolutions (16px..384px), render exact native size at 1×1 and scale cleanly for 2×2..4×4 tiled preview
       targetSize =
         view.tileGrid > 1
           ? Math.min(this.maxTextureSize, Math.max(256, resolution * view.tileGrid))
@@ -4961,12 +4686,17 @@ export class WebGLGrassEngine {
       this.canvas.height = targetSize;
     }
 
+    const outTileRes =
+      outputSize !== undefined && view.tileGrid <= 1
+        ? Math.min(resolution, targetSize)
+        : Math.min(resolution, this.maxTextureSize);
+
     this.compositeToFramebuffer(
       null,
       targetSize,
-      detailLevel,
+      style,
       p,
-      resolution,
+      outTileRes,
       seed,
       tile,
       view,
@@ -4977,9 +4707,8 @@ export class WebGLGrassEngine {
   private drawCompositeChannel(
     channel: PbrMapChannel | undefined,
     targetSize: number,
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
-    pixelGridRes: number,
     seed: number,
     tile: boolean,
     view: RenderViewOptions,
@@ -4990,7 +4719,7 @@ export class WebGLGrassEngine {
     if (!this.groundRT || !this.grassRT || !this.cloverRT) return;
     const gl = this.gl;
     const channelId = mapChannelToInt(channel);
-    const prog = this.getCompositeProgram(channel, detailLevel);
+    const prog = this.getCompositeProgram(channel, style);
 
     gl.useProgram(prog);
 
@@ -5019,13 +4748,12 @@ export class WebGLGrassEngine {
     }
 
     // Shared compositor & weather uniforms
-    gl.uniform1i(this.getLoc(prog, 'uLod'), lodToInt(detailLevel));
+    gl.uniform1i(this.getLoc(prog, 'uStyle'), styleToInt(style));
     gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1f(this.getLoc(prog, 'uWorkRes'), this.currentWorkRes);
     gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), this.getCombinedRelief(p));
     gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
     gl.uniform1ui(this.getLoc(prog, 'uSeed'), seed >>> 0);
-    gl.uniform1f(this.getLoc(prog, 'uPixelGridRes'), pixelGridRes);
     gl.uniform2f(this.getLoc(prog, 'uSunDirXY'), sunLx, sunLy);
 
     gl.uniform1f(this.getLoc(prog, 'uWetness'), (p.wetness ?? 0) / 100);
@@ -5060,15 +4788,15 @@ export class WebGLGrassEngine {
       gl.uniform1f(this.getLoc(prog, 'uWindRad'), (-p.windDir * Math.PI) / 180);
       gl.uniform1f(this.getLoc(prog, 'uAnimCloudDrift'), (p.animCloudDrift ?? 0) / 100);
 
-      if (detailLevel === 'low') {
-        gl.uniform1i(this.getLoc(prog, 'uPixelPaletteStyle'), Math.round(p.pixelPaletteStyle));
-        gl.uniform1f(this.getLoc(prog, 'uPixelColors'), p.pixelPaletteColors);
-        gl.uniform1f(this.getLoc(prog, 'uPixelHueRamp'), p.pixelHueRamp / 100);
-        gl.uniform1i(this.getLoc(prog, 'uPixelDitherPattern'), Math.round(p.pixelDitherPattern));
-        gl.uniform1f(this.getLoc(prog, 'uPixelDitherAmt'), p.pixelDitherAmount / 100);
-        gl.uniform1f(this.getLoc(prog, 'uPixelOutline'), p.pixelOutline / 100);
-        gl.uniform1f(this.getLoc(prog, 'uPixelContrast'), p.pixelContrast / 100);
-      } else if (detailLevel === 'medium') {
+      if (style === 'stylized') {
+        gl.uniform1i(this.getLoc(prog, 'uStylizedLook'), Math.round(p.stylizedLook));
+        gl.uniform1f(this.getLoc(prog, 'uStylizedBands'), p.stylizedBands);
+        gl.uniform1f(this.getLoc(prog, 'uStylizedBandSoft'), p.stylizedBandSoftness / 100);
+        gl.uniform1f(this.getLoc(prog, 'uStylizedOutline'), p.stylizedOutline / 100);
+        gl.uniform1f(this.getLoc(prog, 'uStylizedHueShift'), p.stylizedHueShift / 100);
+        gl.uniform1f(this.getLoc(prog, 'uStylizedSimplify'), p.stylizedSimplify / 100);
+        gl.uniform1f(this.getLoc(prog, 'uStylizedRimPop'), p.stylizedRimPop / 100);
+      } else if (style === 'painterly') {
         gl.uniform1i(this.getLoc(prog, 'uOilBrushType'), Math.round(p.oilBrushType));
         gl.uniform1i(this.getLoc(prog, 'uOilPaintStyle'), Math.round(p.oilPaintStyle));
         gl.uniform1f(this.getLoc(prog, 'uOilBrushScale'), p.oilBrushScale);
@@ -5084,12 +4812,90 @@ export class WebGLGrassEngine {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
+  private drawDownsampledChannel(
+    targetFbo: WebGLFramebuffer | null,
+    targetSize: number,
+    channel: PbrMapChannel | undefined,
+    style: TextureStyle,
+    p: GrassParams,
+    outTileRes: number,
+    seed: number,
+    tile: boolean,
+    view: RenderViewOptions,
+    uvRect: [number, number, number, number],
+    sunLx: number,
+    sunLy: number,
+    scissorRect?: [number, number, number, number]
+  ): void {
+    const gl = this.gl;
+    const tempRT = this.ensureCompositeTempTarget(this.currentWorkRes, tile);
+    if (!tempRT) return;
+
+    // Step 1: Composite full supersampled single-tile channel into mipmapped temp FBO
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tempRT.fbo);
+    gl.viewport(0, 0, tempRT.size, tempRT.size);
+    gl.disable(gl.BLEND);
+
+    this.drawCompositeChannel(
+      channel,
+      tempRT.size,
+      style,
+      p,
+      seed,
+      tile,
+      {
+        tileGrid: 1,
+        showSeams: false,
+        mapChannel: channel,
+        anim: view.anim,
+      },
+      uvRect,
+      sunLx,
+      sunLy
+    );
+
+    // Step 2: Generate hardware mipmap chain on supersampled FBO for alias-free area averaging
+    gl.bindTexture(gl.TEXTURE_2D, tempRT.tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+
+    // Step 3: Blit area-averaged downsampled result to destination FBO with optional tiling/seams & normal re-norm
+    const dstW = targetFbo === null ? Math.max(1, gl.drawingBufferWidth) : targetSize;
+    const dstH = targetFbo === null ? Math.max(1, gl.drawingBufferHeight) : targetSize;
+    const dstCanvasSize = targetFbo === null ? Math.min(dstW, dstH) : targetSize;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, dstW, dstH);
+    if (scissorRect) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(scissorRect[0], scissorRect[1], scissorRect[2], scissorRect[3]);
+    }
+
+    const blitProg = this.getDownsampleBlitProgram();
+    gl.useProgram(blitProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tempRT.tex);
+    gl.uniform1i(this.getLoc(blitProg, 'uSrcTex'), 0);
+    gl.uniform1f(this.getLoc(blitProg, 'uSrcRes'), tempRT.size);
+    gl.uniform1f(this.getLoc(blitProg, 'uOutRes'), outTileRes);
+    gl.uniform1i(this.getLoc(blitProg, 'uTileGrid'), view.tileGrid);
+    gl.uniform1i(this.getLoc(blitProg, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1f(this.getLoc(blitProg, 'uCanvasSize'), dstCanvasSize);
+    gl.uniform1i(this.getLoc(blitProg, 'uIsNormalMap'), mapChannelToInt(channel) === 1 ? 1 : 0);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (scissorRect) {
+      gl.disable(gl.SCISSOR_TEST);
+    }
+  }
+
   private compositeToFramebuffer(
     targetFbo: WebGLFramebuffer | null,
     targetSize: number,
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
-    resolution: TextureResolution,
+    outTileRes: number,
     seed: number,
     tile: boolean,
     view: RenderViewOptions,
@@ -5099,25 +4905,60 @@ export class WebGLGrassEngine {
     const gl = this.gl;
 
     this.ensureWeatherNoise(seed, tile);
-
     const { sunLx, sunLy } = this.computeSunVectors(p);
-    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
-    gl.viewport(0, 0, targetSize, targetSize);
-    gl.disable(gl.BLEND);
+    const dstW = targetFbo === null ? Math.max(1, gl.drawingBufferWidth) : targetSize;
+    const dstH = targetFbo === null ? Math.max(1, gl.drawingBufferHeight) : targetSize;
+    const dstCanvasSize = targetFbo === null ? Math.min(dstW, dstH) : targetSize;
 
-    if (view.splitChannel) {
-      const splitPx = Math.max(0, Math.min(targetSize, Math.round((view.splitPos ?? 0.5) * targetSize)));
-      gl.enable(gl.SCISSOR_TEST);
-      if (splitPx > 0) {
-        gl.scissor(0, 0, splitPx, targetSize);
-        this.drawCompositeChannel(
-          view.mapChannel,
+    const isFullTile = uvRect[2] > 0.999 && uvRect[3] > 0.999;
+    const needsDownsample = isFullTile && outTileRes < this.currentWorkRes;
+
+    if (needsDownsample) {
+      if (view.splitChannel) {
+        const splitPx = Math.max(0, Math.min(dstW, Math.round((view.splitPos ?? 0.5) * dstW)));
+        if (splitPx > 0) {
+          this.drawDownsampledChannel(
+            targetFbo,
+            targetSize,
+            view.mapChannel,
+            style,
+            p,
+            outTileRes,
+            seed,
+            tile,
+            view,
+            uvRect,
+            sunLx,
+            sunLy,
+            [0, 0, splitPx, dstH]
+          );
+        }
+        if (splitPx < dstW) {
+          this.drawDownsampledChannel(
+            targetFbo,
+            targetSize,
+            view.splitChannel,
+            style,
+            p,
+            outTileRes,
+            seed,
+            tile,
+            view,
+            uvRect,
+            sunLx,
+            sunLy,
+            [splitPx, 0, dstW - splitPx, dstH]
+          );
+        }
+      } else {
+        this.drawDownsampledChannel(
+          targetFbo,
           targetSize,
-          detailLevel,
+          view.mapChannel,
+          style,
           p,
-          pixelGridRes,
+          outTileRes,
           seed,
           tile,
           view,
@@ -5126,14 +4967,38 @@ export class WebGLGrassEngine {
           sunLy
         );
       }
-      if (splitPx < targetSize) {
-        gl.scissor(splitPx, 0, targetSize - splitPx, targetSize);
+      return;
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, dstW, dstH);
+    gl.disable(gl.BLEND);
+
+    if (view.splitChannel) {
+      const splitPx = Math.max(0, Math.min(dstW, Math.round((view.splitPos ?? 0.5) * dstW)));
+      gl.enable(gl.SCISSOR_TEST);
+      if (splitPx > 0) {
+        gl.scissor(0, 0, splitPx, dstH);
+        this.drawCompositeChannel(
+          view.mapChannel,
+          dstCanvasSize,
+          style,
+          p,
+          seed,
+          tile,
+          view,
+          uvRect,
+          sunLx,
+          sunLy
+        );
+      }
+      if (splitPx < dstW) {
+        gl.scissor(splitPx, 0, dstW - splitPx, dstH);
         this.drawCompositeChannel(
           view.splitChannel,
-          targetSize,
-          detailLevel,
+          dstCanvasSize,
+          style,
           p,
-          pixelGridRes,
           seed,
           tile,
           view,
@@ -5146,10 +5011,9 @@ export class WebGLGrassEngine {
     } else {
       this.drawCompositeChannel(
         view.mapChannel,
-        targetSize,
-        detailLevel,
+        dstCanvasSize,
+        style,
         p,
-        pixelGridRes,
         seed,
         tile,
         view,
@@ -5171,7 +5035,7 @@ export class WebGLGrassEngine {
 
     const {
       scope,
-      detailLevel,
+      style,
       params: p,
       resolution,
       workResolution,
@@ -5185,22 +5049,23 @@ export class WebGLGrassEngine {
     } = options;
 
     const tStart = performance.now();
-    const isLow = detailLevel === 'low';
-    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
 
-    // Low mode renders FBOs at exact effective pixel grid; 8K previews smoothly up to maxTextureSize (4K)
-    const desiredWorkRes = isLow
-      ? Math.min(pixelGridRes, this.maxTextureSize)
-      : Math.min(workResolution ?? resolution, this.maxTextureSize);
+    // Always render internal FBOs at a supersampled floor (>= 512px for normal renders,
+    // >= 256px when an explicit workResolution requests fast animation bake) so every
+    // resolution step down from 8K -> 4K -> ... -> 32px -> 16px faithfully adheres to its step up!
+    const desiredWorkRes =
+      workResolution !== undefined
+        ? Math.max(256, Math.min(workResolution, this.maxTextureSize))
+        : Math.max(512, Math.min(resolution, this.maxTextureSize));
 
-    const reallocated = this.ensureTargets(desiredWorkRes, tile, isLow);
-    const lodChanged = detailLevel !== this.currentLod;
+    const reallocated = this.ensureTargets(desiredWorkRes, tile);
+    const styleChanged = style !== this.currentStyle;
     const globalChanged =
-      reallocated || seed !== this.currentSeed || tile !== this.currentTile || lodChanged;
+      reallocated || seed !== this.currentSeed || tile !== this.currentTile || styleChanged;
 
     this.currentSeed = seed;
     this.currentTile = tile;
-    this.currentLod = detailLevel;
+    this.currentStyle = style;
 
     const needTerrain =
       !this.hasTerrain || globalChanged || scope === 'all' || scope === 'terrain';
@@ -5224,18 +5089,18 @@ export class WebGLGrassEngine {
     this.ensureWeatherNoise(seed, tile);
 
     if (needTerrain) {
-      this.renderTerrainPass(p, seed, tile, detailLevel);
+      this.renderTerrainPass(p, seed, tile);
     }
     if (needGround) {
-      this.renderGroundPass(p, seed, tile, detailLevel, pixelGridRes);
+      this.renderGroundPass(p, seed, tile, style);
     }
     if (needClover && !needGrass) {
-      this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, [0, 0, 1, 1], view.anim);
+      this.renderCloverPass(p, seed, tile, style, [0, 0, 1, 1], view.anim);
     }
 
     if (!needGrass) {
       if (!suppressCanvasComposite) {
-        this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
+        this.compositeToCanvas(style, p, resolution, seed, tile, view);
       }
       onComplete?.(performance.now() - tStart, 0);
       return { cancel: () => {} };
@@ -5244,8 +5109,8 @@ export class WebGLGrassEngine {
     const gl = this.gl;
     if (!this.grassRT || !this.terrainRT) return { cancel: () => {} };
 
-    const { slices, totalBlades } = this.computeSlices(p, detailLevel, pixelGridRes);
-    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForLod(detailLevel);
+    const { slices, totalBlades } = this.computeSlices(p, style);
+    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.grassRT.fbo);
     gl.viewport(0, 0, this.grassRT.size, this.grassRT.size);
@@ -5265,17 +5130,19 @@ export class WebGLGrassEngine {
     const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
 
     const wrapMultiplier = tile ? 9 : 1;
-    // Budget GPU work by total vertex equivalents (accounting for 9x tile wrap AND 69-vert Max blades!)
-    // so heavy Max/4K/Tiled renders stay silky smooth and NEVER trigger a GPU TDR timeout crash.
+    // Budget GPU work by total vertex equivalents (accounting for 9x tile wrap AND 69-vert Raw blades!)
+    // so heavy 4K/Tiled renders stay silky smooth and NEVER trigger a GPU TDR timeout crash.
     const instWeight = wrapMultiplier * (vertsPerInstance / 33);
     const effectiveCost = totalBlades * instWeight;
 
     const costBudgetPerFrame =
-      this.currentWorkRes >= 3072
-        ? 52000
-        : this.currentWorkRes >= 2048
-          ? 92000
-          : 145000;
+      this.currentWorkRes >= 6144
+        ? 24000
+        : this.currentWorkRes >= 3072
+          ? 52000
+          : this.currentWorkRes >= 2048
+            ? 92000
+            : 145000;
 
     const bladesPerFrame = Math.max(
       1200,
@@ -5286,12 +5153,10 @@ export class WebGLGrassEngine {
       Math.min(bladesPerFrame, Math.floor(42000 / instWeight))
     );
 
-    const runSync =
-      effectiveCost <= 150000 &&
-      (this.currentWorkRes <= 1024 || detailLevel === 'low');
+    const runSync = effectiveCost <= 150000 && this.currentWorkRes <= 1024;
 
     if (runSync) {
-      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
+      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim);
       for (let s = 0; s < slices.length; s++) {
         const L = slices[s];
         gl.uniform1ui(locSliceIdx, s >>> 0);
@@ -5313,16 +5178,16 @@ export class WebGLGrassEngine {
 
       this.hasGrass = true;
       if (needClover) {
-        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
+        this.renderCloverPass(p, seed, tile, style, fullUvRect, view.anim);
       }
       if (!suppressCanvasComposite) {
-        this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
+        this.compositeToCanvas(style, p, resolution, seed, tile, view);
       }
       onComplete?.(performance.now() - tStart, totalBlades);
       return { cancel: () => {} };
     }
 
-    // Smooth vertex-budgeted RAF dispatch for heavy 2K/3K/4K/Max/Tiled renders so GPU never stalls
+    // Smooth vertex-budgeted RAF dispatch for heavy 2K/3K/4K/Tiled renders so GPU never stalls
     let cancelled = false;
     let rafId = 0;
     let sliceIdx = 0;
@@ -5343,7 +5208,7 @@ export class WebGLGrassEngine {
       if (cancelled || this.disposed || gl.isContextLost()) return;
       frameTick++;
 
-      this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
+      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim);
       let dispatchedThisFrame = 0;
 
       while (sliceIdx < slices.length && dispatchedThisFrame < bladesPerFrame) {
@@ -5379,11 +5244,15 @@ export class WebGLGrassEngine {
         // Composite live progress cleanly (skipped during off-screen baking so partial frames never flash!)
         if (!suppressCanvasComposite) {
           const shouldComposite =
-            detailLevel === 'medium' && this.currentWorkRes >= 3072
-              ? frameTick % 3 === 1
-              : true;
+            this.currentWorkRes >= 6144
+              ? style === 'painterly' || style === 'stylized'
+                ? frameTick % 6 === 1
+                : frameTick % 3 === 1
+              : (style === 'painterly' || style === 'stylized') && this.currentWorkRes >= 3072
+                ? frameTick % 3 === 1
+                : true;
           if (shouldComposite) {
-            this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
+            this.compositeToCanvas(style, p, resolution, seed, tile, view);
           }
         }
         gl.flush();
@@ -5398,10 +5267,10 @@ export class WebGLGrassEngine {
       } else {
         this.hasGrass = true;
         if (needClover) {
-          this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, fullUvRect, view.anim);
+          this.renderCloverPass(p, seed, tile, style, fullUvRect, view.anim);
         }
         if (!suppressCanvasComposite) {
-          this.compositeToCanvas(detailLevel, p, resolution, seed, tile, view);
+          this.compositeToCanvas(style, p, resolution, seed, tile, view);
         }
         gl.flush();
         if (this.activeCancel === cancel) this.activeCancel = null;
@@ -5464,10 +5333,9 @@ export class WebGLGrassEngine {
     }
 
     const {
-      detailLevel,
+      style,
       params: p,
       resolution,
-      bakeResolution,
       frameCount,
       seed,
       tile,
@@ -5478,13 +5346,10 @@ export class WebGLGrassEngine {
     } = options;
 
     const totalFrames = Math.max(2, Math.round(frameCount));
-    const isLow = detailLevel === 'low';
-    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
-    const bakeSize = Math.max(
-      16,
-      Math.min(isLow ? Math.min(pixelGridRes, bakeResolution) : bakeResolution, this.maxTextureSize)
-    );
-    const filterMode = isLow ? gl.NEAREST : gl.LINEAR;
+    const bakeSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
+    const workResForBake = Math.max(512, Math.min(resolution, this.maxTextureSize));
+    const isLowResCrisp = bakeSize <= 256;
+    const filterMode = isLowResCrisp ? gl.NEAREST : gl.LINEAR;
     const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
 
     const newFrames: WebGLTexture[] = [];
@@ -5510,10 +5375,10 @@ export class WebGLGrassEngine {
           let finished = false;
           const handle = this.renderDirty({
             scope: f === 0 ? 'all' : tickScope,
-            detailLevel,
+            style,
             params: p,
             resolution,
-            workResolution: bakeSize,
+            workResolution: workResForBake,
             seed,
             tile,
             view: frameView,
@@ -5553,6 +5418,9 @@ export class WebGLGrassEngine {
           return false;
         }
 
+        while (gl.getError() !== gl.NO_ERROR) {
+          // clear prior errors before verifying frame texture alloc
+        }
         const tex = gl.createTexture();
         if (!tex) {
           for (const t of newFrames) gl.deleteTexture(t);
@@ -5575,6 +5443,12 @@ export class WebGLGrassEngine {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
 
+        if (gl.getError() === gl.OUT_OF_MEMORY) {
+          gl.deleteTexture(tex);
+          for (const t of newFrames) gl.deleteTexture(t);
+          return false;
+        }
+
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
         gl.framebufferTexture2D(
           gl.FRAMEBUFFER,
@@ -5587,9 +5461,9 @@ export class WebGLGrassEngine {
         this.compositeToFramebuffer(
           this.bakeFbo,
           bakeSize,
-          detailLevel,
+          style,
           p,
-          resolution,
+          bakeSize,
           seed,
           tile,
           frameView
@@ -5613,7 +5487,7 @@ export class WebGLGrassEngine {
           pct: Math.round(((f + 1) / totalFrames) * 100),
         });
 
-        // Yield 1 animation frame between baked frames so UI & iPad GPU stay silky responsive
+        // Yield 1 animation frame between baked frames so UI & GPU stay responsive
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
 
@@ -5647,10 +5521,9 @@ export class WebGLGrassEngine {
     this.activeCancel = null;
 
     const {
-      detailLevel,
+      style,
       params: p,
       resolution,
-      bakeResolution,
       frameCount,
       seed,
       tile,
@@ -5661,17 +5534,9 @@ export class WebGLGrassEngine {
     } = options;
 
     const totalFrames = Math.max(2, Math.round(frameCount));
-    const isLow = detailLevel === 'low';
-    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
-    // Cap per-frame 5-map 3D resolution cleanly for desktop & iPad VRAM budgets
-    const max3DSize = totalFrames > 20 ? 384 : 512;
-    const bakeSize = Math.max(
-      16,
-      Math.min(
-        isLow ? Math.min(pixelGridRes, bakeResolution) : Math.min(bakeResolution, max3DSize),
-        this.maxTextureSize
-      )
-    );
+    const bakeSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
+    const workResForBake = Math.max(512, Math.min(resolution, this.maxTextureSize));
+    const isLowResCrisp = bakeSize <= 256;
 
     const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
     const pbrFrames: PbrSnapshotSet[] = [];
@@ -5695,10 +5560,10 @@ export class WebGLGrassEngine {
           let finished = false;
           const handle = this.renderDirty({
             scope: f === 0 ? 'all' : tickScope,
-            detailLevel,
+            style,
             params: p,
             resolution,
-            workResolution: bakeSize,
+            workResolution: workResForBake,
             seed,
             tile,
             view: frameView,
@@ -5740,7 +5605,7 @@ export class WebGLGrassEngine {
         const snap = {} as PbrSnapshotSet;
         for (const ch of channels) {
           this.compositeToCanvas(
-            detailLevel,
+            style,
             p,
             resolution,
             seed,
@@ -5750,13 +5615,17 @@ export class WebGLGrassEngine {
           );
           gl.finish();
 
+          const actualSize = Math.max(
+            16,
+            Math.min(bakeSize, gl.drawingBufferWidth || bakeSize, gl.drawingBufferHeight || bakeSize)
+          );
           const out = document.createElement('canvas');
-          out.width = bakeSize;
-          out.height = bakeSize;
+          out.width = actualSize;
+          out.height = actualSize;
           const ctx = out.getContext('2d', { alpha: false });
           if (ctx) {
-            ctx.imageSmoothingEnabled = !isLow;
-            ctx.drawImage(this.canvas, 0, 0, bakeSize, bakeSize);
+            ctx.imageSmoothingEnabled = !isLowResCrisp;
+            ctx.drawImage(this.canvas, 0, 0, actualSize, actualSize);
           }
           snap[ch] = out;
         }
@@ -5776,7 +5645,7 @@ export class WebGLGrassEngine {
         return null;
       }
 
-      this.compositeToCanvas(detailLevel, p, resolution, seed, tile, restoreView);
+      this.compositeToCanvas(style, p, resolution, seed, tile, restoreView);
       return pbrFrames;
     } catch {
       return null;
@@ -5790,7 +5659,7 @@ export class WebGLGrassEngine {
   public presentBakedFrame(
     frameIndex: number,
     view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>,
-    detailLevel: DetailLevel
+    resolution: TextureResolution
   ): boolean {
     if (this.disposed || this.gl.isContextLost() || this.bakedFrames.length === 0) return false;
     const gl = this.gl;
@@ -5799,22 +5668,25 @@ export class WebGLGrassEngine {
     const tex = this.bakedFrames[idx];
 
     const grid = Math.max(1, view.tileGrid);
-    const targetSize =
-      detailLevel === 'low'
-        ? grid > 1
-          ? Math.min(this.maxTextureSize, Math.max(256, this.bakedResolution * grid))
-          : this.bakedResolution
-        : grid > 1
-          ? Math.min(this.maxTextureSize, Math.max(512, this.bakedResolution * Math.min(grid, 2)))
-          : Math.max(256, this.bakedResolution);
+    const isLowResCrisp = resolution <= 256 || this.bakedResolution <= 256;
+    const targetSize = isLowResCrisp
+      ? grid > 1
+        ? Math.min(this.maxTextureSize, Math.max(256, this.bakedResolution * grid))
+        : this.bakedResolution
+      : grid > 1
+        ? Math.min(this.maxTextureSize, Math.max(512, this.bakedResolution * Math.min(grid, 2)))
+        : Math.max(256, this.bakedResolution);
 
     if (this.canvas.width !== targetSize || this.canvas.height !== targetSize) {
       this.canvas.width = targetSize;
       this.canvas.height = targetSize;
     }
 
+    const vpW = Math.max(1, gl.drawingBufferWidth);
+    const vpH = Math.max(1, gl.drawingBufferHeight);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, targetSize, targetSize);
+    gl.viewport(0, 0, vpW, vpH);
     gl.disable(gl.BLEND);
 
     const playbackProg = this.getPlaybackProgram();
@@ -5824,7 +5696,7 @@ export class WebGLGrassEngine {
     gl.uniform1i(this.getLoc(playbackProg, 'uFrameTex'), 0);
     gl.uniform1i(this.getLoc(playbackProg, 'uTileGrid'), grid);
     gl.uniform1i(this.getLoc(playbackProg, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1f(this.getLoc(playbackProg, 'uCanvasSize'), targetSize);
+    gl.uniform1f(this.getLoc(playbackProg, 'uCanvasSize'), Math.min(vpW, vpH));
 
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -5836,7 +5708,7 @@ export class WebGLGrassEngine {
    * multi-tile preview or another PBR map channel is active.
    */
   public withSingleTileFrame<T>(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -5846,23 +5718,24 @@ export class WebGLGrassEngine {
   ): T {
     const needsSwitch =
       currentView.tileGrid > 1 ||
+      currentView.showSeams ||
       (currentView.mapChannel && currentView.mapChannel !== 'albedo') ||
       Boolean(currentView.splitChannel);
     if (needsSwitch) {
       this.compositeToCanvas(
-        detailLevel,
+        style,
         p,
         resolution,
         seed,
         tile,
         { tileGrid: 1, showSeams: false, mapChannel: 'albedo', anim: currentView.anim },
-        detailLevel === 'low' ? resolution : this.currentWorkRes
+        Math.min(resolution, this.maxTextureSize)
       );
       this.gl.finish();
     }
     const result = fn(this.canvas);
     if (needsSwitch) {
-      this.compositeToCanvas(detailLevel, p, resolution, seed, tile, currentView);
+      this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
     }
     return result;
   }
@@ -5872,13 +5745,13 @@ export class WebGLGrassEngine {
    * canvases for the real-time interactive 3D PBR material preview.
    */
   public capturePbrMapsFor3D(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
     tile: boolean,
     currentView: RenderViewOptions,
-    previewSize = 1024
+    previewSize: number = resolution
   ): PbrSnapshotSet | null {
     if (
       this.disposed ||
@@ -5890,17 +5763,19 @@ export class WebGLGrassEngine {
       return null;
     }
 
-    const size =
-      detailLevel === 'low'
-        ? Math.max(32, Math.min(previewSize, resolution))
-        : Math.max(256, Math.min(previewSize, this.currentWorkRes || previewSize));
+    const effectiveRes =
+      resolution <= 512
+        ? resolution
+        : Math.min(resolution, this.currentWorkRes || resolution);
+    const size = Math.max(16, Math.min(previewSize, effectiveRes, this.maxTextureSize));
+    const isLowResCrisp = resolution <= 256;
 
     const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
     const result = {} as PbrSnapshotSet;
 
     for (const ch of channels) {
       this.compositeToCanvas(
-        detailLevel,
+        style,
         p,
         resolution,
         seed,
@@ -5910,19 +5785,27 @@ export class WebGLGrassEngine {
       );
       this.gl.finish();
 
+      const actualSize = Math.max(
+        16,
+        Math.min(
+          size,
+          this.gl.drawingBufferWidth || size,
+          this.gl.drawingBufferHeight || size
+        )
+      );
       const out = document.createElement('canvas');
-      out.width = size;
-      out.height = size;
+      out.width = actualSize;
+      out.height = actualSize;
       const ctx = out.getContext('2d', { alpha: false });
       if (ctx) {
-        ctx.imageSmoothingEnabled = detailLevel !== 'low';
-        ctx.drawImage(this.canvas, 0, 0, size, size);
+        ctx.imageSmoothingEnabled = !isLowResCrisp;
+        ctx.drawImage(this.canvas, 0, 0, actualSize, actualSize);
       }
       result[ch] = out;
     }
 
     // Restore the 2D preview canvas to the user's current view
-    this.compositeToCanvas(detailLevel, p, resolution, seed, tile, currentView);
+    this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
     return result;
   }
 
@@ -5932,7 +5815,7 @@ export class WebGLGrassEngine {
    * GPU UV-quadrant tiles stitched onto an offscreen canvas so 8K export works reliably everywhere!
    */
   public async exportPNGBlob(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -5946,7 +5829,7 @@ export class WebGLGrassEngine {
     // Seamless tiled GPU quadrant bake for 8K (or whenever target > maxTextureSize)
     if (resolution > this.maxTextureSize) {
       const maps = await this.exportTiledHighResPbrMaps(
-        detailLevel,
+        style,
         p,
         resolution,
         seed,
@@ -5959,20 +5842,40 @@ export class WebGLGrassEngine {
       return maps[ch] ?? null;
     }
 
-    const singleSize = detailLevel === 'low' ? resolution : this.currentWorkRes;
-    if (currentView.tileGrid > 1 || Boolean(currentView.splitChannel) || this.canvas.width !== singleSize) {
-      this.compositeToCanvas(
-        detailLevel,
+    const singleSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
+    onExportProgress?.(40);
+    this.compositeToCanvas(
+      style,
+      p,
+      resolution,
+      seed,
+      tile,
+      { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
+      singleSize
+    );
+    this.gl.finish();
+
+    // If the browser silently clamped the WebGL drawing buffer below the requested size (e.g. 8K on a 4K-capped canvas),
+    // seamlessly stitch quadrants onto a full-resolution 2D canvas so the exported PNG is guaranteed exact resolution!
+    const actualBufDim = Math.min(this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
+    if (actualBufDim < resolution) {
+      const maps = await this.exportTiledHighResPbrMaps(
+        style,
         p,
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
-        singleSize
+        [ch],
+        currentView,
+        onExportProgress,
+        true,
+        undefined,
+        Math.min(this.maxTextureSize, actualBufDim)
       );
-      this.gl.finish();
+      return maps[ch] ?? null;
     }
 
+    onExportProgress?.(85);
     const blob = await new Promise<Blob | null>((resolve) => {
       if (this.canvas.toBlob) {
         this.canvas.toBlob((b) => resolve(b), 'image/png');
@@ -5982,18 +5885,19 @@ export class WebGLGrassEngine {
     });
 
     if (!this.disposed) {
-      this.compositeToCanvas(detailLevel, p, resolution, seed, tile, currentView);
+      this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
     }
+    onExportProgress?.(100);
     return blob;
   }
 
   /**
-   * Render a fresh (detailLevel, resolution) variant ONCE and extract all requested PBR map
+   * Render a fresh (style, resolution) variant ONCE and extract all requested PBR map
    * channels (Albedo, Normal, Height, Roughness, AO) as single-tile PNG Blobs.
    * Supports optional animation frame state and reusing cached terrain/ground FBOs across frames.
    */
   public async renderAndExportPbrMaps(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -6010,7 +5914,7 @@ export class WebGLGrassEngine {
 
     if (resolution > this.maxTextureSize) {
       return this.exportTiledHighResPbrMaps(
-        detailLevel,
+        style,
         p,
         resolution,
         seed,
@@ -6023,6 +5927,8 @@ export class WebGLGrassEngine {
       );
     }
 
+    const workResForExport = Math.max(512, Math.min(resolution, this.maxTextureSize));
+
     onExportProgress?.(4);
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -6034,10 +5940,10 @@ export class WebGLGrassEngine {
       };
       const handle = this.renderDirty({
         scope: reuseTerrainGround ? 'grass' : 'all',
-        detailLevel,
+        style,
         params: p,
         resolution,
-        workResolution: resolution,
+        workResolution: workResForExport,
         seed,
         tile,
         view: { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
@@ -6055,14 +5961,14 @@ export class WebGLGrassEngine {
 
     if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
 
-    const singleSize = detailLevel === 'low' ? resolution : this.currentWorkRes;
+    const singleSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
     const out: Partial<Record<PbrMapChannel, Blob>> = {};
 
     for (let i = 0; i < uniqueChannels.length; i++) {
       if (this.disposed || this.gl.isContextLost() || isCancelled?.()) break;
       const ch = uniqueChannels[i];
       this.compositeToCanvas(
-        detailLevel,
+        style,
         p,
         resolution,
         seed,
@@ -6071,6 +5977,25 @@ export class WebGLGrassEngine {
         singleSize
       );
       this.gl.finish();
+
+      if (i === 0) {
+        const actualBufDim = Math.min(this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
+        if (actualBufDim < resolution) {
+          return this.exportTiledHighResPbrMaps(
+            style,
+            p,
+            resolution,
+            seed,
+            tile,
+            uniqueChannels,
+            { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
+            onExportProgress,
+            false,
+            isCancelled,
+            Math.min(this.maxTextureSize, actualBufDim)
+          );
+        }
+      }
 
       const blob = await new Promise<Blob | null>((resolve) => {
         if (this.canvas.toBlob) {
@@ -6088,10 +6013,10 @@ export class WebGLGrassEngine {
   }
 
   /**
-   * Render a fresh (detailLevel, resolution) variant and export a single-tile PNG Blob.
+   * Render a fresh (style, resolution) variant and export a single-tile PNG Blob.
    */
   public async renderAndExportPNGBlob(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -6101,7 +6026,7 @@ export class WebGLGrassEngine {
     mapChannel: PbrMapChannel = 'albedo'
   ): Promise<Blob | null> {
     const maps = await this.renderAndExportPbrMaps(
-      detailLevel,
+      style,
       p,
       resolution,
       seed,
@@ -6114,7 +6039,7 @@ export class WebGLGrassEngine {
   }
 
   private async exportTiledHighResPbrMaps(
-    detailLevel: DetailLevel,
+    style: TextureStyle,
     p: GrassParams,
     resolution: TextureResolution,
     seed: number,
@@ -6123,10 +6048,12 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions,
     onExportProgress?: (pct: number) => void,
     restoreAfter = true,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    maxTileSize: number = this.maxTextureSize
   ): Promise<Partial<Record<PbrMapChannel, Blob>>> {
     const gl = this.gl;
-    const gridN = Math.ceil(resolution / this.maxTextureSize); // 2×2 for 8K on 4K GPU
+    const effectiveTileMax = Math.max(512, Math.min(this.maxTextureSize, maxTileSize));
+    const gridN = Math.max(2, Math.ceil(resolution / effectiveTileMax)); // 2×2 for 8K on 4K tile
     const tileRes = Math.round(resolution / gridN);
     const totalTiles = gridN * gridN;
 
@@ -6146,13 +6073,12 @@ export class WebGLGrassEngine {
     }
 
     const prevWorkRes = this.currentWorkRes;
-    const pixelGridRes = this.computeEffectivePixelGrid(resolution, p);
-    this.ensureTargets(tileRes, tile, false);
+    this.ensureTargets(tileRes, tile);
     this.ensureWeatherNoise(seed, tile);
-    this.renderTerrainPass(p, seed, tile, detailLevel);
+    this.renderTerrainPass(p, seed, tile);
 
-    const { slices } = this.computeSlices(p, detailLevel, pixelGridRes);
-    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForLod(detailLevel);
+    const { slices } = this.computeSlices(p, style);
+    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
     const locOffset = this.getLoc(grassProg, 'uInstanceOffset');
     const locSliceIdx = this.getLoc(grassProg, 'uSliceIndex');
     const locSliceZ = this.getLoc(grassProg, 'uSliceZ');
@@ -6183,7 +6109,7 @@ export class WebGLGrassEngine {
         const spanV = 1 / gridN;
         const uvRect: [number, number, number, number] = [minU, minV, spanU, spanV];
 
-        this.renderGroundPass(p, seed, tile, detailLevel, pixelGridRes, uvRect);
+        this.renderGroundPass(p, seed, tile, style, uvRect);
 
         if (this.grassRT) {
           gl.bindFramebuffer(gl.FRAMEBUFFER, this.grassRT.fbo);
@@ -6193,7 +6119,7 @@ export class WebGLGrassEngine {
         }
 
         let dispatchedSinceYield = 0;
-        this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
+        this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim);
         for (let s = 0; s < slices.length; s++) {
           const L = slices[s];
           gl.uniform1ui(locSliceIdx, s >>> 0);
@@ -6224,7 +6150,7 @@ export class WebGLGrassEngine {
               onExportProgress?.(pct);
               await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
               if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-              this.bindGrassUniforms(grassProg, p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
+              this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim);
               gl.uniform1ui(locSliceIdx, s >>> 0);
               gl.uniform1f(locSliceZ, L.z);
               gl.uniform1f(locTBase, L.tBase);
@@ -6238,12 +6164,12 @@ export class WebGLGrassEngine {
           }
         }
 
-        this.renderCloverPass(p, seed, tile, detailLevel, pixelGridRes, uvRect, currentView.anim);
+        this.renderCloverPass(p, seed, tile, style, uvRect, currentView.anim);
 
         // Composite every requested PBR channel for this quadrant in <0.5ms each!
         for (const entry of stitchEntries) {
           this.compositeToCanvas(
-            detailLevel,
+            style,
             p,
             resolution,
             seed,
@@ -6262,13 +6188,16 @@ export class WebGLGrassEngine {
 
     const out: Partial<Record<PbrMapChannel, Blob>> = {};
     for (let i = 0; i < stitchEntries.length; i++) {
-      if (this.disposed || isCancelled?.()) break;
       const entry = stitchEntries[i];
-      const blob = await new Promise<Blob | null>((resolve) => {
-        entry.canvas.toBlob((b) => resolve(b), 'image/png');
-      });
-      if (blob) out[entry.channel] = blob;
-      onExportProgress?.(Math.min(99, 88 + Math.round(((i + 1) / stitchEntries.length) * 11)));
+      if (!this.disposed && !isCancelled?.()) {
+        const blob = await new Promise<Blob | null>((resolve) => {
+          entry.canvas.toBlob((b) => resolve(b), 'image/png');
+        });
+        if (blob) out[entry.channel] = blob;
+        onExportProgress?.(Math.min(99, 88 + Math.round(((i + 1) / stitchEntries.length) * 11)));
+      }
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
     }
 
     // Invalidate cached FBOs (since they held the last quadrant) and optionally restore full-tile viewport
@@ -6279,10 +6208,10 @@ export class WebGLGrassEngine {
       await new Promise<void>((resolve) => {
         this.renderDirty({
           scope: 'all',
-          detailLevel,
+          style,
           params: p,
           resolution,
-          workResolution: prevWorkRes || Math.min(resolution, this.maxTextureSize),
+          workResolution: prevWorkRes || Math.max(512, Math.min(resolution, this.maxTextureSize)),
           seed,
           tile,
           view: currentView,
@@ -6310,6 +6239,7 @@ export class WebGLGrassEngine {
       this.groundRT = null;
       this.grassRT = null;
       this.cloverRT = null;
+      this.compositeTempRT = null;
       this.uniformCache.clear();
       return;
     }
@@ -6325,24 +6255,26 @@ export class WebGLGrassEngine {
     deleteRenderTarget(gl, this.groundRT);
     deleteRenderTarget(gl, this.grassRT);
     deleteRenderTarget(gl, this.cloverRT);
+    deleteRenderTarget(gl, this.compositeTempRT);
     this.terrainRT = null;
     this.weatherNoiseRT = null;
     this.hasWeatherNoise = false;
     this.groundRT = null;
     this.grassRT = null;
     this.cloverRT = null;
+    this.compositeTempRT = null;
 
     gl.deleteProgram(this.terrainProg);
     if (this.weatherNoiseProg) gl.deleteProgram(this.weatherNoiseProg);
     gl.deleteProgram(this.groundProg);
-    if (this.grassProgHigh) gl.deleteProgram(this.grassProgHigh);
-    if (this.grassProgMax) gl.deleteProgram(this.grassProgMax);
-    if (this.grassProgStylized) gl.deleteProgram(this.grassProgStylized);
+    if (this.grassProgRaw) gl.deleteProgram(this.grassProgRaw);
+    if (this.grassProgArt) gl.deleteProgram(this.grassProgArt);
     gl.deleteProgram(this.cloverProg);
     gl.deleteProgram(this.compositeColorStdProg);
-    if (this.compositeColorPixelProg) gl.deleteProgram(this.compositeColorPixelProg);
+    if (this.compositeColorStylizedProg) gl.deleteProgram(this.compositeColorStylizedProg);
     if (this.compositeColorOilProg) gl.deleteProgram(this.compositeColorOilProg);
     if (this.compositePbrProg) gl.deleteProgram(this.compositePbrProg);
+    if (this.downsampleBlitProg) gl.deleteProgram(this.downsampleBlitProg);
     if (this.playbackProg) gl.deleteProgram(this.playbackProg);
     if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
     this.uniformCache.clear();
