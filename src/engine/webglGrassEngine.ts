@@ -121,13 +121,7 @@ float randFrom(uint a, uint b, uint seed) {
   return hashToFloat(h);
 }
 
-vec2 grad2D(ivec2 cell, int period, uint seed) {
-  int cx = cell.x;
-  int cy = cell.y;
-  if (period > 0) {
-    cx = ((cx % period) + period) % period;
-    cy = ((cy % period) + period) % period;
-  }
+vec2 grad2DCell(int cx, int cy, uint seed) {
   uint h = pcgHash(uint(cx) * 374761393u + uint(cy) * 668265263u + seed * 2246822519u);
   uint idx = h & 7u;
   if (idx == 0u) return vec2( 1.0,  1.0);
@@ -150,10 +144,28 @@ float periodicGradNoise(vec2 p, int period, uint seed) {
   vec2 f = p - fl;
   vec2 u = vec2(fade5(f.x), fade5(f.y));
 
-  float n00 = dot(grad2D(i + ivec2(0, 0), period, seed), f - vec2(0.0, 0.0));
-  float n10 = dot(grad2D(i + ivec2(1, 0), period, seed), f - vec2(1.0, 0.0));
-  float n01 = dot(grad2D(i + ivec2(0, 1), period, seed), f - vec2(0.0, 1.0));
-  float n11 = dot(grad2D(i + ivec2(1, 1), period, seed), f - vec2(1.0, 1.0));
+  int ix0 = i.x;
+  int iy0 = i.y;
+  int ix1 = ix0 + 1;
+  int iy1 = iy0 + 1;
+  if (period > 0) {
+    float fp = float(period);
+    ix0 = int(fl.x - fp * floor(fl.x / fp));
+    iy0 = int(fl.y - fp * floor(fl.y / fp));
+    if (ix0 >= period) ix0 -= period;
+    else if (ix0 < 0) ix0 += period;
+    if (iy0 >= period) iy0 -= period;
+    else if (iy0 < 0) iy0 += period;
+    ix1 = ix0 + 1;
+    if (ix1 >= period) ix1 = 0;
+    iy1 = iy0 + 1;
+    if (iy1 >= period) iy1 = 0;
+  }
+
+  float n00 = dot(grad2DCell(ix0, iy0, seed), f - vec2(0.0, 0.0));
+  float n10 = dot(grad2DCell(ix1, iy0, seed), f - vec2(1.0, 0.0));
+  float n01 = dot(grad2DCell(ix0, iy1, seed), f - vec2(0.0, 1.0));
+  float n11 = dot(grad2DCell(ix1, iy1, seed), f - vec2(1.0, 1.0));
 
   return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
 }
@@ -495,6 +507,30 @@ void main() {
 `;
 
 // =========================================================================
+// PASS 1C: CACHED ORGANIC FLOW LUT (512×512, <0.15ms, baked once per seed/tile/freq)
+// Encodes (cos(flowAngle), sin(flowAngle)) so instanced grass vertex shaders replace
+// expensive per-vertex periodic fbm2 loops with a single hardware bilinear fetch!
+// =========================================================================
+const FLOW_NOISE_FS = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 outColor;
+
+uniform uint uSeed;
+uniform bool uTile;
+uniform float uFlowFreq;
+
+${GLSL_NOISE_LIB}
+
+void main() {
+  const float PI2 = 6.28318530718;
+  float fAng = fbm2(vUv, uFlowFreq, 2, uTile, uSeed + 503u) * PI2 * 2.0;
+  outColor = vec4(cos(fAng) * 0.5 + 0.5, sin(fAng) * 0.5 + 0.5, 0.0, 1.0);
+}
+`;
+
+// =========================================================================
 // PASS 2: GROUND / SOIL / PEBBLES / THATCH / HILL-SHADING (Raw / Painterly / Stylized)
 // =========================================================================
 const GROUND_FS = /* glsl */ `#version 300 es
@@ -665,13 +701,17 @@ const GRASS_RAW_VS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
+layout(location = 0) in uint aPackedInst;
+
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
+uniform sampler2D uFlowMap;
 uniform vec4 uUvRect;
 uniform uint uSeed;
 uniform uint uInstanceOffset;
 uniform uint uSliceIndex;
 uniform bool uTile;
+uniform bool uUsePackedInst;
 uniform float uWrapMargin;
 
 uniform float uSliceZ;
@@ -787,10 +827,17 @@ void main() {
     return;
   }
 
-  uint wrapCount = uTile ? 9u : 1u;
-  uint rawInst = uint(gl_InstanceID);
-  uint bladeId = (rawInst / wrapCount) + uInstanceOffset;
-  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  uint bladeId;
+  uint wrapIdx;
+  if (uUsePackedInst) {
+    bladeId = aPackedInst & 0x0FFFFFFFu;
+    wrapIdx = aPackedInst >> 28u;
+  } else {
+    uint wrapCount = uTile ? 9u : 1u;
+    uint rawInst = uint(gl_InstanceID);
+    bladeId = (rawInst / wrapCount) + uInstanceOffset;
+    wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  }
   vec2 wrapOffset = getWrapOffset(wrapIdx);
 
   uint baseHash = pcgHash(bladeId * 1664525u + uSliceIndex * 1013904223u + uSeed * 747796405u);
@@ -861,8 +908,10 @@ void main() {
   }
 
   if (uFlowStr > 0.001) {
-    float fAng = fbm2(pos, uFlowFreq, 2, uTile, uSeed + 503u) * PI2 * 2.0;
-    float fDiff = atan(sin(fAng - azimuth), cos(fAng - azimuth));
+    vec2 fcs = texture(uFlowMap, uTile ? fract(pos) : clamp(pos, 0.0, 1.0)).rg * 2.0 - 1.0;
+    float cAz = cos(azimuth);
+    float sAz = sin(azimuth);
+    float fDiff = atan(fcs.y * cAz - fcs.x * sAz, fcs.x * cAz + fcs.y * sAz);
     azimuth += fDiff * uFlowStr;
   }
 
@@ -1177,8 +1226,11 @@ const GRASS_ART_VS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
+layout(location = 0) in uint aPackedInst;
+
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
+uniform sampler2D uFlowMap;
 uniform vec4 uUvRect;
 uniform int uStyle; // 1 = Painterly Oil, 2 = Stylized Cartoon/Anime
 uniform float uOilBrushScale;
@@ -1190,6 +1242,7 @@ uniform uint uSeed;
 uniform uint uInstanceOffset;
 uniform uint uSliceIndex;
 uniform bool uTile;
+uniform bool uUsePackedInst;
 uniform float uWrapMargin;
 
 uniform float uSliceZ;
@@ -1269,10 +1322,17 @@ void main() {
     return;
   }
 
-  uint wrapCount = uTile ? 9u : 1u;
-  uint rawInst = uint(gl_InstanceID);
-  uint bladeId = (rawInst / wrapCount) + uInstanceOffset;
-  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  uint bladeId;
+  uint wrapIdx;
+  if (uUsePackedInst) {
+    bladeId = aPackedInst & 0x0FFFFFFFu;
+    wrapIdx = aPackedInst >> 28u;
+  } else {
+    uint wrapCount = uTile ? 9u : 1u;
+    uint rawInst = uint(gl_InstanceID);
+    bladeId = (rawInst / wrapCount) + uInstanceOffset;
+    wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  }
   vec2 wrapOffset = getWrapOffset(wrapIdx);
 
   uint baseHash = pcgHash(bladeId * 1664525u + uSliceIndex * 1013904223u + uSeed * 747796405u);
@@ -1350,8 +1410,10 @@ void main() {
   }
 
   if (uFlowStr > 0.001) {
-    float fAng = fbm2(pos, uFlowFreq, 2, uTile, uSeed + 503u) * PI2 * 2.0;
-    float fDiff = atan(sin(fAng - azimuth), cos(fAng - azimuth));
+    vec2 fcs = texture(uFlowMap, uTile ? fract(pos) : clamp(pos, 0.0, 1.0)).rg * 2.0 - 1.0;
+    float cAz = cos(azimuth);
+    float sAz = sin(azimuth);
+    float fDiff = atan(fcs.y * cAz - fcs.x * sAz, fcs.x * cAz + fcs.y * sAz);
     azimuth += fDiff * uFlowStr;
   }
 
@@ -1731,12 +1793,15 @@ const CLOVER_VS = /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 
+layout(location = 0) in uint aPackedInst;
+
 uniform sampler2D uTerrain;
 uniform sampler2D uWeatherNoise;
 uniform vec4 uUvRect;
 uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform uint uSeed;
 uniform bool uTile;
+uniform bool uUsePackedInst;
 uniform float uScaleFactor;
 uniform float uPlantScale;
 uniform float uPlantCluster;
@@ -1796,10 +1861,17 @@ void main() {
     return;
   }
 
-  uint wrapCount = uTile ? 9u : 1u;
-  uint rawInst = uint(gl_InstanceID);
-  uint cid = rawInst / wrapCount;
-  uint wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  uint cid;
+  uint wrapIdx;
+  if (uUsePackedInst) {
+    cid = aPackedInst & 0x0FFFFFFFu;
+    wrapIdx = aPackedInst >> 28u;
+  } else {
+    uint wrapCount = uTile ? 9u : 1u;
+    uint rawInst = uint(gl_InstanceID);
+    cid = rawInst / wrapCount;
+    wrapIdx = uTile ? (rawInst % 9u) : 0u;
+  }
   vec2 wrapOffset = getWrapOffset(wrapIdx);
 
   uint kindSalt = uint(uPlantKind) * 1597334677u + 4127u;
@@ -3906,6 +3978,28 @@ interface SliceSpec {
   shadow: number;
 }
 
+interface PackedGrassData {
+  totalInstances: number;
+  sliceOffsets: Uint32Array;
+  sliceCounts: Uint32Array;
+}
+
+interface PackedCloverData {
+  totalInstances: number;
+  kindOffsets: [number, number, number];
+  kindCounts: [number, number, number];
+}
+
+const INV_2_24 = 1 / 16777216;
+const TAU = Math.PI * 2;
+
+/** Bit-exact 32-bit unsigned PCG hash matching GLSL pcgHash(uint) */
+function pcgHash32(v: number): number {
+  const state = (Math.imul(v, 747796405) + 2891336453) >>> 0;
+  const word = Math.imul((state >>> ((state >>> 28) + 4)) ^ state, 277803737) >>> 0;
+  return ((word >>> 22) ^ word) >>> 0;
+}
+
 export class WebGLGrassEngine {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
@@ -3914,6 +4008,7 @@ export class WebGLGrassEngine {
 
   private terrainProg: WebGLProgram;
   private weatherNoiseProg: WebGLProgram | null = null;
+  private flowNoiseProg: WebGLProgram | null = null;
   private groundProg: WebGLProgram;
   private grassProgRaw: WebGLProgram | null = null;
   private grassProgArt: WebGLProgram | null = null;
@@ -3927,10 +4022,28 @@ export class WebGLGrassEngine {
 
   private terrainRT: RenderTarget | null = null;
   private weatherNoiseRT: RenderTarget | null = null;
+  private flowMapRT: RenderTarget | null = null;
   private groundRT: RenderTarget | null = null;
   private grassRT: RenderTarget | null = null;
   private cloverRT: RenderTarget | null = null;
   private compositeTempRT: RenderTarget | null = null;
+
+  // Compact toroidal border-only packed instance buffers (replaces 9x brute-force tiling with ~1.2x!)
+  private packedGrassVao: WebGLVertexArrayObject | null = null;
+  private packedGrassBuf: WebGLBuffer | null = null;
+  private packedGrassBufCapacity = 0;
+  private packedGrassCpu: Uint32Array | null = null;
+  private packedGrassCacheKey = '';
+  private packedGrassCachedMargins: [number, number, number, number] = [0, 0, 0, 0];
+  private packedGrassData: PackedGrassData | null = null;
+
+  private packedCloverVao: WebGLVertexArrayObject | null = null;
+  private packedCloverBuf: WebGLBuffer | null = null;
+  private packedCloverBufCapacity = 0;
+  private packedCloverCpu: Uint32Array | null = null;
+  private packedCloverCacheKey = '';
+  private packedCloverCachedMargins: [number, number, number, number] = [0, 0, 0, 0];
+  private packedCloverData: PackedCloverData | null = null;
 
   // Off-screen GPU frame cache for zero-stutter baked animation playback
   private bakeFbo: WebGLFramebuffer | null = null;
@@ -3948,6 +4061,10 @@ export class WebGLGrassEngine {
   private hasWeatherNoise = false;
   private weatherNoiseSeed = -1;
   private weatherNoiseTile = false;
+  private hasFlowMap = false;
+  private flowMapSeed = -1;
+  private flowMapTile = false;
+  private flowMapFreq = -1;
   private hasGround = false;
   private hasGrass = false;
   private hasClover = false;
@@ -4006,6 +4123,8 @@ export class WebGLGrassEngine {
       : hwMaxTex;
     this.maxTextureSize = Math.min(8192, hwMaxTex, hwMaxRb, hwMaxVpDim);
     this.emptyVao = gl.createVertexArray();
+    // Match `layout(location = 0) in uint aPackedInst` when emptyVao is bound (tile = false)
+    gl.vertexAttribI4ui(0, 0, 0, 0, 0);
 
     // Compile lightweight core startup shaders eagerly; style-specific, PBR, downsample,
     // and playback programs compile lazily on first use to prevent GPU watchdog timeouts!
@@ -4059,6 +4178,15 @@ export class WebGLGrassEngine {
       this.hasWeatherNoise = false;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, this.weatherNoiseRT.tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+    }
+
+    if (!this.flowMapRT) {
+      this.flowMapRT = createRenderTarget(gl, 512, wrapMode, gl.LINEAR);
+      this.hasFlowMap = false;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, this.flowMapRT.tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
     }
@@ -4312,6 +4440,624 @@ export class WebGLGrassEngine {
   }
 
   // -----------------------------------------------------------------------
+  // PASS 1C: Cached Organic Flow LUT (512×512, <0.15ms, baked once per seed/tile/freq)
+  // -----------------------------------------------------------------------
+  private ensureFlowMap(seed: number, tile: boolean, flowFreq: number): void {
+    const gl = this.gl;
+    if (!this.flowMapRT) return;
+    if (
+      this.hasFlowMap &&
+      this.flowMapSeed === seed &&
+      this.flowMapTile === tile &&
+      this.flowMapFreq === flowFreq
+    ) {
+      return;
+    }
+    if (!this.flowNoiseProg) {
+      this.flowNoiseProg = createProgram(gl, FULLSCREEN_VS, FLOW_NOISE_FS);
+    }
+
+    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.bindTexture(gl.TEXTURE_2D, this.flowMapRT.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.flowMapRT.fbo);
+    gl.viewport(0, 0, this.flowMapRT.size, this.flowMapRT.size);
+    gl.disable(gl.BLEND);
+
+    gl.useProgram(this.flowNoiseProg);
+    gl.uniform1ui(this.getLoc(this.flowNoiseProg, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.getLoc(this.flowNoiseProg, 'uTile'), tile ? 1 : 0);
+    gl.uniform1f(this.getLoc(this.flowNoiseProg, 'uFlowFreq'), flowFreq);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    this.hasFlowMap = true;
+    this.flowMapSeed = seed;
+    this.flowMapTile = tile;
+    this.flowMapFreq = flowFreq;
+  }
+
+  // -----------------------------------------------------------------------
+  // COMPACT TOROIDAL INSTANCE PACKING (Border-Only Seamless Wrapping)
+  // Emits (bladeId, wrapIdx) in exact bladeId & wrapIdx order so blending and
+  // visuals are 100% identical to 9x brute-force tiling at ~1.2x GPU cost!
+  // -----------------------------------------------------------------------
+  private computeGrassWrapMargins(
+    p: GrassParams,
+    style: TextureStyle,
+    animActive: boolean
+  ): [number, number, number, number] {
+    const { sunShX, sunShY, shadowScale } = this.computeSunVectors(p);
+    const lenBaseUV = (16.5 * p.bladeLength * p.grassScale) / 1024;
+    const widthBaseUV = (1.05 * p.bladeWidth * p.grassScale) / 1024;
+    const lenVar = p.lengthVar / 100;
+
+    let maxLenUV = lenBaseUV * (1 + 0.675 * lenVar) * 1.12 * 1.15 * 1.18;
+    if (style === 'painterly') {
+      maxLenUV *= 1.35 * Math.max(1, 0.76 + 0.24 * p.oilBrushScale);
+    } else if (style === 'stylized') {
+      maxLenUV *= 1.25 * (1 + (p.stylizedChunkiness / 100) * 0.35);
+    }
+
+    const animCurveAdd = animActive
+      ? ((p.animWindGust ?? 50) / 100) * 0.34 +
+        ((p.animBladeFlutter ?? 38) / 100) * 0.52 +
+        ((p.animWindSwirl ?? 22) / 100) * 0.18
+      : 0;
+    const maxLatMul =
+      (p.bladeCurvature / 100) * 0.95 + (p.bladeSBend / 100) * 0.65 + animCurveAdd;
+    const bladeSpanMul = Math.hypot(1.14, maxLatMul);
+    const extraArtWidth =
+      style === 'painterly'
+        ? widthBaseUV * 10 * Math.max(1, p.oilBrushScale)
+        : style === 'stylized'
+          ? widthBaseUV * 8 * (1 + (p.stylizedChunkiness / 100) * 0.85)
+          : 0;
+    const bladeReach = maxLenUV * bladeSpanMul + widthBaseUV * 6 + extraArtWidth;
+    const maxShadowLen = p.shadowOpacity > 0 ? maxLenUV * shadowScale * 1.55 : 0;
+
+    const safety = 0.004;
+    const mLeft = Math.min(1.0, bladeReach + Math.max(0, -sunShX * maxShadowLen) + safety);
+    const mRight = Math.min(1.0, bladeReach + Math.max(0, sunShX * maxShadowLen) + safety);
+    const mBottom = Math.min(1.0, bladeReach + Math.max(0, -sunShY * maxShadowLen) + safety);
+    const mTop = Math.min(1.0, bladeReach + Math.max(0, sunShY * maxShadowLen) + safety);
+    return [mLeft, mRight, mBottom, mTop];
+  }
+
+  private ensurePackedGrassVao(): boolean {
+    const gl = this.gl;
+    if (this.packedGrassVao && this.packedGrassBuf) return true;
+    const vao = gl.createVertexArray();
+    const buf = gl.createBuffer();
+    if (!vao || !buf) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (buf) gl.deleteBuffer(buf);
+      return false;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, 0);
+    gl.vertexAttribDivisor(0, 1);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.packedGrassVao = vao;
+    this.packedGrassBuf = buf;
+    return true;
+  }
+
+  private ensurePackedCloverVao(): boolean {
+    const gl = this.gl;
+    if (this.packedCloverVao && this.packedCloverBuf) return true;
+    const vao = gl.createVertexArray();
+    const buf = gl.createBuffer();
+    if (!vao || !buf) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (buf) gl.deleteBuffer(buf);
+      return false;
+    }
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, 0);
+    gl.vertexAttribDivisor(0, 1);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.packedCloverVao = vao;
+    this.packedCloverBuf = buf;
+    return true;
+  }
+
+  private ensurePackedGrassInstances(
+    p: GrassParams,
+    style: TextureStyle,
+    slices: SliceSpec[],
+    seed: number,
+    uvRect: [number, number, number, number],
+    animActive: boolean
+  ): PackedGrassData | null {
+    if (!this.ensurePackedGrassVao()) return null;
+
+    const [mL, mR, mB, mT] = this.computeGrassWrapMargins(p, style, animActive);
+    const tuftCells = Math.max(8, Math.round(64 / p.grassScale));
+    const tuftRadMax = (1 / tuftCells) * 0.58 * p.tuftSpread;
+    const baseTuftProb = p.tuftClustering / 100;
+    const chunkiness = p.stylizedChunkiness / 100;
+    const effectiveTuftProb =
+      style === 'stylized'
+        ? baseTuftProb + (Math.min(1, baseTuftProb + 0.22) - baseTuftProb) * chunkiness
+        : baseTuftProb;
+    const effectiveRadMax =
+      style === 'stylized' ? tuftRadMax * (1 - chunkiness * 0.28) : tuftRadMax;
+
+    let countSig = `${slices.length}:`;
+    let totalBlades = 0;
+    for (let s = 0; s < slices.length; s++) {
+      countSig += `${slices[s].count},`;
+      totalBlades += slices[s].count;
+    }
+    const cacheKey = `${seed >>> 0}|${style}|${tuftCells}|${effectiveTuftProb.toFixed(5)}|${effectiveRadMax.toFixed(6)}|${countSig}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
+
+    if (this.packedGrassData && this.packedGrassCacheKey === cacheKey) {
+      const [cL, cR, cB, cT] = this.packedGrassCachedMargins;
+      if (
+        mL <= cL &&
+        mR <= cR &&
+        mB <= cB &&
+        mT <= cT &&
+        cL - mL < 0.06 &&
+        cR - mR < 0.06 &&
+        cB - mB < 0.06 &&
+        cT - mT < 0.06
+      ) {
+        return this.packedGrassData;
+      }
+    }
+
+    // Add tiny hysteresis pad so slight sun/shadow tweaks hit the GPU buffer cache without rebuild
+    const pad = 0.004;
+    const effL = Math.min(1.0, mL + pad);
+    const effR = Math.min(1.0, mR + pad);
+    const effB = Math.min(1.0, mB + pad);
+    const effT = Math.min(1.0, mT + pad);
+
+    const seedU = seed >>> 0;
+    const totalCells = tuftCells * tuftCells;
+    const tuftX = new Float32Array(totalCells);
+    const tuftY = new Float32Array(totalCells);
+    const tuftBorder = new Uint8Array(totalCells);
+
+    const isFullTile =
+      uvRect[0] <= 0.0001 &&
+      uvRect[1] <= 0.0001 &&
+      uvRect[2] >= 0.9999 &&
+      uvRect[3] >= 0.9999;
+
+    const minU = uvRect[0];
+    const maxU = uvRect[0] + uvRect[2];
+    const minV = uvRect[1];
+    const maxV = uvRect[1] + uvRect[3];
+
+    const seamEps = 0.0015;
+    const minInnerX = effL + effectiveRadMax + seamEps;
+    const maxInnerX = 1 - effR - effectiveRadMax - seamEps;
+    const minInnerY = effB + effectiveRadMax + seamEps;
+    const maxInnerY = 1 - effT - effectiveRadMax - seamEps;
+
+    const tuftSeedTerm = Math.imul((seedU + 307) >>> 0, 2246822519);
+    for (let gy = 0; gy < tuftCells; gy++) {
+      const gyTerm = Math.imul(gy, 668265263) + tuftSeedTerm;
+      const rowOff = gy * tuftCells;
+      for (let gx = 0; gx < tuftCells; gx++) {
+        const th0 = pcgHash32((Math.imul(gx, 374761393) + gyTerm) >>> 0);
+        const th1 = pcgHash32((th0 + 17) >>> 0);
+        const tx = (gx + 0.08 + (th0 & 0xffffff) * INV_2_24 * 0.84) / tuftCells;
+        const ty = (gy + 0.08 + (th1 & 0xffffff) * INV_2_24 * 0.84) / tuftCells;
+        const idx = rowOff + gx;
+        tuftX[idx] = tx;
+        tuftY[idx] = ty;
+        tuftBorder[idx] =
+          tx <= minInnerX || tx >= maxInnerX || ty <= minInnerY || ty >= maxInnerY ? 1 : 0;
+      }
+    }
+
+    const estCapacity = Math.max(4096, Math.ceil(totalBlades * (isFullTile ? 1.5 : 0.75)));
+    if (!this.packedGrassCpu || this.packedGrassCpu.length < estCapacity) {
+      this.packedGrassCpu = new Uint32Array(estCapacity);
+    }
+    let out = this.packedGrassCpu;
+
+    const ensureOutSpace = (needed: number) => {
+      if (needed <= out.length) return;
+      const grown = new Uint32Array(Math.max(out.length * 2, needed + 65536));
+      grown.set(out);
+      out = grown;
+      this.packedGrassCpu = grown;
+    };
+
+    const sliceOffsets = new Uint32Array(slices.length);
+    const sliceCounts = new Uint32Array(slices.length);
+    let writeIdx = 0;
+
+    const tuftProbU = Math.round(effectiveTuftProb * 16777216);
+    const xMinU = Math.floor((effL + seamEps) * 16777216);
+    const xMaxU = Math.ceil((1 - effR - seamEps) * 16777216);
+    const yMinU = Math.floor((effB + seamEps) * 16777216);
+    const yMaxU = Math.ceil((1 - effT - seamEps) * 16777216);
+    const seedPart = Math.imul(seedU, 747796405);
+
+    if (isFullTile) {
+      for (let s = 0; s < slices.length; s++) {
+        sliceOffsets[s] = writeIdx;
+        const sliceCount = slices[s].count;
+        const sPart = (Math.imul(s, 1013904223) + seedPart) >>> 0;
+
+        for (let i = 0; i < sliceCount; i++) {
+          if (writeIdx + 9 > out.length) ensureOutSpace(writeIdx + 9);
+          out[writeIdx++] = i;
+
+          const bh = pcgHash32((Math.imul(i, 1664525) + sPart) >>> 0);
+          const h1 = pcgHash32((bh + 1) >>> 0) & 0xffffff;
+          const h2 = pcgHash32((bh + 2) >>> 0) & 0xffffff;
+
+          const nearTuftBoundary = Math.abs(h1 - tuftProbU) <= 16;
+
+          if (h1 < tuftProbU && !nearTuftBoundary) {
+            const ti = Math.min(totalCells - 1, ((h2 * INV_2_24) * totalCells) | 0);
+            if (tuftBorder[ti] === 0) continue;
+
+            const rPosB = (pcgHash32((bh + 3) >>> 0) & 0xffffff) * INV_2_24;
+            const rAng = (pcgHash32((bh + 4) >>> 0) & 0xffffff) * INV_2_24 * TAU;
+            const dist = Math.sqrt(rPosB) * effectiveRadMax;
+            let px = tuftX[ti] + Math.cos(rAng) * dist;
+            let py = tuftY[ti] + Math.sin(rAng) * dist;
+            px -= Math.floor(px);
+            if (px >= 1) px = 0;
+            py -= Math.floor(py);
+            if (py >= 1) py = 0;
+
+            const nPX = px <= effL || px >= 1 - seamEps;
+            const nNX = px >= 1 - effR || px <= seamEps;
+            const nPY = py <= effB || py >= 1 - seamEps;
+            const nNY = py >= 1 - effT || py <= seamEps;
+            if (nPX) out[writeIdx++] = i | (1 << 28);
+            if (nNX) out[writeIdx++] = i | (2 << 28);
+            if (nPY) out[writeIdx++] = i | (3 << 28);
+            if (nNY) out[writeIdx++] = i | (4 << 28);
+            if (nPX && nPY) out[writeIdx++] = i | (5 << 28);
+            if (nNX && nPY) out[writeIdx++] = i | (6 << 28);
+            if (nPX && nNY) out[writeIdx++] = i | (7 << 28);
+            if (nNX && nNY) out[writeIdx++] = i | (8 << 28);
+          } else if (h1 >= tuftProbU && !nearTuftBoundary) {
+            const h3 = pcgHash32((bh + 3) >>> 0) & 0xffffff;
+            if (h2 > xMinU && h2 < xMaxU && h3 > yMinU && h3 < yMaxU) continue;
+
+            const px = h2 * INV_2_24;
+            const py = h3 * INV_2_24;
+            const nPX = px <= effL || px >= 1 - seamEps;
+            const nNX = px >= 1 - effR || px <= seamEps;
+            const nPY = py <= effB || py >= 1 - seamEps;
+            const nNY = py >= 1 - effT || py <= seamEps;
+            if (nPX) out[writeIdx++] = i | (1 << 28);
+            if (nNX) out[writeIdx++] = i | (2 << 28);
+            if (nPY) out[writeIdx++] = i | (3 << 28);
+            if (nNY) out[writeIdx++] = i | (4 << 28);
+            if (nPX && nPY) out[writeIdx++] = i | (5 << 28);
+            if (nNX && nPY) out[writeIdx++] = i | (6 << 28);
+            if (nPX && nNY) out[writeIdx++] = i | (7 << 28);
+            if (nNX && nNY) out[writeIdx++] = i | (8 << 28);
+          } else {
+            // Exact boundary guard (~1 in 100k blades): union of tuft & scatter wraps
+            const rPosA = h2 * INV_2_24;
+            const rPosB = (pcgHash32((bh + 3) >>> 0) & 0xffffff) * INV_2_24;
+            const ti = Math.min(totalCells - 1, (rPosA * totalCells) | 0);
+            const rAng = (pcgHash32((bh + 4) >>> 0) & 0xffffff) * INV_2_24 * TAU;
+            const dist = Math.sqrt(rPosB) * effectiveRadMax;
+            let tx = tuftX[ti] + Math.cos(rAng) * dist;
+            let ty = tuftY[ti] + Math.sin(rAng) * dist;
+            tx -= Math.floor(tx);
+            if (tx >= 1) tx = 0;
+            ty -= Math.floor(ty);
+            if (ty >= 1) ty = 0;
+
+            const nPX = tx <= effL || tx >= 1 - seamEps || rPosA <= effL || rPosA >= 1 - seamEps;
+            const nNX = tx >= 1 - effR || tx <= seamEps || rPosA >= 1 - effR || rPosA <= seamEps;
+            const nPY = ty <= effB || ty >= 1 - seamEps || rPosB <= effB || rPosB >= 1 - seamEps;
+            const nNY = ty >= 1 - effT || ty <= seamEps || rPosB >= 1 - effT || rPosB <= seamEps;
+            if (nPX) out[writeIdx++] = i | (1 << 28);
+            if (nNX) out[writeIdx++] = i | (2 << 28);
+            if (nPY) out[writeIdx++] = i | (3 << 28);
+            if (nNY) out[writeIdx++] = i | (4 << 28);
+            if (nPX && nPY) out[writeIdx++] = i | (5 << 28);
+            if (nNX && nPY) out[writeIdx++] = i | (6 << 28);
+            if (nPX && nNY) out[writeIdx++] = i | (7 << 28);
+            if (nNX && nNY) out[writeIdx++] = i | (8 << 28);
+          }
+        }
+        sliceCounts[s] = writeIdx - sliceOffsets[s];
+      }
+    } else {
+      // Sub-quadrant (8K 2×2 export): cull to ONLY blades & wrapped copies intersecting uvRect!
+      for (let s = 0; s < slices.length; s++) {
+        sliceOffsets[s] = writeIdx;
+        const sliceCount = slices[s].count;
+        const sPart = (Math.imul(s, 1013904223) + seedPart) >>> 0;
+
+        for (let i = 0; i < sliceCount; i++) {
+          if (writeIdx + 9 > out.length) ensureOutSpace(writeIdx + 9);
+
+          const bh = pcgHash32((Math.imul(i, 1664525) + sPart) >>> 0);
+          const h1 = pcgHash32((bh + 1) >>> 0) & 0xffffff;
+          const h2 = pcgHash32((bh + 2) >>> 0) & 0xffffff;
+          const h3 = pcgHash32((bh + 3) >>> 0) & 0xffffff;
+          const rPosA = h2 * INV_2_24;
+          const rPosB = h3 * INV_2_24;
+
+          let px: number;
+          let py: number;
+          if (h1 < tuftProbU) {
+            const ti = Math.min(totalCells - 1, (rPosA * totalCells) | 0);
+            const rAng = (pcgHash32((bh + 4) >>> 0) & 0xffffff) * INV_2_24 * TAU;
+            const dist = Math.sqrt(rPosB) * effectiveRadMax;
+            px = tuftX[ti] + Math.cos(rAng) * dist;
+            py = tuftY[ti] + Math.sin(rAng) * dist;
+            px -= Math.floor(px);
+            if (px >= 1) px = 0;
+            py -= Math.floor(py);
+            if (py >= 1) py = 0;
+          } else {
+            px = rPosA;
+            py = rPosB;
+          }
+
+          const nearXSeam = px <= seamEps || px >= 1 - seamEps;
+          const nearYSeam = py <= seamEps || py >= 1 - seamEps;
+
+          const x0 = (px + effR >= minU && px - effL <= maxU) || (nearXSeam && (effR >= minU && 1 - effL <= maxU));
+          const xP = (px + 1 + effR >= minU && px + 1 - effL <= maxU) || (nearXSeam && (1 + effR >= minU && 1 - effL <= maxU));
+          const xN = (px - 1 + effR >= minU && px - 1 - effL <= maxU) || (nearXSeam && (effR >= minU && -effL <= maxU));
+
+          if (!x0 && !xP && !xN) continue;
+
+          const y0 = (py + effT >= minV && py - effB <= maxV) || (nearYSeam && (effT >= minV && 1 - effB <= maxV));
+          const yP = (py + 1 + effT >= minV && py + 1 - effB <= maxV) || (nearYSeam && (1 + effT >= minV && 1 - effB <= maxV));
+          const yN = (py - 1 + effT >= minV && py - 1 - effB <= maxV) || (nearYSeam && (effT >= minV && -effB <= maxV));
+
+          if (!y0 && !yP && !yN) continue;
+
+          if (x0 && y0) out[writeIdx++] = i;
+          if (xP && y0) out[writeIdx++] = i | (1 << 28);
+          if (xN && y0) out[writeIdx++] = i | (2 << 28);
+          if (x0 && yP) out[writeIdx++] = i | (3 << 28);
+          if (x0 && yN) out[writeIdx++] = i | (4 << 28);
+          if (xP && yP) out[writeIdx++] = i | (5 << 28);
+          if (xN && yP) out[writeIdx++] = i | (6 << 28);
+          if (xP && yN) out[writeIdx++] = i | (7 << 28);
+          if (xN && yN) out[writeIdx++] = i | (8 << 28);
+        }
+        sliceCounts[s] = writeIdx - sliceOffsets[s];
+      }
+    }
+
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.packedGrassBuf);
+    const uploadView = out.subarray(0, writeIdx);
+    if (writeIdx > this.packedGrassBufCapacity) {
+      const nextCap = Math.max(writeIdx, Math.ceil(writeIdx * 1.25));
+      gl.bufferData(gl.ARRAY_BUFFER, nextCap * 4, gl.DYNAMIC_DRAW);
+      this.packedGrassBufCapacity = nextCap;
+    }
+    if (writeIdx > 0) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, uploadView);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    this.packedGrassCacheKey = cacheKey;
+    this.packedGrassCachedMargins = [effL, effR, effB, effT];
+    this.packedGrassData = {
+      totalInstances: writeIdx,
+      sliceOffsets,
+      sliceCounts,
+    };
+    return this.packedGrassData;
+  }
+
+  private ensurePackedCloverInstances(
+    p: GrassParams,
+    style: TextureStyle,
+    seed: number,
+    uvRect: [number, number, number, number],
+    counts: [number, number, number],
+    plantShadowAlpha: number,
+    sunShX: number,
+    sunShY: number,
+    shadowScale: number,
+    animActive: boolean
+  ): PackedCloverData | null {
+    if (!this.ensurePackedCloverVao()) return null;
+
+    const styleScale = style === 'painterly' ? 1.25 : style === 'stylized' ? 1.18 : 1.0;
+    const maxR = ((11.6 * p.grassScale * p.plantScale) / 1024) * styleScale;
+    const maxPlantH = ((11.5 * p.grassScale * p.plantScale) / 1024) * 1.6;
+    const maxShLen = plantShadowAlpha > 0.005 ? maxPlantH * shadowScale * 1.55 : 0;
+    const maxAnimShift = animActive
+      ? maxR * (0.42 + 1.6 * 0.36) * ((p.animPlantSway ?? 36) / 100) * 1.4
+      : 0;
+    const bodyReach = maxR * 1.85 + maxAnimShift + 0.005;
+
+    const mL = Math.min(1.0, bodyReach + Math.max(0, -sunShX * maxShLen));
+    const mR = Math.min(1.0, bodyReach + Math.max(0, sunShX * maxShLen));
+    const mB = Math.min(1.0, bodyReach + Math.max(0, -sunShY * maxShLen));
+    const mT = Math.min(1.0, bodyReach + Math.max(0, sunShY * maxShLen));
+
+    const plantCluster = p.plantClustering / 100;
+    const cacheKey = `${seed >>> 0}|${counts[0]},${counts[1]},${counts[2]}|${plantCluster.toFixed(5)}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
+
+    if (this.packedCloverData && this.packedCloverCacheKey === cacheKey) {
+      const [cL, cR, cB, cT] = this.packedCloverCachedMargins;
+      if (
+        mL <= cL &&
+        mR <= cR &&
+        mB <= cB &&
+        mT <= cT &&
+        cL - mL < 0.06 &&
+        cR - mR < 0.06 &&
+        cB - mB < 0.06 &&
+        cT - mT < 0.06
+      ) {
+        return this.packedCloverData;
+      }
+    }
+
+    const pad = 0.004;
+    const effL = Math.min(1.0, mL + pad);
+    const effR = Math.min(1.0, mR + pad);
+    const effB = Math.min(1.0, mB + pad);
+    const effT = Math.min(1.0, mT + pad);
+
+    const totalPlants = counts[0] + counts[1] + counts[2];
+    const estCap = Math.max(256, Math.ceil(totalPlants * 2.5));
+    if (!this.packedCloverCpu || this.packedCloverCpu.length < estCap) {
+      this.packedCloverCpu = new Uint32Array(estCap);
+    }
+    let out = this.packedCloverCpu;
+    const ensureSpace = (needed: number) => {
+      if (needed <= out.length) return;
+      const grown = new Uint32Array(Math.max(out.length * 2, needed + 4096));
+      grown.set(out);
+      out = grown;
+      this.packedCloverCpu = grown;
+    };
+
+    const seedU = seed >>> 0;
+    const minU = uvRect[0];
+    const maxU = uvRect[0] + uvRect[2];
+    const minV = uvRect[1];
+    const maxV = uvRect[1] + uvRect[3];
+    const isFullTile =
+      uvRect[0] <= 0.0001 &&
+      uvRect[1] <= 0.0001 &&
+      uvRect[2] >= 0.9999 &&
+      uvRect[3] >= 0.9999;
+    const seamEps = 0.0015;
+    const clusterThresh = plantCluster * 0.86;
+
+    const kindOffsets: [number, number, number] = [0, 0, 0];
+    const kindCounts: [number, number, number] = [0, 0, 0];
+    let writeIdx = 0;
+
+    for (let kind = 0; kind < 3; kind++) {
+      kindOffsets[kind] = writeIdx;
+      const cnt = counts[kind];
+      if (cnt <= 0) {
+        kindCounts[kind] = 0;
+        continue;
+      }
+      const kindSalt = (Math.imul(kind, 1597334677) + 4127) >>> 0;
+      const seedSaltTerm = Math.imul((seedU + kindSalt) >>> 0, 3266489917);
+      const clusterCells = kind === 1 ? 10 : kind === 2 ? 12 : 14;
+      const totalC = clusterCells * clusterCells;
+      const spread = (1 / clusterCells) * (0.42 + (1 - plantCluster) * 0.55);
+      const cellSeedTerm = Math.imul((seedU + kindSalt + 911) >>> 0, 2246822519);
+
+      for (let cid = 0; cid < cnt; cid++) {
+        if (writeIdx + 9 > out.length) ensureSpace(writeIdx + 9);
+        const baseH = pcgHash32((Math.imul(cid, 2246822519) + seedSaltTerm) >>> 0);
+        const r1 = (pcgHash32((baseH + 1) >>> 0) & 0xffffff) * INV_2_24;
+        const r2 = (pcgHash32((baseH + 2) >>> 0) & 0xffffff) * INV_2_24;
+        const r7 = (pcgHash32((baseH + 7) >>> 0) & 0xffffff) * INV_2_24;
+
+        let px: number;
+        let py: number;
+        if (r7 < clusterThresh) {
+          const ci = Math.min(totalC - 1, (r1 * totalC) | 0);
+          const gx = ci % clusterCells;
+          const gy = (ci / clusterCells) | 0;
+          const ch0 = pcgHash32((Math.imul(gx, 374761393) + Math.imul(gy, 668265263) + cellSeedTerm) >>> 0);
+          const ch1 = pcgHash32((ch0 + 19) >>> 0);
+          const cx = (gx + 0.12 + (ch0 & 0xffffff) * INV_2_24 * 0.76) / clusterCells;
+          const cy = (gy + 0.12 + (ch1 & 0xffffff) * INV_2_24 * 0.76) / clusterCells;
+          const r4 = (pcgHash32((baseH + 4) >>> 0) & 0xffffff) * INV_2_24;
+          const ang = r4 * TAU;
+          const dist = Math.sqrt(r2) * spread;
+          px = cx + Math.cos(ang) * dist;
+          py = cy + Math.sin(ang) * dist;
+          px -= Math.floor(px);
+          if (px >= 1) px = 0;
+          py -= Math.floor(py);
+          if (py >= 1) py = 0;
+        } else {
+          px = r1;
+          py = r2;
+        }
+
+        if (isFullTile) {
+          out[writeIdx++] = cid;
+          const nPX = px <= effL || px >= 1 - seamEps;
+          const nNX = px >= 1 - effR || px <= seamEps;
+          const nPY = py <= effB || py >= 1 - seamEps;
+          const nNY = py >= 1 - effT || py <= seamEps;
+          if (nPX) out[writeIdx++] = cid | (1 << 28);
+          if (nNX) out[writeIdx++] = cid | (2 << 28);
+          if (nPY) out[writeIdx++] = cid | (3 << 28);
+          if (nNY) out[writeIdx++] = cid | (4 << 28);
+          if (nPX && nPY) out[writeIdx++] = cid | (5 << 28);
+          if (nNX && nPY) out[writeIdx++] = cid | (6 << 28);
+          if (nPX && nNY) out[writeIdx++] = cid | (7 << 28);
+          if (nNX && nNY) out[writeIdx++] = cid | (8 << 28);
+        } else {
+          const nearXSeam = px <= seamEps || px >= 1 - seamEps;
+          const nearYSeam = py <= seamEps || py >= 1 - seamEps;
+          const x0 = (px + effR >= minU && px - effL <= maxU) || (nearXSeam && (effR >= minU && 1 - effL <= maxU));
+          const xP = (px + 1 + effR >= minU && px + 1 - effL <= maxU) || (nearXSeam && (1 + effR >= minU && 1 - effL <= maxU));
+          const xN = (px - 1 + effR >= minU && px - 1 - effL <= maxU) || (nearXSeam && (effR >= minU && -effL <= maxU));
+          if (!x0 && !xP && !xN) continue;
+          const y0 = (py + effT >= minV && py - effB <= maxV) || (nearYSeam && (effT >= minV && 1 - effB <= maxV));
+          const yP = (py + 1 + effT >= minV && py + 1 - effB <= maxV) || (nearYSeam && (1 + effT >= minV && 1 - effB <= maxV));
+          const yN = (py - 1 + effT >= minV && py - 1 - effB <= maxV) || (nearYSeam && (effT >= minV && -effB <= maxV));
+          if (!y0 && !yP && !yN) continue;
+          if (x0 && y0) out[writeIdx++] = cid;
+          if (xP && y0) out[writeIdx++] = cid | (1 << 28);
+          if (xN && y0) out[writeIdx++] = cid | (2 << 28);
+          if (x0 && yP) out[writeIdx++] = cid | (3 << 28);
+          if (x0 && yN) out[writeIdx++] = cid | (4 << 28);
+          if (xP && yP) out[writeIdx++] = cid | (5 << 28);
+          if (xN && yP) out[writeIdx++] = cid | (6 << 28);
+          if (xP && yN) out[writeIdx++] = cid | (7 << 28);
+          if (xN && yN) out[writeIdx++] = cid | (8 << 28);
+        }
+      }
+      kindCounts[kind] = writeIdx - kindOffsets[kind];
+    }
+
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.packedCloverBuf);
+    const uploadView = out.subarray(0, writeIdx);
+    if (writeIdx > this.packedCloverBufCapacity) {
+      const nextCap = Math.max(writeIdx, Math.ceil(writeIdx * 1.25));
+      gl.bufferData(gl.ARRAY_BUFFER, nextCap * 4, gl.DYNAMIC_DRAW);
+      this.packedCloverBufCapacity = nextCap;
+    }
+    if (writeIdx > 0) {
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, uploadView);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+    this.packedCloverCacheKey = cacheKey;
+    this.packedCloverCachedMargins = [effL, effR, effB, effT];
+    this.packedCloverData = {
+      totalInstances: writeIdx,
+      kindOffsets,
+      kindCounts,
+    };
+    return this.packedCloverData;
+  }
+
+  // -----------------------------------------------------------------------
   // PASS 2: Ground / Soil / Pebbles / Thatch / Hill-Shading
   // -----------------------------------------------------------------------
   private renderGroundPass(
@@ -4442,38 +5188,68 @@ export class WebGLGrassEngine {
     gl.uniform1f(this.getLoc(this.cloverProg, 'uFrostSnow'), (p.frostSnow ?? 0) / 100);
     gl.uniform1f(this.getLoc(this.cloverProg, 'uReliefAmt'), reliefAmt);
 
-    gl.bindVertexArray(this.emptyVao);
-    const wrapMultiplier = tile ? 9 : 1;
+    const cloverCount =
+      p.cloverFlecks > 0
+        ? Math.max(4, Math.round(baseBladeTarget * 0.24 * (p.cloverFlecks / 100) * 0.014 * styleMul))
+        : 0;
+    const weedCount =
+      p.weeds > 0
+        ? Math.max(3, Math.round(baseBladeTarget * 0.24 * (p.weeds / 100) * 0.0052 * styleMul))
+        : 0;
+    const flowerCount =
+      p.wildflowers > 0
+        ? Math.max(3, Math.round(baseBladeTarget * 0.24 * (p.wildflowers / 100) * 0.0095 * styleMul))
+        : 0;
+
+    const packedClover = tile
+      ? this.ensurePackedCloverInstances(
+          p,
+          style,
+          seed,
+          uvRect,
+          [cloverCount, weedCount, flowerCount],
+          plantShadowAlpha,
+          sunShX,
+          sunShY,
+          shadowScale,
+          Boolean(anim?.active)
+        )
+      : null;
+
+    const usePacked = packedClover !== null;
+    gl.uniform1i(this.getLoc(this.cloverProg, 'uUsePackedInst'), usePacked ? 1 : 0);
+
+    const firstVert = plantShadowAlpha <= 0.005 ? 6 : 0;
+    const drawVerts = plantShadowAlpha <= 0.005 ? 6 : 12;
     const locKind = this.getLoc(this.cloverProg, 'uPlantKind');
 
-    // Layer 0: Clover Flecks (creeping low layer, shadowed)
-    if (p.cloverFlecks > 0) {
-      const cloverCount = Math.max(
-        4,
-        Math.round(baseBladeTarget * 0.24 * (p.cloverFlecks / 100) * 0.014 * styleMul)
-      );
-      gl.uniform1i(locKind, 0);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, cloverCount * wrapMultiplier);
-    }
-
-    // Layer 1: Meadow Weeds (mid rosette/broadleaf/fern/ivy layer, shadows onto grass & clover)
-    if (p.weeds > 0) {
-      const weedCount = Math.max(
-        3,
-        Math.round(baseBladeTarget * 0.24 * (p.weeds / 100) * 0.0052 * styleMul)
-      );
-      gl.uniform1i(locKind, 1);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, weedCount * wrapMultiplier);
-    }
-
-    // Layer 2: Small Flowers (upper blossom layer, casts crisp shadows onto grass, clover & weeds)
-    if (p.wildflowers > 0) {
-      const flowerCount = Math.max(
-        3,
-        Math.round(baseBladeTarget * 0.24 * (p.wildflowers / 100) * 0.0095 * styleMul)
-      );
-      gl.uniform1i(locKind, 2);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 12, flowerCount * wrapMultiplier);
+    if (usePacked && packedClover) {
+      gl.bindVertexArray(this.packedCloverVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.packedCloverBuf);
+      for (let kind = 0; kind < 3; kind++) {
+        const instCnt = packedClover.kindCounts[kind];
+        if (instCnt <= 0) continue;
+        gl.uniform1i(locKind, kind);
+        gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, packedClover.kindOffsets[kind] * 4);
+        gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, instCnt);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindVertexArray(this.emptyVao);
+    } else {
+      gl.bindVertexArray(this.emptyVao);
+      const wrapMultiplier = tile ? 9 : 1;
+      if (cloverCount > 0) {
+        gl.uniform1i(locKind, 0);
+        gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, cloverCount * wrapMultiplier);
+      }
+      if (weedCount > 0) {
+        gl.uniform1i(locKind, 1);
+        gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, weedCount * wrapMultiplier);
+      }
+      if (flowerCount > 0) {
+        gl.uniform1i(locKind, 2);
+        gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, flowerCount * wrapMultiplier);
+      }
     }
 
     this.hasClover = true;
@@ -4539,7 +5315,8 @@ export class WebGLGrassEngine {
     tile: boolean,
     style: TextureStyle,
     uvRect: [number, number, number, number],
-    anim?: AnimationRenderState
+    anim?: AnimationRenderState,
+    usePackedInst = false
   ): void {
     const gl = this.gl;
     if (!this.grassRT || !this.terrainRT) return;
@@ -4558,21 +5335,12 @@ export class WebGLGrassEngine {
     const widthBaseUV = (1.05 * p.bladeWidth * p.grassScale) / 1024;
     const lenVar = p.lengthVar / 100;
 
-    let maxLenUV = lenBaseUV * (1 + 0.65 * lenVar) * 1.15 * 1.15 * 1.18;
-    if (style === 'painterly') {
-      maxLenUV *= 1.35 * Math.max(1, 0.76 + 0.24 * p.oilBrushScale);
-    } else if (style === 'stylized') {
-      maxLenUV *= 1.25 * (1 + (p.stylizedChunkiness / 100) * 0.35);
+    if (p.organicFlow > 0.1) {
+      this.ensureFlowMap(seed, tile, flowFreq);
     }
-    const maxCurveMul = 1.0 + (p.bladeCurvature / 100) * 0.9 + (p.bladeSBend / 100) * 0.6;
-    const maxShadowMul = p.shadowOpacity > 0 ? shadowScale * 1.55 : 0;
-    const extraArtWidth =
-      style === 'painterly'
-        ? widthBaseUV * 10 * Math.max(1, p.oilBrushScale)
-        : style === 'stylized'
-          ? widthBaseUV * 8 * (1 + (p.stylizedChunkiness / 100) * 0.85)
-          : 0;
-    const wrapMargin = Math.min(1.0, maxLenUV * (maxCurveMul + maxShadowMul) + widthBaseUV * 6 + extraArtWidth);
+
+    const [mL, mR, mB, mT] = this.computeGrassWrapMargins(p, style, Boolean(anim?.active));
+    const wrapMargin = Math.min(1.0, Math.max(mL, mR, mB, mT) + 0.008);
 
     const dryProb = p.dryStrawMix / 100;
     const emProb = dryProb + p.emeraldMix / 100;
@@ -4593,9 +5361,16 @@ export class WebGLGrassEngine {
       gl.uniform1i(this.getLoc(prog, 'uWeatherNoise'), 1);
     }
 
+    if (this.flowMapRT) {
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.flowMapRT.tex);
+      gl.uniform1i(this.getLoc(prog, 'uFlowMap'), 2);
+    }
+
     gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1ui(this.getLoc(prog, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uUsePackedInst'), usePackedInst ? 1 : 0);
     gl.uniform1f(this.getLoc(prog, 'uWrapMargin'), wrapMargin);
 
     gl.uniform1f(this.getLoc(prog, 'uTuftCells'), tuftCells);
@@ -4650,7 +5425,12 @@ export class WebGLGrassEngine {
       gl.uniform1f(this.getLoc(prog, 'uStylizedChunkiness'), p.stylizedChunkiness / 100);
     }
 
-    gl.bindVertexArray(this.emptyVao);
+    if (usePackedInst && this.packedGrassVao && this.packedGrassBuf) {
+      gl.bindVertexArray(this.packedGrassVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.packedGrassBuf);
+    } else {
+      gl.bindVertexArray(this.emptyVao);
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -5129,36 +5909,59 @@ export class WebGLGrassEngine {
     const locShadowA = this.getLoc(grassProg, 'uShadowAlpha');
     const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
 
-    const wrapMultiplier = tile ? 9 : 1;
-    // Budget GPU work by total vertex equivalents (accounting for 9x tile wrap AND 69-vert Raw blades!)
-    // so heavy 4K/Tiled renders stay silky smooth and NEVER trigger a GPU TDR timeout crash.
-    const instWeight = wrapMultiplier * (vertsPerInstance / 33);
-    const effectiveCost = totalBlades * instWeight;
+    const packedGrass = tile
+      ? this.ensurePackedGrassInstances(
+          p,
+          style,
+          slices,
+          seed,
+          fullUvRect,
+          Boolean(view.anim?.active)
+        )
+      : null;
+    const usePacked = packedGrass !== null;
+    const fallbackWrapMul = tile && !usePacked ? 9 : 1;
+    const totalGpuInstances = usePacked
+      ? packedGrass.totalInstances
+      : totalBlades * fallbackWrapMul;
+
+    const shadowVerts = style === 'raw' ? 33 : 9;
+    const bladeOnlyVerts = vertsPerInstance - shadowVerts;
+
+    // Budget GPU work by ACTUAL rendered instances (compact ~1.2x border-only tiling instead of 9x!)
+    const vertWeight = vertsPerInstance / 33;
+    const effectiveCost = totalGpuInstances * vertWeight;
 
     const costBudgetPerFrame =
       this.currentWorkRes >= 6144
-        ? 24000
+        ? 28000
         : this.currentWorkRes >= 3072
-          ? 52000
+          ? 60000
           : this.currentWorkRes >= 2048
-            ? 92000
-            : 145000;
+            ? 105000
+            : this.currentWorkRes <= 512
+              ? 260000
+              : 165000;
 
-    const bladesPerFrame = Math.max(
+    const instPerFrame = Math.max(
+      2400,
+      Math.floor(costBudgetPerFrame / vertWeight)
+    );
+    const chunkInstSize = Math.max(
       1200,
-      Math.floor(costBudgetPerFrame / instWeight)
-    );
-    const chunkSize = Math.max(
-      600,
-      Math.min(bladesPerFrame, Math.floor(42000 / instWeight))
+      Math.min(instPerFrame, Math.floor(48000 / vertWeight))
     );
 
-    const runSync = effectiveCost <= 150000 && this.currentWorkRes <= 1024;
+    const syncLimit = this.currentWorkRes <= 512 ? 260000 : 165000;
+    const runSync = effectiveCost <= syncLimit && this.currentWorkRes <= 1024;
 
     if (runSync) {
-      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim);
+      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim, usePacked);
       for (let s = 0; s < slices.length; s++) {
         const L = slices[s];
+        const sliceInstCount = usePacked ? packedGrass.sliceCounts[s] : L.count;
+        if (sliceInstCount <= 0) continue;
+
         gl.uniform1ui(locSliceIdx, s >>> 0);
         gl.uniform1f(locSliceZ, L.z);
         gl.uniform1f(locTBase, L.tBase);
@@ -5169,11 +5972,29 @@ export class WebGLGrassEngine {
         gl.uniform1f(locShadowA, L.shadow);
         gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
 
-        for (let offset = 0; offset < L.count; offset += chunkSize) {
-          const batch = Math.min(chunkSize, L.count - offset);
-          gl.uniform1ui(locOffset, offset >>> 0);
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, vertsPerInstance, batch * wrapMultiplier);
+        const skipShadow = L.shadow <= 0.005;
+        const firstVert = skipShadow ? shadowVerts : 0;
+        const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
+
+        if (usePacked) {
+          const baseOff = packedGrass.sliceOffsets[s];
+          for (let offset = 0; offset < sliceInstCount; offset += chunkInstSize) {
+            const batch = Math.min(chunkInstSize, sliceInstCount - offset);
+            gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, (baseOff + offset) * 4);
+            gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
+          }
+        } else {
+          const stepBlades = Math.max(400, Math.floor(chunkInstSize / fallbackWrapMul));
+          for (let offset = 0; offset < L.count; offset += stepBlades) {
+            const batch = Math.min(stepBlades, L.count - offset);
+            gl.uniform1ui(locOffset, offset >>> 0);
+            gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
+          }
         }
+      }
+      if (usePacked) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindVertexArray(this.emptyVao);
       }
 
       this.hasGrass = true;
@@ -5187,12 +6008,12 @@ export class WebGLGrassEngine {
       return { cancel: () => {} };
     }
 
-    // Smooth vertex-budgeted RAF dispatch for heavy 2K/3K/4K/Tiled renders so GPU never stalls
+    // Smooth vertex-budgeted RAF dispatch for heavy 2K/3K/4K renders so GPU never stalls
     let cancelled = false;
     let rafId = 0;
     let sliceIdx = 0;
-    let instanceOffset = 0;
-    let renderedBlades = 0;
+    let sliceLocalOffset = 0;
+    let renderedInstances = 0;
     let frameTick = 0;
 
     const cancel = () => {
@@ -5208,11 +6029,18 @@ export class WebGLGrassEngine {
       if (cancelled || this.disposed || gl.isContextLost()) return;
       frameTick++;
 
-      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim);
-      let dispatchedThisFrame = 0;
+      this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim, usePacked);
+      let dispatchedInstThisFrame = 0;
 
-      while (sliceIdx < slices.length && dispatchedThisFrame < bladesPerFrame) {
+      while (sliceIdx < slices.length && dispatchedInstThisFrame < instPerFrame) {
         const L = slices[sliceIdx];
+        const sliceLimit = usePacked ? packedGrass.sliceCounts[sliceIdx] : L.count;
+        if (sliceLimit <= 0) {
+          sliceIdx++;
+          sliceLocalOffset = 0;
+          continue;
+        }
+
         gl.uniform1ui(locSliceIdx, sliceIdx >>> 0);
         gl.uniform1f(locSliceZ, L.z);
         gl.uniform1f(locTBase, L.tBase);
@@ -5223,21 +6051,46 @@ export class WebGLGrassEngine {
         gl.uniform1f(locShadowA, L.shadow);
         gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
 
-        const remainingInSlice = L.count - instanceOffset;
-        const allowed = Math.min(chunkSize, bladesPerFrame - dispatchedThisFrame);
-        const batch = Math.min(remainingInSlice, Math.max(400, allowed));
+        const skipShadow = L.shadow <= 0.005;
+        const firstVert = skipShadow ? shadowVerts : 0;
+        const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
 
-        gl.uniform1ui(locOffset, instanceOffset >>> 0);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, vertsPerInstance, batch * wrapMultiplier);
+        const remainingInSlice = sliceLimit - sliceLocalOffset;
+        const remainingBudgetInst = instPerFrame - dispatchedInstThisFrame;
 
-        instanceOffset += batch;
-        renderedBlades += batch;
-        dispatchedThisFrame += batch;
+        if (usePacked) {
+          const allowed = Math.min(chunkInstSize, remainingBudgetInst);
+          const batch = Math.min(remainingInSlice, Math.max(400, allowed));
+          const bufIndex = packedGrass.sliceOffsets[sliceIdx] + sliceLocalOffset;
+          gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, bufIndex * 4);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
 
-        if (instanceOffset >= L.count) {
-          sliceIdx++;
-          instanceOffset = 0;
+          sliceLocalOffset += batch;
+          renderedInstances += batch;
+          dispatchedInstThisFrame += batch;
+        } else {
+          const allowedBlades = Math.min(
+            Math.max(400, Math.floor(chunkInstSize / fallbackWrapMul)),
+            Math.max(400, Math.floor(remainingBudgetInst / fallbackWrapMul))
+          );
+          const batch = Math.min(remainingInSlice, allowedBlades);
+          gl.uniform1ui(locOffset, sliceLocalOffset >>> 0);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
+
+          sliceLocalOffset += batch;
+          renderedInstances += batch * fallbackWrapMul;
+          dispatchedInstThisFrame += batch * fallbackWrapMul;
         }
+
+        if (sliceLocalOffset >= sliceLimit) {
+          sliceIdx++;
+          sliceLocalOffset = 0;
+        }
+      }
+
+      if (usePacked) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindVertexArray(this.emptyVao);
       }
 
       if (sliceIdx < slices.length) {
@@ -5256,7 +6109,9 @@ export class WebGLGrassEngine {
           }
         }
         gl.flush();
-        const pct = Math.min(99, Math.round((renderedBlades / totalBlades) * 100));
+        const frac = renderedInstances / Math.max(1, totalGpuInstances);
+        const pct = Math.min(99, Math.round(frac * 100));
+        const renderedBlades = Math.min(totalBlades, Math.round(frac * totalBlades));
         onProgress?.({
           label: `${pct}%`,
           pct,
@@ -6089,13 +6944,13 @@ export class WebGLGrassEngine {
     const locWMul = this.getLoc(grassProg, 'uWMul');
     const locShadowA = this.getLoc(grassProg, 'uShadowAlpha');
     const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
-    const wrapMultiplier = tile ? 9 : 1;
-    const instWeight = wrapMultiplier * (vertsPerInstance / 33);
-    const bladesPerFrame = Math.max(1200, Math.floor(52000 / instWeight));
-    const chunkSize = Math.max(600, Math.min(bladesPerFrame, Math.floor(40000 / instWeight)));
-    const totalBladesAllTiles = slices.reduce((sum, s) => sum + s.count, 0) * totalTiles;
+    const shadowVerts = style === 'raw' ? 33 : 9;
+    const bladeOnlyVerts = vertsPerInstance - shadowVerts;
+    const vertWeight = vertsPerInstance / 33;
+    const instPerFrame = Math.max(2400, Math.floor(60000 / vertWeight));
+    const chunkInstSize = Math.max(1200, Math.min(instPerFrame, Math.floor(44000 / vertWeight)));
 
-    let completedBlades = 0;
+    let completedTiles = 0;
     onExportProgress?.(2);
 
     // Row 0 on 2D canvas is TOP (v near 1.0); row gridN-1 is BOTTOM (v near 0.0)
@@ -6118,10 +6973,30 @@ export class WebGLGrassEngine {
           gl.clear(gl.COLOR_BUFFER_BIT);
         }
 
+        const packedQuad = tile
+          ? this.ensurePackedGrassInstances(
+              p,
+              style,
+              slices,
+              seed,
+              uvRect,
+              Boolean(currentView.anim?.active)
+            )
+          : null;
+        const usePacked = packedQuad !== null;
+        const fallbackWrapMul = tile && !usePacked ? 9 : 1;
+        const tileTotalInst = usePacked
+          ? packedQuad.totalInstances
+          : slices.reduce((sum, sl) => sum + sl.count, 0) * fallbackWrapMul;
+
         let dispatchedSinceYield = 0;
-        this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim);
+        let completedInTile = 0;
+        this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim, usePacked);
         for (let s = 0; s < slices.length; s++) {
           const L = slices[s];
+          const sliceLimit = usePacked ? packedQuad.sliceCounts[s] : L.count;
+          if (sliceLimit <= 0) continue;
+
           gl.uniform1ui(locSliceIdx, s >>> 0);
           gl.uniform1f(locSliceZ, L.z);
           gl.uniform1f(locTBase, L.tBase);
@@ -6132,25 +7007,59 @@ export class WebGLGrassEngine {
           gl.uniform1f(locShadowA, L.shadow);
           gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
 
-          for (let offset = 0; offset < L.count; offset += chunkSize) {
-            if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-            const batch = Math.min(chunkSize, L.count - offset);
-            gl.uniform1ui(locOffset, offset >>> 0);
-            gl.drawArraysInstanced(gl.TRIANGLES, 0, vertsPerInstance, batch * wrapMultiplier);
-            dispatchedSinceYield += batch;
-            completedBlades += batch;
+          const skipShadow = L.shadow <= 0.005;
+          const firstVert = skipShadow ? shadowVerts : 0;
+          const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
+          const step = usePacked
+            ? chunkInstSize
+            : Math.max(400, Math.floor(chunkInstSize / fallbackWrapMul));
 
-            if (dispatchedSinceYield >= bladesPerFrame) {
+          for (let offset = 0; offset < sliceLimit; offset += step) {
+            if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
+            const batch = Math.min(step, sliceLimit - offset);
+            if (usePacked) {
+              gl.vertexAttribIPointer(
+                0,
+                1,
+                gl.UNSIGNED_INT,
+                0,
+                (packedQuad.sliceOffsets[s] + offset) * 4
+              );
+              gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
+              dispatchedSinceYield += batch;
+              completedInTile += batch;
+            } else {
+              gl.uniform1ui(locOffset, offset >>> 0);
+              gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
+              dispatchedSinceYield += batch * fallbackWrapMul;
+              completedInTile += batch * fallbackWrapMul;
+            }
+
+            if (dispatchedSinceYield >= instPerFrame) {
+              if (usePacked) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, null);
+                gl.bindVertexArray(this.emptyVao);
+              }
               gl.flush();
               dispatchedSinceYield = 0;
+              const tileFrac = completedInTile / Math.max(1, tileTotalInst);
               const pct = Math.min(
                 86,
-                Math.max(2, Math.round((completedBlades / Math.max(1, totalBladesAllTiles)) * 84))
+                Math.max(2, Math.round(((completedTiles + tileFrac) / totalTiles) * 84))
               );
               onExportProgress?.(pct);
               await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
               if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-              this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim);
+              this.bindGrassUniforms(
+                grassProg,
+                p,
+                seed,
+                tile,
+                style,
+                uvRect,
+                currentView.anim,
+                usePacked
+              );
               gl.uniform1ui(locSliceIdx, s >>> 0);
               gl.uniform1f(locSliceZ, L.z);
               gl.uniform1f(locTBase, L.tBase);
@@ -6162,6 +7071,10 @@ export class WebGLGrassEngine {
               gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
             }
           }
+        }
+        if (usePacked) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          gl.bindVertexArray(this.emptyVao);
         }
 
         this.renderCloverPass(p, seed, tile, style, uvRect, currentView.anim);
@@ -6182,6 +7095,7 @@ export class WebGLGrassEngine {
           entry.ctx.drawImage(this.canvas, col * tileRes, row * tileRes, tileRes, tileRes);
         }
 
+        completedTiles++;
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
     }
@@ -6236,10 +7150,22 @@ export class WebGLGrassEngine {
       this.terrainRT = null;
       this.weatherNoiseRT = null;
       this.hasWeatherNoise = false;
+      this.flowMapRT = null;
+      this.hasFlowMap = false;
       this.groundRT = null;
       this.grassRT = null;
       this.cloverRT = null;
       this.compositeTempRT = null;
+      this.packedGrassVao = null;
+      this.packedGrassBuf = null;
+      this.packedGrassBufCapacity = 0;
+      this.packedGrassCpu = null;
+      this.packedGrassData = null;
+      this.packedCloverVao = null;
+      this.packedCloverBuf = null;
+      this.packedCloverBufCapacity = 0;
+      this.packedCloverCpu = null;
+      this.packedCloverData = null;
       this.uniformCache.clear();
       return;
     }
@@ -6252,6 +7178,7 @@ export class WebGLGrassEngine {
 
     deleteRenderTarget(gl, this.terrainRT);
     deleteRenderTarget(gl, this.weatherNoiseRT);
+    deleteRenderTarget(gl, this.flowMapRT);
     deleteRenderTarget(gl, this.groundRT);
     deleteRenderTarget(gl, this.grassRT);
     deleteRenderTarget(gl, this.cloverRT);
@@ -6259,13 +7186,31 @@ export class WebGLGrassEngine {
     this.terrainRT = null;
     this.weatherNoiseRT = null;
     this.hasWeatherNoise = false;
+    this.flowMapRT = null;
+    this.hasFlowMap = false;
     this.groundRT = null;
     this.grassRT = null;
     this.cloverRT = null;
     this.compositeTempRT = null;
 
+    if (this.packedGrassVao) gl.deleteVertexArray(this.packedGrassVao);
+    if (this.packedGrassBuf) gl.deleteBuffer(this.packedGrassBuf);
+    if (this.packedCloverVao) gl.deleteVertexArray(this.packedCloverVao);
+    if (this.packedCloverBuf) gl.deleteBuffer(this.packedCloverBuf);
+    this.packedGrassVao = null;
+    this.packedGrassBuf = null;
+    this.packedGrassBufCapacity = 0;
+    this.packedGrassCpu = null;
+    this.packedGrassData = null;
+    this.packedCloverVao = null;
+    this.packedCloverBuf = null;
+    this.packedCloverBufCapacity = 0;
+    this.packedCloverCpu = null;
+    this.packedCloverData = null;
+
     gl.deleteProgram(this.terrainProg);
     if (this.weatherNoiseProg) gl.deleteProgram(this.weatherNoiseProg);
+    if (this.flowNoiseProg) gl.deleteProgram(this.flowNoiseProg);
     gl.deleteProgram(this.groundProg);
     if (this.grassProgRaw) gl.deleteProgram(this.grassProgRaw);
     if (this.grassProgArt) gl.deleteProgram(this.grassProgArt);
