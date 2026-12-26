@@ -21,7 +21,7 @@ export default defineConfig(() => {
           name: 'Texture Generator',
           short_name: 'TextureGen',
           description:
-            'GPU-accelerated procedural texture generator PWA with 4 LOD art styles, 5 PBR maps, weather & surface simulation, GPU-baked looping wind animation, interactive 3D preview, seamless tiling, up to 8K PNG, Flipbook Sprite Sheet & Multi-LOD Animated ZIP export, and offline support.',
+            'GPU-accelerated procedural PBR texture generator PWA with Raw, Painterly, and Stylized art styles, 16px to genuine 8K output, 5 PBR maps, real-time weather & surface simulation, full-resolution GPU-baked looping animation, interactive 3D preview, split-screen compare, seamless tiling, PNG, Flipbook Sprite Sheet & Multi-Resolution Animated ZIP export, and offline support.',
           theme_color: '#090c0b',
           background_color: '#090c0b',
           display: 'standalone',

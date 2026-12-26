@@ -39,7 +39,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   const viewportRef = useRef<HTMLElement | null>(null);
 
   // Measure the viewport so the displayed square canvas frame has an explicit pixel size
-  // independent of internal canvas.width / canvas.height (16px pixel art up to genuine 8K).
+  // independent of internal canvas.width / canvas.height (16px up to genuine 8K).
   const [fitSide, setFitSide] = useState<number>(320);
   const [vpSize, setVpSize] = useState<{ width: number; height: number }>({
     width: 640,

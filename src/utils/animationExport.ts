@@ -103,29 +103,33 @@ export function formatFrameIndex(frameIndexZeroBased: number, totalFrames: numbe
 }
 
 export function formatSequenceFramePath(opts: {
-  lodFolder: string;
+  tierFolder: string;
+  assetPrefix?: string;
   channel: PbrMapChannel;
   includeChannelSubfolder: boolean;
   frameIndex: number;
   totalFrames: number;
 }): string {
+  const prefix = opts.assetPrefix ?? 'texture';
   const f = formatFrameIndex(opts.frameIndex, opts.totalFrames);
   if (opts.includeChannelSubfolder) {
-    return `${opts.lodFolder}/${opts.channel}/grass_${opts.channel}_frame_${f}.png`;
+    return `${opts.tierFolder}/${opts.channel}/${prefix}_${opts.channel}_frame_${f}.png`;
   }
   const chTag = opts.channel === 'albedo' ? '' : `_${opts.channel}`;
-  return `${opts.lodFolder}/grass${chTag}_frame_${f}.png`;
+  return `${opts.tierFolder}/${prefix}${chTag}_frame_${f}.png`;
 }
 
 export function formatFlipbookPath(opts: {
-  lodFolder: string;
+  tierFolder: string;
+  assetPrefix?: string;
   channel: PbrMapChannel;
   includeChannelSuffix: boolean;
   cols: number;
   rows: number;
 }): string {
+  const prefix = opts.assetPrefix ?? 'texture';
   const chTag = opts.includeChannelSuffix ? `_${opts.channel}` : '';
-  return `${opts.lodFolder}/grass_flipbook_${opts.cols}x${opts.rows}${chTag}.png`;
+  return `${opts.tierFolder}/${prefix}_flipbook_${opts.cols}x${opts.rows}${chTag}.png`;
 }
 
 /**

@@ -157,7 +157,7 @@ struct VoxelHit {
   bool isWall;
 };
 
-// Exact 2D Amanatides-Woo DDA raymarch for Pixel Art / Voxel heightfields:
+// Exact 2D Amanatides-Woo DDA raymarch for low-resolution / voxel heightfields:
 // Zero layer slicing, zero zebra striping, razor-sharp crisp cube walls at every angle!
 VoxelHit traceVoxelPom(vec2 uv, vec3 viewTS, float depthScale, float grid) {
   float absVz = max(abs(viewTS.z), 0.22);
@@ -421,7 +421,7 @@ vec3 eval3DSnowGlitter(
   float directGate = sunFace * (0.18 + 0.82 * pomShadow);
   vec3 glitter = vec3(0.0);
 
-  // Layer 1: Primary sunlit micro-crystals (snaps to voxel cells in Pixel Art LOD)
+  // Layer 1: Primary sunlit micro-crystals (snaps to voxel cells at low resolutions)
   float gridA = uVoxelGrid > 1.0 ? uVoxelGrid : 168.0;
   vec2 cellA = floor(fract(uv) * gridA);
   vec3 hA = hash32Snow(cellA + vec2(11.7, 37.3));
@@ -437,7 +437,7 @@ vec3 eval3DSnowGlitter(
     glitter += tint * (sunFlash * uSunColor + vec3(0.70, 0.84, 1.0) * skyFlash);
   }
 
-  // Layer 2: Ultra-fine pinpoint diamond dust facets (non-pixel LODs)
+  // Layer 2: Ultra-fine pinpoint diamond dust facets (high-resolution smooth mode)
   if (uVoxelGrid <= 1.0) {
     const float gridB = 312.0;
     vec2 cellB = floor(fract(uv) * gridB);
@@ -1390,7 +1390,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const normalStrength = 0.55 + reliefNorm * 1.15;
       const isSphere = cfg.meshType === 'sphere';
       const mesh = st.meshes[cfg.meshType];
-      // Scale POM depth naturally with UV tiling so real-world grass depth stays consistent at 1x/2x/3x
+      // Scale POM depth naturally with UV tiling so real-world surface depth stays consistent at 1x/2x/3x
       const effectivePomDepth = pomNorm * MAX_POM_DEPTH * (cfg.repeat / 2.0);
 
       gl.useProgram(prog);

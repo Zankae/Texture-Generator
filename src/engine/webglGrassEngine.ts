@@ -212,7 +212,7 @@ float fbm2(vec2 uv, float baseFreq, int octaves, bool periodic, uint seed) {
 }
 `;
 
-// Shared grass blade palette & toroidal wrap helper for 100% cross-LOD continuity
+// Shared grass blade palette & toroidal wrap helper for 100% cross-style continuity
 const GLSL_GRASS_SHARED = /* glsl */ `
 vec3 sampleBasePalette(float t) {
   t = clamp(t, 0.0, 1.0);
@@ -387,7 +387,7 @@ void main() {
 
 // =========================================================================
 // PASS 1: TERRAIN HEIGHTMAP + BALANCED NORMALS + BARE SOIL MASK (512×512)
-// Shared identically across all 4 LOD tiers for strict spatial continuity!
+// Shared identically across all 3 texture styles (Raw, Painterly, Stylized) for strict spatial continuity!
 // =========================================================================
 const TERRAIN_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -2626,12 +2626,9 @@ void main() {
 `;
 
 // =========================================================================
-// PASS 5: MULTI-LOD COMPOSITOR + FULL PBR MAP SUITE (Color/Normal/Height/Roughness/AO)
-// =========================================================================
-// =========================================================================
-// PASS 5: MODULAR COMPOSITOR SHADERS (Std Color / Pixel Art / Oil / PBR)
-// Split into 4 compact specialized shaders so ANGLE/D3D11/Metal/SwiftShader
-// never inline 20 copies of weather loops into a single monolithic uber-shader!
+// PASS 5: MODULAR STYLE COMPOSITOR & 5-CHANNEL PBR MAP SUITE
+// Split into 4 compact specialized shaders (Raw Color / Stylized / Painterly Oil / PBR)
+// so ANGLE/D3D11/Metal/SwiftShader never inline redundant weather loops into one uber-shader!
 // =========================================================================
 
 const GLSL_COMPOSITE_COMMON_UNIFORMS = /* glsl */ `
@@ -2650,7 +2647,7 @@ uniform bool uTile;
 uniform uint uSeed;
 uniform vec2 uSunDirXY;
 
-// Weather & Surface uniforms (shared identically across all 4 LODs + all 5 PBR channels)
+// Weather & Surface uniforms (shared identically across all 3 texture styles + all 5 PBR channels)
 uniform float uWetness;
 uniform float uRainPuddles;
 uniform float uPuddleRipples;
@@ -3040,7 +3037,7 @@ WeatherField evalWeatherFull(vec2 wrappedWorld, DrySurface ds) {
 }
 `;
 
-// Shared Color Grading + Weather Shading (used by Std Color, Pixel Art, and Painterly Oil shaders)
+// Shared Color Grading + Weather Shading (used by Raw Color, Stylized, and Painterly Oil shaders)
 const GLSL_COMPOSITE_COLOR_BASE = /* glsl */ `
 uniform float uHueShift;
 uniform float uSaturation;
@@ -3275,7 +3272,7 @@ vec3 applyWeatherToColor(vec3 col, vec2 sUv, bool isLowLod) {
 `;
 
 // -------------------------------------------------------------------------
-// PASS 5A: HIGH / MAX COLOR COMPOSITOR (Startup default — tiny & <5ms compile!)
+// PASS 5A: RAW COLOR COMPOSITOR (Startup default — compact & <5ms compile!)
 // -------------------------------------------------------------------------
 const COMPOSITE_COLOR_STD_FS = /* glsl */ `#version 300 es
 precision highp float;
@@ -7778,7 +7775,7 @@ export class WebGLGrassEngine {
 
   /**
    * Compute optimal playback canvas backbuffer size:
-   * - Low/pixel-art resolutions (<= 1024px): exact native resolution for crisp pixel grid
+   * - Compact resolutions (<= 1024px): exact native resolution for crisp pixel grid
    * - High resolutions (1.5K..4K): fitted to physical stage display pixels (rounded to 256px steps)
    *   so zoomed-out 4K playback avoids copying 64 MB/frame through the compositor, while scaling
    *   seamlessly up to exact 4096×4096 native pixels the instant you zoom in!
@@ -9688,32 +9685,6 @@ export class WebGLGrassEngine {
 
     onExportProgress?.(100);
     return out;
-  }
-
-  /**
-   * Render a fresh (style, resolution) variant and export a single-tile PNG Blob.
-   */
-  public async renderAndExportPNGBlob(
-    style: TextureStyle,
-    p: GrassParams,
-    resolution: TextureResolution,
-    seed: number,
-    tile: boolean,
-    onExportProgress?: (pct: number) => void,
-    isCancelled?: () => boolean,
-    mapChannel: PbrMapChannel = 'albedo'
-  ): Promise<Blob | null> {
-    const maps = await this.renderAndExportPbrMaps(
-      style,
-      p,
-      resolution,
-      seed,
-      tile,
-      [mapChannel],
-      onExportProgress,
-      isCancelled
-    );
-    return maps[mapChannel] ?? null;
   }
 
   /**

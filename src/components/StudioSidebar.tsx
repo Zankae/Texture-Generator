@@ -122,7 +122,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
         'h-[52%] w-full border-t border-[#1f2b24]',
         'md:h-full md:w-[296px] md:border-t-0 md:border-r lg:w-[328px]',
       ].join(' ')}
-      aria-label="Grass Parameters"
+      aria-label="Texture Parameters"
     >
       {/* Compact Header: Preset Dropdown + Live Update + Reset */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-[#1f2b24] px-3 py-2">
@@ -241,7 +241,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
               {isOpen && (
                 <div className="touch-slider-gutter border-t border-[#1f2b24] pl-6 pr-2.5 pt-1 pb-3 lg:px-2.5">
-                  {/* Inline Baked Animation Playback, Quality & Loop Controls */}
+                  {/* Inline Baked Animation Playback & Loop Controls */}
                   {isAnimSec && animationControls && (
                     <div className="mt-2 mb-3 border-b border-[#1f2b24] pb-3">
                       <div className="flex items-center justify-between gap-1.5">

@@ -2244,7 +2244,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   if (wantSequence) {
                     const bytes = new Uint8Array(await blob.arrayBuffer());
                     const framePath = formatSequenceFramePath({
-                      lodFolder: tierFolder,
+                      tierFolder,
+                      assetPrefix: 'grass',
                       channel: ch,
                       includeChannelSubfolder: exportChannels.length > 1,
                       frameIndex: f,
@@ -2275,7 +2276,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                     if (!sheetBlob) continue;
                     const sheetBytes = new Uint8Array(await sheetBlob.arrayBuffer());
                     const sheetPath = formatFlipbookPath({
-                      lodFolder: tierFolder,
+                      tierFolder,
+                      assetPrefix: 'grass',
                       channel: ch,
                       includeChannelSuffix: includeMapSuffix,
                       cols: asm.layout.cols,
@@ -2315,7 +2317,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
           if (!exportCancelledRef.current && entries.length > 0) {
             const manifest = {
-              generator: 'Texture Generator — Meadow Studio',
+              generator: 'Texture Generator',
               version: APP_VERSION,
               type: 'grass-wind-animation',
               style: snapshot.style,
@@ -3239,6 +3241,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
         )}
 
         <DownloadMenu
+          assetPrefix="grass"
           activeStyle={t.textureStyle}
           activeResolution={t.resolution}
           activeMapChannel={t.mapChannel}

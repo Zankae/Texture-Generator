@@ -32,21 +32,21 @@ export const PBR_MAP_CHANNELS: PbrMapChannelInfo[] = [
     label: 'Height',
     shortLabel: 'Height',
     fileSuffix: 'height',
-    description: 'Grayscale height map with level water puddles & emergent turf (for POM & displacement)',
+    description: 'Grayscale height map with surface relief & level water puddles (for POM & displacement)',
   },
   {
     id: 'roughness',
     label: 'Roughness',
     shortLabel: 'Rough',
     fileSuffix: 'roughness',
-    description: 'Surface micro-roughness (blade sheen & moisture)',
+    description: 'Surface micro-roughness (specular sheen & moisture)',
   },
   {
     id: 'ao',
     label: 'Ambient Occlusion',
     shortLabel: 'AO',
     fileSuffix: 'ao',
-    description: 'Crevice and root cavity shadowing',
+    description: 'Crevice and cavity ambient shadowing',
   },
 ];
 
@@ -66,7 +66,7 @@ export interface TextureStyleInfo {
 }
 
 export const TEXTURE_STYLES: TextureStyleInfo[] = [
-  { value: 'raw', label: 'Raw', shortLabel: 'Raw', subtitle: 'Botanical Procedural' },
+  { value: 'raw', label: 'Raw', shortLabel: 'Raw', subtitle: 'Procedural Detail' },
   { value: 'painterly', label: 'Painterly', shortLabel: 'Painterly', subtitle: 'Oil Brushwork' },
   { value: 'stylized', label: 'Stylized', shortLabel: 'Stylized', subtitle: 'Cartoon & Anime' },
 ];

@@ -22,6 +22,7 @@ import {
 import {
   ANIMATION_FPS_PRESETS,
   ANIMATION_FRAME_PRESETS,
+  MAX_FLIPBOOK_SHEET_DIM,
   computeFlipbookGrid,
   computeSafeFlipbookLayout,
   formatExportFolderName,
@@ -63,6 +64,7 @@ const ANIM_FORMAT_OPTIONS: { id: AnimationExportFormat; label: string; desc: str
 ];
 
 interface DownloadMenuProps {
+  assetPrefix?: string;
   activeStyle: TextureStyle;
   activeResolution: TextureResolution;
   activeMapChannel: PbrMapChannel;
@@ -81,6 +83,7 @@ interface DownloadMenuProps {
 }
 
 export const DownloadMenu: React.FC<DownloadMenuProps> = ({
+  assetPrefix = 'texture',
   activeStyle,
   activeResolution,
   activeMapChannel,
@@ -199,7 +202,8 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
   const firstTarget = orderedTargets[0];
   const previewFolder = firstTarget
     ? formatExportFolderName(0, activeStyle, firstTarget.resolution)
-    : `T0_${activeStyle}_1K`;
+    : `LOD0_${activeStyle}_1K`;
+  const flipbookCapLabel = formatResolutionLabel(MAX_FLIPBOOK_SHEET_DIM as TextureResolution);
 
   const handleTriggerZip = () => {
     if (selectedCount === 0 || mapCount === 0 || isExporting) return;
@@ -317,7 +321,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     <span className="font-mono tabular-nums text-[#a9c4b0]">
                       {activeFlipbookLayout.sheetWidth}×{activeFlipbookLayout.sheetHeight}
                     </span>
-                    {activeFlipbookLayout.downscaled ? ' (8K cap)' : ''}
+                    {activeFlipbookLayout.downscaled ? ` (${flipbookCapLabel} cap)` : ''}
                   </div>
                 </div>
               </div>
@@ -365,7 +369,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     className="h-3.5 w-3.5 cursor-pointer accent-[#66b858]"
                   />
                   <Film className="h-3.5 w-3.5 text-[#82d474]" />
-                  <span>Include Wind Animation</span>
+                  <span>Include Animation</span>
                 </label>
                 {includeAnimation && (
                   <span className="font-mono text-[10.5px] tabular-nums text-[#82d474]">
@@ -449,13 +453,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     {(zipAnimFormat === 'sequence' || zipAnimFormat === 'both') && (
                       <div className="truncate pl-2.5">
                         {mapCount > 1
-                          ? `albedo/grass_albedo_frame_01..${String(zipFrames).padStart(2, '0')}.png`
-                          : `grass_frame_01..${String(zipFrames).padStart(2, '0')}.png`}
+                          ? `albedo/${assetPrefix}_albedo_frame_01..${String(zipFrames).padStart(2, '0')}.png`
+                          : `${assetPrefix}_frame_01..${String(zipFrames).padStart(2, '0')}.png`}
                       </div>
                     )}
                     {(zipAnimFormat === 'flipbook' || zipAnimFormat === 'both') && (
                       <div className="truncate pl-2.5">
-                        {`grass_flipbook_${zipGrid.cols}x${zipGrid.rows}${mapCount > 1 ? '_albedo' : ''}.png`}
+                        {`${assetPrefix}_flipbook_${zipGrid.cols}x${zipGrid.rows}${mapCount > 1 ? '_albedo' : ''}.png`}
                       </div>
                     )}
                     <div className="truncate text-[#6e8075]">
