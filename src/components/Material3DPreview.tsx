@@ -1527,8 +1527,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
     const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
-    const minFilter = pixelated ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR;
-    const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
+    const minFilter = gl.LINEAR_MIPMAP_LINEAR;
+    const magFilter = gl.NEAREST;
 
     const prepareSource = (source: HTMLCanvasElement): HTMLCanvasElement => {
       if (source.width <= maxTex && source.height <= maxTex) return source;
@@ -1552,9 +1552,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
-      if (!pixelated) {
-        gl.generateMipmap(gl.TEXTURE_2D);
-      }
+      gl.generateMipmap(gl.TEXTURE_2D);
       if (safeSrc !== source) {
         safeSrc.width = 0;
         safeSrc.height = 0;
@@ -1594,8 +1592,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
     const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
-    const minFilter = pixelated ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR;
-    const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
+    const minFilter = gl.LINEAR_MIPMAP_LINEAR;
+    const magFilter = gl.NEAREST;
 
     const createUploadedTex = (source: HTMLCanvasElement): WebGLTexture => {
       let safeSrc = source;
@@ -1620,9 +1618,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
-      if (!pixelated) {
-        gl.generateMipmap(gl.TEXTURE_2D);
-      }
+      gl.generateMipmap(gl.TEXTURE_2D);
       if (safeSrc !== source) {
         safeSrc.width = 0;
         safeSrc.height = 0;

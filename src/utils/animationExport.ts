@@ -4,6 +4,7 @@ import {
   type TextureResolution,
   type TextureStyle,
 } from '../engine/schema';
+import { isConstrainedGpuDevice } from '../engine/webglGrassEngine';
 
 export type AnimationExportFormat = 'sequence' | 'flipbook' | 'both';
 
@@ -20,7 +21,7 @@ export const ANIMATION_FRAME_PRESETS = [4, 8, 12, 16, 24, 32] as const;
 
 export const ANIMATION_FPS_PRESETS = [8, 12, 16, 24] as const;
 
-export const MAX_FLIPBOOK_SHEET_DIM = 8192;
+export const MAX_FLIPBOOK_SHEET_DIM = isConstrainedGpuDevice() ? 4096 : 8192;
 
 export interface FlipbookGrid {
   cols: number;

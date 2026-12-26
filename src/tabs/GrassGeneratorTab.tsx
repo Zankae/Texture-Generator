@@ -56,6 +56,7 @@ import {
   type PbrSnapshotSet,
   type RenderHandle,
   type RenderProgress,
+  type ViewportCameraState,
 } from '../engine/webglGrassEngine';
 import {
   captureCanvasThumbnail,
@@ -366,6 +367,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const animBakeIdRef = useRef<number>(0);
   const animRefineTimerRef = useRef<number | null>(null);
   const weatherGrassTimerRef = useRef<number | null>(null);
+  const viewportCameraRef = useRef<ViewportCameraState | null>(null);
+  const [displayedStagePx, setDisplayedStagePx] = useState<number>(1024);
+  const contextLossTimesRef = useRef<number[]>([]);
+  const contextRestoreTimerRef = useRef<number | null>(null);
+  const prevTiledChannelSigRef = useRef<string>('');
+
+  const handleViewportCameraChange = useCallback((cam: ViewportCameraState) => {
+    viewportCameraRef.current = cam;
+    engineRef.current?.setViewportCamera(cam);
+    const effDpr = Math.min(2, Math.max(1, cam.dpr || 1));
+    const nextStagePx = Math.round(cam.fitSide * cam.zoom * effDpr);
+    setDisplayedStagePx((prev) => (Math.abs(prev - nextStagePx) >= 12 ? nextStagePx : prev));
+  }, []);
 
   const latestRef = useRef({
     params,
@@ -611,8 +625,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         (key === 'wetness' || key === 'rainPuddles' || key === 'frostSnow') &&
         (nextParams.windStrength > 0 || latestRef.current.animActive);
 
-      // Ultra-fast (<2ms even at 4K!) single-layer GPU updates: run immediately!
-      if (scope === 'composite' || scope === 'clover' || scope === 'ground') {
+      const isTiled8k = engine.isTiled8kResolution(curRes);
+
+      // Ultra-fast (<2ms even at 4K!) single-layer GPU updates: run immediately for <= 4K.
+      // At 8K, route through the 1280px interactive scrub + debounced chunked 8K refinement
+      // so transient scratch FBOs stay small and never spike unified RAM on iPad/mobile.
+      if (!isTiled8k && (scope === 'composite' || scope === 'clover' || scope === 'ground')) {
         const curWorkRes =
           engine.getCurrentWorkResolution() ||
           Math.max(512, Math.min(curRes, engine.getMaxResolution()));
@@ -656,7 +674,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         return;
       }
 
-      // Grass / Lighting / Terrain updates: coalesce rapid drag ticks into 1 RAF pass.
+      // Grass / Lighting / Terrain (and 8K interactive scrub) updates: coalesce rapid drag ticks into 1 RAF pass.
       pendingScopeRef.current = mergeScopes(pendingScopeRef.current, scope);
 
       if (scrubRafRef.current === null) {
@@ -667,9 +685,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           const st = latestRef.current;
           const maxGpuRes = engine.getMaxResolution();
           const targetPreviewRes = Math.max(512, Math.min(st.resolution, maxGpuRes));
+          const stIsTiled8k = engine.isTiled8kResolution(st.resolution);
 
           let interactiveRes: number = targetPreviewRes;
-          if (st.textureStyle === 'raw') {
+          if (stIsTiled8k) {
+            interactiveRes = 1280;
+          } else if (st.textureStyle === 'raw') {
             interactiveRes = Math.min(targetPreviewRes, 1280);
           } else {
             interactiveRes = targetPreviewRes > 2048 ? 1536 : targetPreviewRes;
@@ -690,7 +711,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             if (fullResTimerRef.current !== null) {
               window.clearTimeout(fullResTimerRef.current);
             }
-            const refineDelay = st.textureStyle === 'raw' ? 185 : 145;
+            const refineDelay = stIsTiled8k ? 220 : st.textureStyle === 'raw' ? 185 : 145;
             fullResTimerRef.current = window.setTimeout(() => {
               fullResTimerRef.current = null;
               const latest = latestRef.current;
@@ -720,6 +741,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       try {
         engineRef.current?.dispose();
         const engine = new WebGLGrassEngine(canvas);
+        if (viewportCameraRef.current) {
+          engine.setViewportCamera(viewportCameraRef.current);
+        }
         engineRef.current = engine;
         setWebglError(null);
         const st = latestRef.current;
@@ -741,6 +765,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      if (contextRestoreTimerRef.current !== null) {
+        window.clearTimeout(contextRestoreTimerRef.current);
+        contextRestoreTimerRef.current = null;
+      }
       animBakeCancelledRef.current = true;
       animBakeIdRef.current++;
       clearScheduledWork();
@@ -756,10 +784,34 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       setAnimBaked3DResolution(0);
       setIsGenerating(false);
       setProgressVisible(false);
-      setWebglError('Graphics context was paused by the browser. Recovering…');
+
+      // Circuit-breaker: prevent repeated context-loss/restore blink loops on constrained devices
+      const now = Date.now();
+      contextLossTimesRef.current = contextLossTimesRef.current.filter((t) => now - t < 15000);
+      contextLossTimesRef.current.push(now);
+
+      if (contextLossTimesRef.current.length >= 2) {
+        setWebglError(
+          'Graphics paused due to device memory pressure. Tap Retry Graphics or select a lower resolution to continue.'
+        );
+      } else {
+        setWebglError('Graphics context was paused by the browser. Recovering…');
+      }
     };
     const onContextRestored = () => {
-      initEngine();
+      const now = Date.now();
+      contextLossTimesRef.current = contextLossTimesRef.current.filter((t) => now - t < 15000);
+      if (contextLossTimesRef.current.length >= 2) {
+        // Do not auto-restart into a crash loop; let user tap Retry Graphics or lower resolution
+        return;
+      }
+      if (contextRestoreTimerRef.current !== null) {
+        window.clearTimeout(contextRestoreTimerRef.current);
+      }
+      contextRestoreTimerRef.current = window.setTimeout(() => {
+        contextRestoreTimerRef.current = null;
+        initEngine();
+      }, 350);
     };
 
     canvas.addEventListener('webglcontextlost', onContextLost, false);
@@ -767,6 +819,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     initEngine();
 
     return () => {
+      if (contextRestoreTimerRef.current !== null) {
+        window.clearTimeout(contextRestoreTimerRef.current);
+        contextRestoreTimerRef.current = null;
+      }
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       animBakeCancelledRef.current = true;
@@ -815,15 +871,38 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       setAnimBakeStale(true);
       latestRef.current.animBakeStale = true;
     }
+
+    const wantSplit = compareMode === 'pbr' ? compareChannel : null;
+    const channelSig = `${st.resolution}|${mapChannel}|${wantSplit ?? 'none'}`;
+    const channelSelectionChanged = prevTiledChannelSigRef.current !== channelSig;
+    prevTiledChannelSigRef.current = channelSig;
+
+    if (
+      engine.isTiled8kResolution(st.resolution) &&
+      channelSelectionChanged &&
+      !engine.hasTiledAtlasFor(st.resolution, mapChannel, wantSplit)
+    ) {
+      executeRender({
+        scope: 'all',
+        style: st.textureStyle,
+        params: st.params,
+        resolution: st.resolution,
+        seed: st.seed,
+        tile: st.tile,
+        showProgressUi: true,
+      });
+      return;
+    }
+
     engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
       tileGrid: st.tileGrid,
       showSeams: st.showSeams,
       mapChannel,
-      splitChannel: compareMode === 'pbr' ? compareChannel : null,
+      splitChannel: wantSplit,
       splitPos,
       anim: { active: st.animActive, phase: animPhaseRef.current },
     });
-  }, [mapChannel, compareMode, compareChannel, splitPos]);
+  }, [mapChannel, compareMode, compareChannel, splitPos, executeRender]);
 
   // Cancel any in-progress bake and optionally clear cached VRAM / 3D PBR frames
   const invalidateBakedAnimation = useCallback((clearCache: boolean) => {
@@ -1117,12 +1196,15 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const st = latestRef.current;
       const maxGpu = engine.getMaxResolution();
       const targetPreview = Math.max(512, Math.min(st.resolution, maxGpu));
+      const isTiled8k = engine.isTiled8kResolution(st.resolution);
       const fastWorkRes = immediateFullRes
-        ? targetPreview
+        ? isTiled8k
+          ? undefined
+          : targetPreview
         : getAnimPreviewWorkRes(st.textureStyle, st.resolution, maxGpu);
 
       executeRender({
-        scope: getAnimationTickScope(st.params),
+        scope: immediateFullRes && isTiled8k ? 'all' : getAnimationTickScope(st.params),
         style: st.textureStyle,
         params: st.params,
         resolution: st.resolution,
@@ -1133,7 +1215,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         showProgressUi: immediateFullRes,
       });
 
-      if (!immediateFullRes && fastWorkRes < targetPreview) {
+      if (!immediateFullRes && fastWorkRes !== undefined && fastWorkRes < targetPreview) {
         if (animRefineTimerRef.current !== null) {
           window.clearTimeout(animRefineTimerRef.current);
         }
@@ -1343,26 +1425,28 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const pinCurrentAsSnapshotA = useCallback(() => {
     const engine = engineRef.current;
-    const canvas = canvasRef.current;
-    if (!engine || !canvas || engine.getCurrentWorkResolution() === 0) return;
+    if (!engine || engine.getCurrentWorkResolution() === 0) return;
     const st = latestRef.current;
-    // Composite without GPU split so the pinned snapshot is a clean full-frame A reference
-    engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
-      tileGrid: st.tileGrid,
-      showSeams: st.showSeams,
-      mapChannel: st.mapChannel,
-      splitChannel: null,
-      splitPos: 0.5,
-      anim: { active: st.animActive, phase: animPhaseRef.current },
-    });
+    if (!engine.isTiledAtlasActive()) {
+      // Composite without GPU split so the pinned snapshot is a clean full-frame A reference
+      engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
+        tileGrid: st.tileGrid,
+        showSeams: st.showSeams,
+        mapChannel: st.mapChannel,
+        splitChannel: null,
+        splitPos: 0.5,
+        anim: { active: st.animActive, phase: animPhaseRef.current },
+      });
+    }
     try {
-      const dataUrl = canvas.toDataURL('image/png');
+      const dataUrl = engine.captureSnapshotDataUrl(1024);
+      if (!dataUrl) return;
       const styleInfo = TEXTURE_STYLE_BY_KEY[st.textureStyle];
       const chInfo = PBR_MAP_CHANNEL_BY_ID[st.mapChannel];
       setSnapshotA({
         dataUrl,
         label: `${styleInfo.shortLabel} · ${formatResolutionLabel(st.resolution)} · ${chInfo.shortLabel}`,
-        pixelated: st.resolution <= 256,
+        pixelated: true,
       });
     } catch {
       // Ignore canvas readback errors
@@ -1835,7 +1919,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
     const expectedWorkRes = Math.max(512, Math.min(resolution, engine.getMaxResolution()));
 
-    if (resolution <= engine.getMaxResolution() && engine.getCurrentWorkResolution() < expectedWorkRes) {
+    if (
+      !engine.isTiled8kResolution(resolution) &&
+      resolution <= engine.getMaxResolution() &&
+      engine.getCurrentWorkResolution() < expectedWorkRes
+    ) {
       runFullGenerate({
         style: textureStyle,
         params,
@@ -2517,7 +2605,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onCancelExport: handleCancelExport,
   };
 
-  const isLowResCrisp = resolution <= 256;
+  // Coherent crisp pixels across all resolutions (16px..8K) whenever magnified at or above 1:1
+  const displayedTilePx = displayedStagePx / Math.max(1, tileGrid);
+  const isCrispPixels = displayedTilePx >= resolution * 0.96;
+  const isVoxel3DPixelated = resolution <= 512;
 
   return (
     <>
@@ -2569,6 +2660,89 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         <ZoomableCanvasViewport
           textureResolution={resolution}
           hideZoomHud={view3D}
+          hardwareCameraMode={resolution > 4096}
+          onCameraChange={handleViewportCameraChange}
+          stageOverlaySlot={
+            <div
+              ref={stageWrapRef}
+              className="relative h-full w-full rounded border border-white/10 shadow-[0_22px_60px_rgba(0,0,0,0.72)]"
+            >
+              {/* Pinned A/B Snapshot Left Overlay (inherits exact stage zoom & pan) */}
+              {!view3D && compareMode === 'snapshot' && snapshotA && (
+                <img
+                  src={snapshotA.dataUrl}
+                  alt="Pinned reference A"
+                  draggable={false}
+                  className={[
+                    'pointer-events-none absolute inset-0 h-full w-full rounded object-fill select-none',
+                    isCrispPixels ? '[image-rendering:pixelated]' : '',
+                  ].join(' ')}
+                  style={{
+                    clipPath: `inset(0 ${(1 - splitPos) * 100}% 0 0)`,
+                  }}
+                />
+              )}
+
+              {/* Interactive Split-Screen Wipe Divider & Side Labels */}
+              {!view3D && compareMode !== 'off' && (
+                <>
+                  <div className="pointer-events-none absolute top-2 left-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#d5e3d9] backdrop-blur-xs">
+                    {compareMode === 'pbr'
+                      ? PBR_MAP_CHANNEL_BY_ID[mapChannel].label
+                      : 'A · Pinned'}
+                  </div>
+                  <div className="pointer-events-none absolute top-2 right-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#92e084] backdrop-blur-xs">
+                    {compareMode === 'pbr'
+                      ? PBR_MAP_CHANNEL_BY_ID[compareChannel].label
+                      : 'B · Live'}
+                  </div>
+
+                  <div
+                    data-no-pan="true"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="Split compare divider"
+                    aria-valuemin={2}
+                    aria-valuemax={98}
+                    aria-valuenow={Math.round(splitPos * 100)}
+                    onPointerDown={handleSplitPointerDown}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setSplitPos(0.5);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowLeft') setSplitPos((p) => Math.max(0.02, p - 0.03));
+                      if (e.key === 'ArrowRight') setSplitPos((p) => Math.min(0.98, p + 0.03));
+                    }}
+                    style={{ left: `${splitPos * 100}%` }}
+                    className="pointer-events-auto group absolute inset-y-0 z-20 flex w-7 -translate-x-1/2 cursor-ew-resize touch-none items-center justify-center outline-none"
+                  >
+                    <div className="h-full w-[1.5px] bg-[#82d474]/90 shadow-[0_0_8px_rgba(0,0,0,0.95)]" />
+                    <div className="absolute flex h-7 w-5 items-center justify-center rounded-md border border-[#82d474]/80 bg-[#0d1410]/95 text-[#92e084] shadow-[0_4px_14px_rgba(0,0,0,0.75)] transition group-hover:scale-110">
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {webglError && (
+                <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 rounded border border-[#2d3e34] bg-[#0d1110]/95 p-6 text-center text-xs text-[#f08a8a]">
+                  <span className="max-w-md leading-relaxed">{webglError}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      contextLossTimesRef.current = [];
+                      setWebglError(null);
+                      setCanvasKey((k) => k + 1);
+                    }}
+                    className="rounded-md border border-[#82d474]/60 bg-[#82d474]/15 px-3 py-1.5 text-[11px] font-medium text-[#b9efb0] transition hover:bg-[#82d474]/25 cursor-pointer"
+                  >
+                    Retry Graphics
+                  </button>
+                </div>
+              )}
+            </div>
+          }
           topLeftSlot={
             <button
               type="button"
@@ -2729,7 +2903,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
               <Material3DPreview
                 maps={pbrSnapshots}
                 tile={tile}
-                pixelated={isLowResCrisp}
+                pixelated={isVoxel3DPixelated}
                 pixelGridRes={resolution}
                 sunAngle={params.sunAngle}
                 sunElevation={params.sunElevation}
@@ -2872,92 +3046,17 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             </>
           }
         >
-          <div ref={stageWrapRef} className="relative h-full w-full">
-            <canvas
-              key={canvasKey}
-              ref={canvasRef}
-              width={1024}
-              height={1024}
-              className={[
-                'block h-full w-full rounded border border-white/10 bg-[#0a1206] shadow-[0_22px_60px_rgba(0,0,0,0.72)]',
-                isLowResCrisp ? '[image-rendering:pixelated]' : '',
-              ].join(' ')}
-            />
-
-            {/* Pinned A/B Snapshot Left Overlay (inherits exact stage zoom & pan) */}
-            {!view3D && compareMode === 'snapshot' && snapshotA && (
-              <img
-                src={snapshotA.dataUrl}
-                alt="Pinned reference A"
-                draggable={false}
-                className={[
-                  'pointer-events-none absolute inset-0 h-full w-full rounded object-fill select-none',
-                  snapshotA.pixelated ? '[image-rendering:pixelated]' : '',
-                ].join(' ')}
-                style={{
-                  clipPath: `inset(0 ${(1 - splitPos) * 100}% 0 0)`,
-                }}
-              />
-            )}
-
-            {/* Interactive Split-Screen Wipe Divider & Side Labels */}
-            {!view3D && compareMode !== 'off' && (
-              <>
-                <div className="pointer-events-none absolute top-2 left-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#d5e3d9] backdrop-blur-xs">
-                  {compareMode === 'pbr'
-                    ? PBR_MAP_CHANNEL_BY_ID[mapChannel].label
-                    : 'A · Pinned'}
-                </div>
-                <div className="pointer-events-none absolute top-2 right-2 z-15 rounded bg-[#0a0f0c]/82 px-2 py-0.5 font-mono text-[10px] font-medium text-[#92e084] backdrop-blur-xs">
-                  {compareMode === 'pbr'
-                    ? PBR_MAP_CHANNEL_BY_ID[compareChannel].label
-                    : 'B · Live'}
-                </div>
-
-                <div
-                  data-no-pan="true"
-                  role="slider"
-                  tabIndex={0}
-                  aria-label="Split compare divider"
-                  aria-valuemin={2}
-                  aria-valuemax={98}
-                  aria-valuenow={Math.round(splitPos * 100)}
-                  onPointerDown={handleSplitPointerDown}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    setSplitPos(0.5);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowLeft') setSplitPos((p) => Math.max(0.02, p - 0.03));
-                    if (e.key === 'ArrowRight') setSplitPos((p) => Math.min(0.98, p + 0.03));
-                  }}
-                  style={{ left: `${splitPos * 100}%` }}
-                  className="group absolute inset-y-0 z-20 flex w-7 -translate-x-1/2 cursor-ew-resize touch-none items-center justify-center outline-none"
-                >
-                  <div className="h-full w-[1.5px] bg-[#82d474]/90 shadow-[0_0_8px_rgba(0,0,0,0.95)]" />
-                  <div className="absolute flex h-7 w-5 items-center justify-center rounded-md border border-[#82d474]/80 bg-[#0d1410]/95 text-[#92e084] shadow-[0_4px_14px_rgba(0,0,0,0.75)] transition group-hover:scale-110">
-                    <GripVertical className="h-3.5 w-3.5" />
-                  </div>
-                </div>
-              </>
-            )}
-
-            {webglError && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded border border-[#2d3e34] bg-[#0d1110]/95 p-6 text-center text-xs text-[#f08a8a]">
-                <span className="max-w-md leading-relaxed">{webglError}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setWebglError(null);
-                    setCanvasKey((k) => k + 1);
-                  }}
-                  className="rounded-md border border-[#82d474]/60 bg-[#82d474]/15 px-3 py-1.5 text-[11px] font-medium text-[#b9efb0] transition hover:bg-[#82d474]/25 cursor-pointer"
-                >
-                  Retry Graphics
-                </button>
-              </div>
-            )}
-          </div>
+          <canvas
+            key={canvasKey}
+            ref={canvasRef}
+            width={1024}
+            height={1024}
+            className={[
+              'block h-full w-full bg-[#0a1206]',
+              resolution > 4096 ? '' : 'rounded',
+              isCrispPixels && resolution <= 4096 ? '[image-rendering:pixelated]' : '',
+            ].join(' ')}
+          />
         </ZoomableCanvasViewport>
       </div>
     </>

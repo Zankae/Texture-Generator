@@ -1,8 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Minus, Plus, Scan } from 'lucide-react';
+import type { ViewportCameraState } from '../engine/webglGrassEngine';
 
 interface ZoomableCanvasViewportProps {
   textureResolution: number;
+  /** When true, children (<canvas>) fills the viewport at screen size and renders via GPU camera transform */
+  hardwareCameraMode?: boolean;
+  onCameraChange?: (camera: ViewportCameraState) => void;
+  /** Optional stage-aligned overlay (frame border, A/B snapshot, split wipe handle) transformed identically to stage */
+  stageOverlaySlot?: React.ReactNode;
   topLeftSlot?: React.ReactNode;
   topCenterSlot?: React.ReactNode;
   overlaySlot?: React.ReactNode;
@@ -20,6 +26,9 @@ function clamp(v: number, lo: number, hi: number): number {
 
 export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   textureResolution,
+  hardwareCameraMode = false,
+  onCameraChange,
+  stageOverlaySlot,
   topLeftSlot,
   topCenterSlot,
   overlaySlot,
@@ -30,8 +39,12 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   const viewportRef = useRef<HTMLElement | null>(null);
 
   // Measure the viewport so the displayed square canvas frame has an explicit pixel size
-  // independent of internal canvas.width / canvas.height (32px pixel art up to 4096px live / 8192px export).
+  // independent of internal canvas.width / canvas.height (16px pixel art up to genuine 8K).
   const [fitSide, setFitSide] = useState<number>(320);
+  const [vpSize, setVpSize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 640,
+  });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -64,6 +77,11 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
       const pad = rect.width < 520 ? 16 : 32;
       const side = Math.max(120, Math.floor(Math.min(rect.width - pad, rect.height - pad)));
       setFitSide(side);
+      setVpSize((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 && Math.abs(prev.height - rect.height) < 0.5
+          ? prev
+          : { width: Math.max(1, rect.width), height: Math.max(1, rect.height) }
+      );
     };
 
     updateSize();
@@ -71,6 +89,20 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
     ro.observe(vp);
     return () => ro.disconnect();
   }, []);
+
+  // Synchronously push camera transform before paint so hardware-zoomed 8K canvas & CSS stage overlay stay frame-locked
+  useLayoutEffect(() => {
+    if (!onCameraChange) return;
+    onCameraChange({
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+      fitSide,
+      vpWidth: vpSize.width,
+      vpHeight: vpSize.height,
+      dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+    });
+  }, [onCameraChange, zoom, pan.x, pan.y, fitSide, vpSize.width, vpSize.height, hardwareCameraMode]);
 
   const zoomAtPoint = useCallback((nextZoomRaw: number, clientX: number, clientY: number) => {
     const vp = viewportRef.current;
@@ -295,18 +327,43 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
         </div>
       )}
 
-      {/* Deterministic Square Stage: locked display size across 32px–8K resolutions */}
+      {/* Stable Canvas Stage Container: NEVER unmounts when switching 16px–4K <-> genuine 8K */}
       <div
-        className="relative shrink-0 will-change-transform"
-        style={{
-          width: `${fitSide}px`,
-          height: `${fitSide}px`,
-          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-          transformOrigin: 'center center',
-        }}
+        className={
+          hardwareCameraMode
+            ? 'absolute inset-0 z-0 h-full w-full'
+            : 'relative z-0 shrink-0 will-change-transform'
+        }
+        style={
+          hardwareCameraMode
+            ? undefined
+            : {
+                width: `${fitSide}px`,
+                height: `${fitSide}px`,
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                transformOrigin: 'center center',
+              }
+        }
       >
         {children}
       </div>
+
+      {/* Stage-aligned Overlay (frame border, A/B snapshot, split-compare wipe handle) */}
+      {stageOverlaySlot && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center overflow-hidden">
+          <div
+            className="relative shrink-0 will-change-transform"
+            style={{
+              width: `${fitSide}px`,
+              height: `${fitSide}px`,
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transformOrigin: 'center center',
+            }}
+          >
+            {stageOverlaySlot}
+          </div>
+        </div>
+      )}
 
       {overlaySlot}
       {bottomSlot}

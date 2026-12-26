@@ -6,6 +6,32 @@ import type {
   TextureStyle,
   TileGridSize,
 } from './schema';
+import {
+  encodeStreamingRgbPng,
+  packSplitRgbaStripToSubFilteredRgb,
+} from '../utils/streamingPngEncoder';
+
+/**
+ * Detect memory-constrained / Apple mobile-class GPUs (iPadOS 13+ reports Macintosh UA with touch points).
+ */
+export function isConstrainedGpuDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod|Android|Mobile/i.test(ua) ||
+    (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1)
+  );
+}
+
+export interface ViewportCameraState {
+  zoom: number;
+  panX: number;
+  panY: number;
+  fitSide: number;
+  vpWidth: number;
+  vpHeight: number;
+  dpr: number;
+}
 
 export interface RenderProgress {
   label: string;
@@ -544,6 +570,7 @@ uniform vec4 uUvRect;
 uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform uint uSeed;
 uniform bool uTile;
+uniform float uTexRes;
 uniform float uSoilBri;
 uniform float uSoilWarmth;
 uniform float uSoilGrit;
@@ -556,25 +583,121 @@ uniform vec3 uSunDir;
 
 ${GLSL_NOISE_LIB}
 
+// Smooth anti-aliased jittered pebble layer (zero blocky square grids at any resolution up to 8K)
+vec2 evalPebbleLayer(vec2 uv, float freq, float densityThresh, float aa, bool periodic, uint seed, vec2 sunXY) {
+  vec2 scaled = uv * freq;
+  vec2 cell = floor(scaled);
+  vec2 local = scaled - cell;
+  vec2 wrapCell = cell;
+  if (periodic) {
+    wrapCell = mod(wrapCell, freq);
+    if (wrapCell.x < 0.0) wrapCell.x += freq;
+    if (wrapCell.y < 0.0) wrapCell.y += freq;
+  } else {
+    wrapCell = abs(wrapCell) + vec2(4096.0);
+  }
+  uint cx = uint(wrapCell.x);
+  uint cy = uint(wrapCell.y);
+  uint h0 = pcgHash(cx * 374761393u + cy * 668265263u + seed * 2246822519u);
+  float pick = hashToFloat(h0);
+  if (pick < densityThresh) return vec2(0.0);
+
+  uint h1 = pcgHash(h0 + 19u);
+  uint h2 = pcgHash(h0 + 47u);
+  uint h3 = pcgHash(h0 + 83u);
+  uint h4 = pcgHash(h0 + 131u);
+
+  vec2 center = vec2(0.28 + hashToFloat(h1) * 0.44, 0.28 + hashToFloat(h2) * 0.44);
+  float ang = hashToFloat(h3) * 6.2831853;
+  float ca = cos(ang);
+  float sa = sin(ang);
+  vec2 d = local - center;
+  vec2 rot = vec2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
+  float aspect = 1.0 + hashToFloat(h4) * 0.55;
+  float rad = 0.16 + ((pick - densityThresh) / max(0.001, 1.0 - densityThresh)) * 0.17;
+  float dist = length(vec2(rot.x, rot.y * aspect));
+
+  float mask = 1.0 - smoothstep(rad - aa, rad + aa, dist);
+  float rim = clamp(dot(normalize(d + vec2(0.0005)), sunXY), -1.0, 1.0);
+  return vec2(mask, rim);
+}
+
+// Smooth anti-aliased fallen thatch stem segment SDF (razor-crisp up to 8K)
+float evalThatchLayer(vec2 uv, float freq, float densityThresh, float aa, bool periodic, uint seed) {
+  vec2 scaled = uv * freq;
+  vec2 cell = floor(scaled);
+  vec2 local = scaled - cell;
+  vec2 wrapCell = cell;
+  if (periodic) {
+    wrapCell = mod(wrapCell, freq);
+    if (wrapCell.x < 0.0) wrapCell.x += freq;
+    if (wrapCell.y < 0.0) wrapCell.y += freq;
+  } else {
+    wrapCell = abs(wrapCell) + vec2(4096.0);
+  }
+  uint h0 = pcgHash(uint(wrapCell.x) * 668265263u + uint(wrapCell.y) * 374761393u + seed * 1597334677u);
+  if (hashToFloat(h0) < densityThresh) return 0.0;
+
+  uint h1 = pcgHash(h0 + 23u);
+  uint h2 = pcgHash(h0 + 59u);
+  uint h3 = pcgHash(h0 + 101u);
+  uint h4 = pcgHash(h0 + 157u);
+
+  vec2 c = vec2(0.22 + hashToFloat(h1) * 0.56, 0.22 + hashToFloat(h2) * 0.56);
+  float ang = hashToFloat(h3) * 6.2831853;
+  vec2 dir = vec2(cos(ang), sin(ang));
+  float halfLen = 0.20 + hashToFloat(h4) * 0.24;
+  vec2 rel = local - c;
+  float proj = clamp(dot(rel, dir), -halfLen, halfLen);
+  float perpDist = length(rel - dir * proj);
+  float taper = 1.0 - 0.42 * abs(proj / max(0.001, halfLen));
+  float halfW = 0.036 * taper;
+  return 1.0 - smoothstep(max(0.001, halfW - aa), halfW + aa, perpDist);
+}
+
 void main() {
   vec2 uv = uUvRect.xy + vUv * uUvRect.zw;
+  // Safe wrapped/clamped UV for padded 8K sub-chunks (prevents negative uint cast UB in gutter)
+  vec2 uvSafe = uTile ? fract(uv) : clamp(uv, 0.0, 1.0);
+  float res = max(256.0, uTexRes);
+  float hiDetail = smoothstep(512.0, 2048.0, res);
+  float ultraDetail = smoothstep(1536.0, 6144.0, res);
 
-  float gritGrid = uStyle == 1 ? 160.0 : (uStyle == 2 ? 128.0 : 1440.0);
-  vec2 gCoord = floor(uv * gritGrid);
-  if (uTile) gCoord = mod(gCoord, gritGrid);
-  float grain = randFrom(uint(gCoord.x), uint(gCoord.y), uSeed + 101u);
+  // Continuous multi-octave organic soil loam (follows full texture resolution up to 8K)
+  float baseLoam = fbm2(uvSafe + vec2(0.11, 0.27), 32.0, 3, uTile, uSeed + 101u);
+  float medCrumb = fbm2(uvSafe + vec2(0.43, 0.19), 128.0, 3, uTile, uSeed + 233u);
+  float fineLoam = fbm2(uvSafe + vec2(0.29, 0.71), 384.0, 2, uTile, uSeed + 359u);
+  float microSilt = hiDetail > 0.001
+    ? fbm2(uvSafe + vec2(0.67, 0.37), 1024.0, 2, uTile, uSeed + 487u)
+    : 0.5;
+  float ultraSilt = ultraDetail > 0.001
+    ? (periodicGradNoise(uv * 2880.0, uTile ? 2880 : 0, uSeed + 613u) * 0.5 + 0.5)
+    : 0.5;
 
-  float pebbleGrid = uStyle == 1 ? 72.0 : (uStyle == 2 ? 64.0 : 480.0);
-  vec2 pCoord = floor(uv * pebbleGrid);
-  if (uTile) pCoord = mod(pCoord, pebbleGrid);
-  float pebble = randFrom(uint(pCoord.x), uint(pCoord.y), uSeed + 233u);
+  // Native-resolution single-texel mineral micro-speckle (scales with exact texture resolution!)
+  float microGrid = min(res, 8192.0);
+  vec2 mCoord = floor(uvSafe * microGrid);
+  if (uTile) mCoord = mod(mCoord, microGrid);
+  float nativeSpeck = randFrom(uint(mCoord.x), uint(mCoord.y), uSeed + 739u);
 
-  // Painterly & Stylized smooth harsh sand speckles into organic wash patches
+  float grain = baseLoam * 0.36 + medCrumb * 0.30 + fineLoam * 0.20;
+  grain = mix(grain, grain * 0.78 + microSilt * 0.22, hiDetail * 0.85);
+  grain = mix(grain, grain * 0.84 + ultraSilt * 0.16, ultraDetail * 0.85);
+  grain = mix(grain, nativeSpeck, (0.08 + 0.09 * hiDetail) * (0.35 + 0.65 * uSoilGrit));
+
+  float pebbleField = medCrumb * 0.55 + fineLoam * 0.45;
+
+  // Painterly & Stylized keep organic wash patches while gaining subtle high-res canvas/brush tooth
   if (uStyle == 1 || uStyle == 2) {
     float washFreq = uStyle == 2 ? 8.0 : 10.0;
-    float wash = fbm2(uv + vec2(0.11, 0.27), washFreq, 3, uTile, uSeed + 149u);
-    grain = mix(grain, wash, uStyle == 2 ? 0.84 : 0.72);
-    pebble = mix(pebble, fbm2(uv + vec2(0.41, 0.19), 16.0, 2, uTile, uSeed + 263u), 0.78);
+    float wash = fbm2(uvSafe + vec2(0.11, 0.27), washFreq, 3, uTile, uSeed + 149u);
+    float tooth = mix(medCrumb, microSilt, hiDetail * 0.6);
+    grain = mix(wash, tooth, uStyle == 2 ? 0.18 : 0.30);
+    pebbleField = mix(
+      fbm2(uvSafe + vec2(0.41, 0.19), 16.0, 2, uTile, uSeed + 263u),
+      tooth,
+      0.24
+    );
   }
 
   float g2 = grain * grain;
@@ -583,8 +706,11 @@ void main() {
     if (uStyle == 1 || uStyle == 2) {
       gritPulse = 0.84 + grain * 0.34;
     } else {
-      if (grain > 0.962 || pebble > 0.985) gritPulse = 1.52;
-      else if (grain < 0.06) gritPulse = 0.54;
+      float coarseContrast = (medCrumb - 0.5) * 0.42 + (fineLoam - 0.5) * 0.34;
+      float fineContrast = (microSilt - 0.5) * 0.28 * hiDetail + (ultraSilt - 0.5) * 0.22 * ultraDetail;
+      gritPulse = clamp(1.0 + coarseContrast + fineContrast, 0.54, 1.52);
+      if (nativeSpeck > 0.968 && pebbleField > 0.62) gritPulse = max(gritPulse, 1.38);
+      else if (nativeSpeck < 0.045 && fineLoam < 0.38) gritPulse = min(gritPulse, 0.66);
     }
   }
 
@@ -600,11 +726,15 @@ void main() {
   col.g += uSoilWarmth *  5.0 * soilBri;
   col.b -= uSoilWarmth *  8.0 * soilBri;
 
-  vec4 tData = texture(uTerrain, uv);
+  vec4 tData = texture(uTerrain, uvSafe);
   float h = tData.r;
   float nx = tData.g * 2.0 - 1.0;
   float ny = tData.b * 2.0 - 1.0;
-  float bareNoise = tData.a;
+  // Enrich 512/1024px terrain bare-soil mask with high-res soil crumble edges
+  float bareNoise = tData.a
+    + (medCrumb - 0.5) * 0.055
+    + (fineLoam - 0.5) * 0.035 * (0.5 + 0.5 * hiDetail)
+    + (microSilt - 0.5) * 0.022 * hiDetail;
 
   // Bare exposed soil patches
   if (uBareAmt > 0.001) {
@@ -625,7 +755,7 @@ void main() {
     col *= 1.0 + (gritPulse - 1.0) * uSoilGrit;
   }
 
-  // Raw botanical ground: multi-scale pebble relief, damp moss/humus pockets, and micro fallen thatch fibers
+  // Raw botanical ground: multi-scale SDF pebble relief, damp moss/humus pockets, and crisp SDF thatch stems
   if (uStyle == 0) {
     float humus = fbm2(uv + vec2(0.17, 0.83), 24.0, 3, uTile, uSeed + 1777u);
     col *= 0.84 + humus * 0.34;
@@ -636,43 +766,57 @@ void main() {
     }
 
     if (uMaxThatch > 0.01) {
-      vec2 tCellA = floor(uv * vec2(180.0, 540.0));
-      vec2 tCellB = floor(vec2((uv.x + uv.y) * 180.0, (uv.x - uv.y) * 480.0));
-      if (uTile) {
-        tCellA = mod(tCellA, vec2(180.0, 540.0));
-        tCellB = mod(tCellB, vec2(180.0, 540.0));
-      } else {
-        tCellB = abs(tCellB);
+      float aaA = clamp(128.0 / res, 0.008, 0.12);
+      float strawA = evalThatchLayer(uv, 128.0, 0.72, aaA, uTile, uSeed + 2111u);
+      float strawB = evalThatchLayer(uv + vec2(0.37, 0.61), 210.0, 0.76, clamp(210.0 / res, 0.008, 0.14), uTile, uSeed + 2237u);
+      float strawC = hiDetail > 0.01
+        ? evalThatchLayer(uv + vec2(0.71, 0.23), 420.0, 0.80, clamp(420.0 / res, 0.01, 0.16), uTile, uSeed + 2341u) * hiDetail
+        : 0.0;
+      float strawMask = clamp(max(max(strawA, strawB * 0.9), strawC * 0.78), 0.0, 1.0) * uMaxThatch;
+      if (strawMask > 0.005) {
+        vec3 thatchCol = vec3(92.0 + grain * 26.0, 76.0 + grain * 20.0, 38.0 + grain * 10.0) * soilBri;
+        col = mix(col, thatchCol, strawMask * 0.72);
       }
-      float fiberA = randFrom(uint(tCellA.x), uint(tCellA.y), uSeed + 2111u);
-      float fiberB = randFrom(uint(tCellB.x), uint(tCellB.y), uSeed + 2237u);
-      float strawMask = max(
-        smoothstep(0.90, 0.99, fiberA),
-        smoothstep(0.91, 0.99, fiberB)
-      ) * uMaxThatch;
-      vec3 thatchCol = vec3(92.0 + grain * 26.0, 76.0 + grain * 20.0, 38.0 + grain * 10.0) * soilBri;
-      col = mix(col, thatchCol, strawMask * 0.72);
     }
 
     if (uSoilGrit > 0.05) {
-      vec2 stonePos = fract(uv * 320.0) - 0.5;
-      float stoneDist = length(stonePos);
-      vec2 sCell = floor(uv * 320.0);
-      if (uTile) sCell = mod(sCell, 320.0);
-      float stonePick = randFrom(uint(sCell.x), uint(sCell.y), uSeed + 2459u);
-      if (stonePick > 0.88 && stoneDist < 0.36) {
-        float rim = clamp(dot(normalize(stonePos + vec2(0.001)), uSunDir.xy), -1.0, 1.0);
-        float stoneShade = 1.0 + rim * 0.42 * uSoilGrit;
+      vec2 sunXY = uSunDir.xy;
+      // Coarse pebbles (crisp smooth SDF at all resolutions)
+      vec2 pCoarse = evalPebbleLayer(uv, 220.0, 0.84, clamp(220.0 / res, 0.006, 0.14), uTile, uSeed + 2459u, sunXY);
+      if (pCoarse.x > 0.005) {
+        float stoneShade = 1.0 + pCoarse.y * 0.44 * uSoilGrit;
         vec3 pebbleCol = vec3(74.0, 68.0, 56.0) * soilBri * stoneShade;
-        col = mix(col, pebbleCol, (1.0 - smoothstep(0.22, 0.36, stoneDist)) * uSoilGrit * 0.65);
+        col = mix(col, pebbleCol, pCoarse.x * uSoilGrit * 0.64);
+      }
+      // Fine gravel grains (resolves cleanly at 1K–8K)
+      float gravelVis = smoothstep(384.0, 1400.0, res);
+      if (gravelVis > 0.01) {
+        vec2 pFine = evalPebbleLayer(uv + vec2(0.21, 0.53), 620.0, 0.82, clamp(620.0 / res, 0.01, 0.16), uTile, uSeed + 2591u, sunXY);
+        if (pFine.x > 0.005) {
+          float fineShade = 1.0 + pFine.y * 0.38 * uSoilGrit;
+          vec3 fineCol = vec3(80.0, 72.0, 58.0) * soilBri * fineShade;
+          col = mix(col, fineCol, pFine.x * gravelVis * uSoilGrit * 0.52);
+        }
+      }
+      // Ultra-fine quartz / sand grains (resolves crisply at 4K–8K)
+      if (ultraDetail > 0.01) {
+        vec2 pSand = evalPebbleLayer(uv + vec2(0.63, 0.17), 1600.0, 0.80, clamp(1600.0 / res, 0.015, 0.2), uTile, uSeed + 2713u, sunXY);
+        if (pSand.x > 0.005) {
+          float sandShade = 1.0 + pSand.y * 0.34 * uSoilGrit;
+          vec3 sandCol = vec3(86.0, 77.0, 63.0) * soilBri * sandShade;
+          col = mix(col, sandCol, pSand.x * ultraDetail * uSoilGrit * 0.44);
+        }
       }
     }
   }
 
-  // Terrain hill-shading & crevice dampness
+  // Terrain hill-shading, micro-bump soil relief & crevice dampness
   float nz = sqrt(max(0.01, 1.0 - nx * nx - ny * ny));
   float ndotl = nx * uSunDir.x + ny * uSunDir.y + nz * uSunDir.z;
-  float slopeShade = 1.0 + (ndotl - uSunDir.z) * (1.45 * uTerrainShadow + 0.35 * uReliefAmt);
+  float microRelief = uStyle == 0
+    ? ((fineLoam - 0.5) * 0.14 + (microSilt - 0.5) * 0.12 * hiDetail + (ultraSilt - 0.5) * 0.08 * ultraDetail) * (0.4 + uSoilGrit * 0.9)
+    : 0.0;
+  float slopeShade = 1.0 + (ndotl - uSunDir.z) * (1.45 * uTerrainShadow + 0.35 * uReliefAmt) + microRelief;
   float creviceAO = 1.0 - (1.0 - h) * (0.48 * uTerrainShadow * uReliefAmt + 0.38 * uSoilMoisture);
   float terrainMul = clamp(slopeShade * creviceAO, 0.24, 1.65);
 
@@ -2499,6 +2643,7 @@ uniform sampler2D uWeatherNoise;
 
 uniform int uStyle; // 0 = Raw, 1 = Painterly, 2 = Stylized
 uniform vec4 uUvRect;
+uniform vec4 uSubRegion; // Inner valid sub-rect inside padded chunk FBOs ([0,0,1,1] for full tile)
 uniform float uWorkRes;
 uniform float uReliefAmt;
 uniform bool uTile;
@@ -3015,7 +3160,11 @@ vec3 applyWeatherToColor(vec3 col, vec2 sUv, bool isLowLod) {
 
     vec3 underCol = col;
     if (!isLowLod && liquidFrac > 0.02 && length(wf.rippleGrad) > 0.002) {
-      vec2 refractedUv = wrapWeatherUv(sUv + wf.rippleGrad * (0.0022 + wf.waterDepth * 0.0045));
+      float refUvScale = 1.0 / max(0.1, uUvRect.z);
+      vec2 refOff = wf.rippleGrad * (0.0022 + wf.waterDepth * 0.0045) * refUvScale;
+      vec2 refractedUv = (uTile && uUvRect.z > 0.999)
+        ? fract(sUv + refOff)
+        : clamp(sUv + refOff, 0.0, 1.0);
       vec3 gndRef = texture(uGround, refractedUv).rgb;
       vec4 grRef = texture(uGrass, refractedUv);
       vec3 rawRef = mix(gndRef, grRef.rgb / max(0.01, grRef.a), clamp(grRef.a, 0.0, 1.0));
@@ -3142,7 +3291,7 @@ ${GLSL_COMPOSITE_SEAM_HELPER}
 
 void main() {
   float g = float(max(1, uTileGrid));
-  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : (uSubRegion.xy + vUv * uSubRegion.zw);
   bool hasHue = abs(uHueShift) >= 0.01;
   mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
 
@@ -3181,20 +3330,20 @@ ${GLSL_COMPOSITE_SEAM_HELPER}
 
 vec3 sampleStyUv(vec2 uv, vec2 offset, mat3 hueMat, bool hasHue) {
   vec2 p = uv + offset;
-  p = uTile ? fract(p) : clamp(p, 0.0, 1.0);
+  p = (uTile && uUvRect.z > 0.999) ? fract(p) : clamp(p, 0.0, 1.0);
   return composeBasePixel(p, hueMat, hasHue);
 }
 
 void main() {
   float g = float(max(1, uTileGrid));
-  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : (uSubRegion.xy + vUv * uSubRegion.zw);
   bool hasHue = abs(uHueShift) >= 0.01;
   mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
 
   vec3 raw = composeBasePixel(uv, hueMat, hasHue);
 
-  // UV-space filter step calibrated identically from 16px (supersampled) all the way to 8K quadrants
-  float uvScale = 1.0 / max(0.25, uUvRect.z);
+  // UV-space filter step calibrated identically from 16px (supersampled) all the way to 8K chunks
+  float uvScale = 1.0 / max(0.1, uUvRect.z);
   float baseStep = (1.0 / 360.0) * uvScale;
 
   // 1. Edge-preserving 4-quadrant Kuwahara clump simplification (clean graphic anime tufts!)
@@ -3372,19 +3521,19 @@ ${GLSL_COMPOSITE_SEAM_HELPER}
 
 vec3 sampleOilUv(vec2 uv, vec2 offset, mat3 hueMat, bool hasHue) {
   vec2 p = uv + offset;
-  p = uTile ? fract(p) : clamp(p, 0.0, 1.0);
+  p = (uTile && uUvRect.z > 0.999) ? fract(p) : clamp(p, 0.0, 1.0);
   return composeBasePixel(p, hueMat, hasHue);
 }
 
 void main() {
   float g = float(max(1, uTileGrid));
-  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : (uSubRegion.xy + vUv * uSubRegion.zw);
   bool hasHue = abs(uHueShift) >= 0.01;
   mat3 hueMat = hasHue ? buildHueMat(uHueShift) : mat3(1.0);
 
   vec3 raw = composeBasePixel(uv, hueMat, hasHue);
-  // UV-space brushstroke unit calibrated identically across 16px..8K (including 8K quadrants!)
-  float uvScale = 1.0 / max(0.25, uUvRect.z);
+  // UV-space brushstroke unit calibrated identically across 16px..8K (including 8K chunks!)
+  float uvScale = 1.0 / max(0.1, uUvRect.z);
   float sizeScale = clamp(0.72 + uOilBrushScale * 0.42, 0.75, 2.45);
   float baseUnit = (1.0 / 380.0) * uvScale * sizeScale;
 
@@ -3734,7 +3883,7 @@ vec3 evalAoMap(vec2 sUv, vec2 wrappedWorld, DrySurface ds, WeatherField wf, vec4
 
 void main() {
   float g = float(max(1, uTileGrid));
-  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : vUv;
+  vec2 uv = uTileGrid > 1 ? fract(vUv * g) : (uSubRegion.xy + vUv * uSubRegion.zw);
   vec2 wrappedWorld = wrapWeatherUv(uUvRect.xy + uv * uUvRect.zw);
   DrySurface ds = evalDrySurface(uv, wrappedWorld);
   WeatherField wf = evalWeatherFull(wrappedWorld, ds);
@@ -3742,7 +3891,7 @@ void main() {
   // Sample 4 cardinal neighbor heights in a compact loop ONLY when Normal or AO channel is active
   vec4 cardH = vec4(0.0);
   if (uMapChannel == 1 || uMapChannel == 4) {
-    float uvScale = 1.0 / max(0.25, uUvRect.z);
+    float uvScale = 1.0 / max(0.1, uUvRect.z);
     float baseRes = clamp(uWorkRes, 512.0, 2048.0);
     float stepUv = uMapChannel == 1
       ? (1.0 / baseRes) * uvScale * (uStyle == 1 ? 1.85 : (uStyle == 2 ? 1.55 : 1.15))
@@ -3753,8 +3902,10 @@ void main() {
     offsets[2] = vec2( 0.0,  stepUv);
     offsets[3] = vec2( 0.0, -stepUv);
     float hs[4];
+    bool isFullTile = uUvRect.z > 0.999;
     for (int i = 0; i < 4; i++) {
-      hs[i] = evalSurfaceHeightBase(wrapWeatherUv(uv + offsets[i]));
+      vec2 nUv = (uTile && isFullTile) ? fract(uv + offsets[i]) : clamp(uv + offsets[i], 0.0, 1.0);
+      hs[i] = evalSurfaceHeightBase(nUv);
     }
     cardH = vec4(hs[0], hs[1], hs[2], hs[3]);
   }
@@ -3799,23 +3950,35 @@ void main() {
   float g = float(max(1, uTileGrid));
   vec2 tileUv = uTileGrid > 1 ? fract(vUv * g) : clamp(vUv, 0.0, 1.0);
 
-  // Snap to exact output pixel grid cell centers so 2x2..4x4 tiled previews at 16px..256px stay razor-crisp
+  // Snap to exact output pixel grid cell centers so 2x2..4x4 tiled previews at 16px..384px stay razor-crisp
   float outR = max(16.0, uOutRes);
   vec2 cellCenter = (floor(tileUv * outR) + 0.5) / outR;
   float ratio = max(1.0, uSrcRes / outR);
-  float mipLod = max(0.0, log2(ratio) - 1.0);
-  float qOff = 0.25 / outR;
+  float logR = log2(ratio);
+  float mipLod = max(0.0, logR - 1.0);
+  float qOff = (ratio < 1.65 ? 0.16 : 0.25) / outR;
 
   vec3 s0 = textureLod(uSrcTex, cellCenter + vec2(-qOff, -qOff), mipLod).rgb;
   vec3 s1 = textureLod(uSrcTex, cellCenter + vec2( qOff, -qOff), mipLod).rgb;
   vec3 s2 = textureLod(uSrcTex, cellCenter + vec2(-qOff,  qOff), mipLod).rgb;
   vec3 s3 = textureLod(uSrcTex, cellCenter + vec2( qOff,  qOff), mipLod).rgb;
-  vec3 col = (s0 + s1 + s2 + s3) * 0.25;
+  vec3 boxAvg = (s0 + s1 + s2 + s3) * 0.25;
+  vec3 col = boxAvg;
 
   if (uIsNormalMap) {
-    vec3 n = col * 2.0 - 1.0;
+    vec3 n = boxAvg * 2.0 - 1.0;
     float len = max(0.0001, length(n));
     col = (n / len) * 0.5 + 0.5;
+  } else {
+    // Blend with a crisp center tap and restore local micro-contrast lost to box-filter variance
+    // shrinkage so 16px..384px match the exact highlight punch and dark crevices of 512px..8K.
+    vec3 sC = textureLod(uSrcTex, cellCenter, max(0.0, logR - 1.35)).rgb;
+    float centerMix = clamp(1.0 - (ratio - 1.0) * 0.82, 0.22, 0.72);
+    col = mix(boxAvg, sC, centerMix);
+
+    vec3 coarse = textureLod(uSrcTex, cellCenter, mipLod + 1.45).rgb;
+    float restoreAmt = clamp(0.28 + 0.15 * logR, 0.0, 0.72);
+    col = col + (col - coarse) * restoreAmt;
   }
 
   if (uTileGrid > 1 && uShowSeams) {
@@ -3874,6 +4037,236 @@ void main() {
   }
 
   outColor = vec4(col, 1.0);
+}
+`;
+
+// Exact 4×4 box-average downsample from an 8K quadrant chunk into the 2048×2048 mipmapped overview texture
+const ATLAS_OVERVIEW_BLIT_FS = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 outColor;
+
+uniform sampler2D uQuadTex;
+uniform vec4 uSrcRect;    // [xMin, yMin, xSpan, ySpan] inside the 4096×4096 quadrant
+uniform float uQuadRes;   // 4096.0 (or 2048.0 for constrained split quads)
+
+void main() {
+  // Using 4 bilinear taps placed at ±1 texel from center covers the exact 4×4 texel block (100% coverage)
+  vec2 baseUv = uSrcRect.xy + vUv * uSrcRect.zw;
+  float stepUv = 1.0 / max(1.0, uQuadRes);
+  vec3 c0 = texture(uQuadTex, baseUv + vec2(-stepUv, -stepUv)).rgb;
+  vec3 c1 = texture(uQuadTex, baseUv + vec2( stepUv, -stepUv)).rgb;
+  vec3 c2 = texture(uQuadTex, baseUv + vec2(-stepUv,  stepUv)).rgb;
+  vec3 c3 = texture(uQuadTex, baseUv + vec2( stepUv,  stepUv)).rgb;
+  outColor = vec4((c0 + c1 + c2 + c3) * 0.25, 1.0);
+}
+`;
+
+// =========================================================================
+// PASS 6C: HARDWARE-ZOOMED GENUINE 8K ATLAS PRESENTER (<0.2ms, 0×8K Canvas!)
+// Samples 4 × 4096×4096 GPU quadrant textures (true 8192×8192) when zoomed in,
+// and a lightweight 2048×2048 mipmapped overview texture when zoomed out so
+// full-view 8K is razor-sharp with 100%-coverage anti-aliasing (21 MB VRAM!).
+// Also supports uSingleMode=1 for 60fps interactive 1280px scrubbing and optional split wipe.
+// =========================================================================
+const TILED_8K_PRESENT_FS = /* glsl */ `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 outColor;
+
+uniform sampler2D uQuad0; // BL [0..0.5, 0..0.5] (or full texture when uSingleMode == 1)
+uniform sampler2D uQuad1; // BR [0.5..1, 0..0.5]
+uniform sampler2D uQuad2; // TL [0..0.5, 0.5..1]
+uniform sampler2D uQuad3; // TR [0.5..1, 0.5..1]
+
+uniform sampler2D uSplit0;
+uniform sampler2D uSplit1;
+uniform sampler2D uSplit2;
+uniform sampler2D uSplit3;
+
+uniform sampler2D uOverviewTex;
+uniform sampler2D uSplitOverviewTex;
+
+uniform vec4 uViewUvRect;   // [uMin, vMin, uSpan, vSpan] mapping viewport vUv -> stage [0..1]^2
+uniform vec2 uViewportPx;   // canvas drawingBufferWidth, drawingBufferHeight
+uniform float uAtlasRes;    // 8192.0 in tiled 8K mode, or workRes in single scrub mode
+uniform float uQuadRes;     // 4096.0 in tiled 8K mode
+uniform float uSplitQuadRes;
+uniform float uOverviewRes; // 2048.0
+uniform int uSingleMode;    // 1 = sample uQuad0/uSplit0 directly, 0 = 2x2 quadrant atlas
+uniform int uHasOverview;
+uniform int uHasSplitOverview;
+uniform int uForceOverview;
+uniform int uTileGrid;      // 1..4
+uniform bool uShowSeams;
+uniform int uHasSplit;
+uniform float uSplitPos;
+
+vec3 samplePrimaryTap(vec2 uv, bool snapNearest) {
+  vec2 p = fract(uv);
+  if (uSingleMode == 1) {
+    vec2 su = clamp(p, 0.0, 1.0);
+    if (snapNearest) su = (floor(su * uQuadRes) + 0.5) / uQuadRes;
+    return texture(uQuad0, su).rgb;
+  }
+  bool rightHalf = p.x >= 0.5;
+  bool topHalf = p.y >= 0.5;
+  vec2 localUv = vec2(
+    rightHalf ? (p.x - 0.5) * 2.0 : p.x * 2.0,
+    topHalf ? (p.y - 0.5) * 2.0 : p.y * 2.0
+  );
+  if (snapNearest) {
+    localUv = (floor(localUv * uQuadRes) + 0.5) / uQuadRes;
+  } else {
+    float halfTex = 0.5 / max(1.0, uQuadRes);
+    localUv = clamp(localUv, vec2(halfTex), vec2(1.0 - halfTex));
+  }
+  if (!topHalf && !rightHalf) return texture(uQuad0, localUv).rgb;
+  if (!topHalf &&  rightHalf) return texture(uQuad1, localUv).rgb;
+  if ( topHalf && !rightHalf) return texture(uQuad2, localUv).rgb;
+  return texture(uQuad3, localUv).rgb;
+}
+
+vec3 sampleSplitTap(vec2 uv, bool snapNearest) {
+  vec2 p = fract(uv);
+  if (uSingleMode == 1) {
+    vec2 su = clamp(p, 0.0, 1.0);
+    if (snapNearest) su = (floor(su * uSplitQuadRes) + 0.5) / uSplitQuadRes;
+    return texture(uSplit0, su).rgb;
+  }
+  bool rightHalf = p.x >= 0.5;
+  bool topHalf = p.y >= 0.5;
+  vec2 localUv = vec2(
+    rightHalf ? (p.x - 0.5) * 2.0 : p.x * 2.0,
+    topHalf ? (p.y - 0.5) * 2.0 : p.y * 2.0
+  );
+  if (snapNearest) {
+    localUv = (floor(localUv * uSplitQuadRes) + 0.5) / uSplitQuadRes;
+  } else {
+    float halfTex = 0.5 / max(1.0, uSplitQuadRes);
+    localUv = clamp(localUv, vec2(halfTex), vec2(1.0 - halfTex));
+  }
+  if (!topHalf && !rightHalf) return texture(uSplit0, localUv).rgb;
+  if (!topHalf &&  rightHalf) return texture(uSplit1, localUv).rgb;
+  if ( topHalf && !rightHalf) return texture(uSplit2, localUv).rgb;
+  return texture(uSplit3, localUv).rgb;
+}
+
+vec3 sampleOverviewMip(vec2 tileUv, float uvPerPx, bool useSplit) {
+  float ovTexelsPerPx = uvPerPx * max(1.0, uOverviewRes);
+  float lod = max(0.0, log2(max(1.0, ovTexelsPerPx)) - 0.55);
+  float off = uvPerPx * 0.22;
+  vec2 o0 = vec2( 0.375,  0.125) * (off * 2.0);
+  vec2 o1 = vec2(-0.125,  0.375) * (off * 2.0);
+  vec2 o2 = vec2(-0.375, -0.125) * (off * 2.0);
+  vec2 o3 = vec2( 0.125, -0.375) * (off * 2.0);
+  if (useSplit) {
+    return (
+      textureLod(uSplitOverviewTex, tileUv + o0, lod).rgb +
+      textureLod(uSplitOverviewTex, tileUv + o1, lod).rgb +
+      textureLod(uSplitOverviewTex, tileUv + o2, lod).rgb +
+      textureLod(uSplitOverviewTex, tileUv + o3, lod).rgb
+    ) * 0.25;
+  }
+  return (
+    textureLod(uOverviewTex, tileUv + o0, lod).rgb +
+    textureLod(uOverviewTex, tileUv + o1, lod).rgb +
+    textureLod(uOverviewTex, tileUv + o2, lod).rgb +
+    textureLod(uOverviewTex, tileUv + o3, lod).rgb
+  ) * 0.25;
+}
+
+vec3 sampleFiltered(vec2 tileUv, float uvPerPx, bool useSplit) {
+  float texelsPerPx = uvPerPx * uAtlasRes;
+
+  // While a zoomed-in 8K animation frame is finishing its 4×4096 quad upload, briefly sample
+  // the already-uploaded 2048×2048 overview of the SAME frame so there is zero frame mismatch.
+  if (uSingleMode == 0 && uForceOverview == 1) {
+    if (!useSplit && uHasOverview == 1) {
+      return sampleOverviewMip(tileUv, uvPerPx, false);
+    }
+    if (useSplit && uHasSplitOverview == 1) {
+      return sampleOverviewMip(tileUv, uvPerPx, true);
+    }
+  }
+
+  // At 1:1 or zoomed-in magnification (>~88% native 8K pixels), snap to crisp exact native 8K pixels!
+  if (texelsPerPx <= 1.15) {
+    bool snap = texelsPerPx <= 1.02;
+    return useSplit ? sampleSplitTap(tileUv, snap) : samplePrimaryTap(tileUv, snap);
+  }
+
+  // Zoomed-out full/wide view: sample from the 2048×2048 exact-box-averaged mipmapped overview
+  // so 100% of 8K grass blades contribute with razor-sharp contrast and zero blur/aliasing!
+  if (uSingleMode == 0 && texelsPerPx >= 3.25) {
+    if (!useSplit && uHasOverview == 1) {
+      return sampleOverviewMip(tileUv, uvPerPx, false);
+    }
+    if (useSplit && uHasSplitOverview == 1) {
+      return sampleOverviewMip(tileUv, uvPerPx, true);
+    }
+  }
+
+  // Medium zoom (1.15..3.25 texels/px): tight 4-tap supersample directly on the true 4×4096 quadrants
+  vec2 o0 = vec2( 0.22,  0.08) * uvPerPx;
+  vec2 o1 = vec2(-0.08,  0.22) * uvPerPx;
+  vec2 o2 = vec2(-0.22, -0.08) * uvPerPx;
+  vec2 o3 = vec2( 0.08, -0.22) * uvPerPx;
+  if (useSplit) {
+    return (
+      sampleSplitTap(tileUv + o0, false) +
+      sampleSplitTap(tileUv + o1, false) +
+      sampleSplitTap(tileUv + o2, false) +
+      sampleSplitTap(tileUv + o3, false)
+    ) * 0.25;
+  }
+  return (
+    samplePrimaryTap(tileUv + o0, false) +
+    samplePrimaryTap(tileUv + o1, false) +
+    samplePrimaryTap(tileUv + o2, false) +
+    samplePrimaryTap(tileUv + o3, false)
+  ) * 0.25;
+}
+
+void main() {
+  vec2 stageUv = uViewUvRect.xy + vUv * uViewUvRect.zw;
+
+  // Outside the texture stage: render exact viewport radial studio backdrop
+  if (stageUv.x < 0.0 || stageUv.x > 1.0 || stageUv.y < 0.0 || stageUv.y > 1.0) {
+    vec2 centered = (vUv - vec2(0.5)) * vec2(uViewportPx.x / max(1.0, uViewportPx.y), 1.0);
+    float d = clamp(length(centered) * 1.15, 0.0, 1.0);
+    vec3 bg = mix(vec3(0.0667, 0.0941, 0.0784), vec3(0.0314, 0.0431, 0.0392), d);
+    outColor = vec4(bg, 1.0);
+    return;
+  }
+
+  float g = float(max(1, uTileGrid));
+  vec2 tileUv = uTileGrid > 1 ? fract(stageUv * g) : clamp(stageUv, 0.0, 1.0);
+  float stagePx = uViewportPx.x / max(0.0001, uViewUvRect.z);
+  float uvPerPx = g / max(1.0, stagePx);
+
+  bool useSplit = uHasSplit == 1 && stageUv.x >= uSplitPos;
+  vec3 col = sampleFiltered(tileUv, uvPerPx, useSplit);
+
+  if (uTileGrid > 1 && uShowSeams) {
+    vec2 px = stageUv * stagePx;
+    float cellPx = stagePx / g;
+    float lineW = max(1.1, stagePx / 720.0);
+    float dashPeriod = max(10.0, stagePx / 90.0);
+    float modX = mod(px.x + lineW, cellPx) - lineW;
+    float modY = mod(px.y + lineW, cellPx) - lineW;
+    bool innerX = px.x > cellPx * 0.5 && px.x < stagePx - cellPx * 0.5;
+    bool innerY = px.y > cellPx * 0.5 && px.y < stagePx - cellPx * 0.5;
+    bool onV = innerX && abs(modX) < lineW && mod(px.y, dashPeriod) < dashPeriod * 0.5;
+    bool onH = innerY && abs(modY) < lineW && mod(px.x, dashPeriod) < dashPeriod * 0.5;
+    if (onV || onH) {
+      col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
+    }
+  }
+
+  outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -4019,6 +4412,8 @@ export class WebGLGrassEngine {
   private compositePbrProg: WebGLProgram | null = null;
   private downsampleBlitProg: WebGLProgram | null = null;
   private playbackProg: WebGLProgram | null = null;
+  private tiledPresentProg: WebGLProgram | null = null;
+  private atlasOverviewBlitProg: WebGLProgram | null = null;
 
   private terrainRT: RenderTarget | null = null;
   private weatherNoiseRT: RenderTarget | null = null;
@@ -4045,10 +4440,72 @@ export class WebGLGrassEngine {
   private packedCloverCachedMargins: [number, number, number, number] = [0, 0, 0, 0];
   private packedCloverData: PackedCloverData | null = null;
 
-  // Off-screen GPU frame cache for zero-stutter baked animation playback
+  // Off-screen exact-resolution animation cache (3 tiers, never downgrades resolution):
+  // - 'gpu': direct RGBA8 GPU textures when all frames fit safely inside VRAM budget (<0.1ms/frame)
+  // - 'stream': single reusable full-res GPU texture + compressed full-res frame Blobs (<= 4096px)
+  // - 'tiled8k': true genuine 8K (8192×8192) per-frame 4×4096 quads + 2048 mipmapped overview Blobs
   private bakeFbo: WebGLFramebuffer | null = null;
   private bakedFrames: WebGLTexture[] = [];
   private bakedResolution = 0;
+  private bakedMode: 'none' | 'gpu' | 'stream' | 'tiled8k' = 'none';
+  private bakedSessionId = 0;
+
+  private bakedStreamBlobs: Blob[] = [];
+  private bakedStreamTex: WebGLTexture | null = null;
+  private bakedStreamCurrentIdx = -1;
+  private bakedStreamPendingIdx = -1;
+  private bakedStreamDecoding = false;
+  private bakedStreamLastView: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'> = {
+    tileGrid: 1,
+    showSeams: false,
+  };
+
+  private bakedTiled8kFrames: {
+    quads: [Blob, Blob, Blob, Blob];
+    overview: Blob;
+    splitQuads?: [Blob, Blob, Blob, Blob];
+    splitOverview?: Blob;
+  }[] = [];
+  private bakedTiled8kOverviewIdx = -1;
+  private bakedTiled8kQuadsIdx = -1;
+  private bakedTiled8kPendingOverviewIdx = -1;
+  private bakedTiled8kPendingQuadsIdx = -1;
+  private bakedTiled8kDecodingOverview = false;
+  private bakedTiled8kDecodingQuads = false;
+
+  // Genuine 8K (8192×8192) 4×4096 GPU quadrant atlas & hardware-zoomed live viewport state
+  private readonly constrainedGpu = isConstrainedGpuDevice();
+  private tiledAtlasFbo: WebGLFramebuffer | null = null;
+  private tiledAtlasQuads: [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
+  private tiledAtlasQuadRes = 0;
+  private tiledSplitQuads: [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture] | null = null;
+  private tiledSplitQuadRes = 0;
+  private tiledOverviewTex: WebGLTexture | null = null;
+  private tiledOverviewRes = 0;
+  private tiledOverviewReady = false;
+  private tiledSplitOverviewTex: WebGLTexture | null = null;
+  private tiledSplitOverviewRes = 0;
+  private tiledSplitOverviewReady = false;
+  private tiledAtlasActive = false;
+  private tiledAtlasReady = false;
+  private tiledAtlasComplete = false;
+  private tiledAtlasSize = 0;
+  private tiledAtlasChannel: PbrMapChannel = 'albedo';
+  private tiledAtlasSplitChannel: PbrMapChannel | null = null;
+  private tiledAtlasSeed = -1;
+  private tiledAtlasTile = false;
+  private tiledAtlasStyle: TextureStyle = 'raw';
+  private tiledSinglePreviewRT: RenderTarget | null = null;
+  private tiledSingleSplitRT: RenderTarget | null = null;
+  private tiledShowingSinglePreview = false;
+  private viewportCamera: ViewportCameraState | null = null;
+  private lastTiledView: RenderViewOptions = {
+    tileGrid: 1,
+    showSeams: false,
+    mapChannel: 'albedo',
+    splitChannel: null,
+    splitPos: 0.5,
+  };
 
   private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
 
@@ -4113,15 +4570,16 @@ export class WebGLGrassEngine {
       throw new Error('WebGL2 is not supported on this device or browser.');
     }
     this.gl = gl;
-    // Allow true native 8K (8192×8192) live FBOs whenever the GPU hardware supports it;
-    // older 4K-capped GPUs automatically fall back to seamless 2×2 quadrant stitching on export.
+    // Cap single-pass FBOs & direct WebGL canvas backbuffers to 4096px max so no device
+    // (especially iPadOS/iOS unified memory) ever allocates 3×8K FBOs + 8K double-buffered canvas (~1.5 GB).
+    // 8K (8192×8192) always renders via the seamless 4×4 chunked pipeline into a genuine 4×4096 GPU atlas!
     const hwMaxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     const hwMaxRb = (gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number) || hwMaxTex;
     const hwMaxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | number[] | null;
     const hwMaxVpDim = hwMaxVp
       ? Math.min(hwMaxVp[0] || hwMaxTex, hwMaxVp[1] || hwMaxTex)
       : hwMaxTex;
-    this.maxTextureSize = Math.min(8192, hwMaxTex, hwMaxRb, hwMaxVpDim);
+    this.maxTextureSize = Math.min(4096, hwMaxTex, hwMaxRb, hwMaxVpDim);
     this.emptyVao = gl.createVertexArray();
     // Match `layout(location = 0) in uint aPackedInst` when emptyVao is bound (tile = false)
     gl.vertexAttribI4ui(0, 0, 0, 0, 0);
@@ -4139,10 +4597,51 @@ export class WebGLGrassEngine {
   }
 
   public getMaxResolution(): number {
-    return this.maxTextureSize;
+    // Any WebGL2 GPU supporting 4096px textures supports true genuine 8K via our 4×4096 tiled GPU atlas
+    return this.maxTextureSize >= 4096 ? 8192 : this.maxTextureSize;
+  }
+
+  public isTiled8kResolution(resolution: number): boolean {
+    return resolution > this.maxTextureSize;
+  }
+
+  public isTiledAtlasActive(): boolean {
+    return this.tiledAtlasActive;
+  }
+
+  public hasTiledAtlasFor(
+    resolution: number,
+    channel: PbrMapChannel,
+    splitChannel?: PbrMapChannel | null
+  ): boolean {
+    if (!this.tiledAtlasActive || !this.tiledAtlasComplete || !this.tiledAtlasQuads) return false;
+    if (this.tiledAtlasSize !== resolution) return false;
+    if (this.tiledAtlasChannel !== channel) return false;
+    const wantSplit = splitChannel ?? null;
+    if (wantSplit && this.tiledAtlasSplitChannel !== wantSplit) return false;
+    return true;
+  }
+
+  public setViewportCamera(camera: ViewportCameraState): void {
+    this.viewportCamera = camera;
+    if (
+      this.bakedMode === 'tiled8k' &&
+      this.bakedTiled8kOverviewIdx >= 0 &&
+      this.bakedTiled8kQuadsIdx !== this.bakedTiled8kOverviewIdx &&
+      this.isTiled8kQuadsNeeded(this.lastTiledView.tileGrid)
+    ) {
+      this.bakedTiled8kPendingQuadsIdx = this.bakedTiled8kOverviewIdx;
+      void this.pumpBakedTiled8kQuadsDecode();
+    }
+    if (this.tiledAtlasActive && (this.tiledAtlasReady || this.tiledShowingSinglePreview)) {
+      this.presentTiledAtlas(this.lastTiledView);
+    }
   }
 
   public getCurrentWorkResolution(): number {
+    if (this.tiledAtlasActive && this.tiledAtlasComplete && this.tiledAtlasSize > 0) {
+      return this.tiledAtlasSize;
+    }
     return this.currentWorkRes;
   }
 
@@ -4158,14 +4657,34 @@ export class WebGLGrassEngine {
     return map.get(name) ?? null;
   }
 
-  private ensureTargets(workRes: number, tile: boolean): boolean {
+  private releaseLayerTargets(): void {
+    const gl = this.gl;
+    if (!gl.isContextLost()) {
+      deleteRenderTarget(gl, this.groundRT);
+      deleteRenderTarget(gl, this.grassRT);
+      deleteRenderTarget(gl, this.cloverRT);
+      deleteRenderTarget(gl, this.compositeTempRT);
+    }
+    this.groundRT = null;
+    this.grassRT = null;
+    this.cloverRT = null;
+    this.compositeTempRT = null;
+    this.currentWorkRes = 0;
+    this.hasGround = false;
+    this.hasGrass = false;
+    this.hasClover = false;
+  }
+
+  private ensureTargets(workRes: number, tile: boolean, cloverFullRes = true): boolean {
     const gl = this.gl;
     const clampedRes = Math.max(256, Math.min(workRes, this.maxTextureSize));
+    const desiredCloverSize = cloverFullRes ? clampedRes : 4;
     const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
     let reallocated = false;
 
     if (!this.terrainRT) {
-      this.terrainRT = createRenderTarget(gl, 512, wrapMode, gl.LINEAR);
+      const terrainRes = this.constrainedGpu ? 512 : 1024;
+      this.terrainRT = createRenderTarget(gl, terrainRes, wrapMode, gl.LINEAR);
       this.hasTerrain = false;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
@@ -4191,12 +4710,7 @@ export class WebGLGrassEngine {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
     }
 
-    if (
-      this.currentWorkRes !== clampedRes ||
-      !this.groundRT ||
-      !this.grassRT ||
-      !this.cloverRT
-    ) {
+    if (this.currentWorkRes !== clampedRes || !this.groundRT || !this.grassRT) {
       deleteRenderTarget(gl, this.groundRT);
       deleteRenderTarget(gl, this.grassRT);
       deleteRenderTarget(gl, this.cloverRT);
@@ -4206,36 +4720,35 @@ export class WebGLGrassEngine {
       this.cloverRT = null;
       this.compositeTempRT = null;
 
-      let allocatedRes = clampedRes;
-      try {
-        this.groundRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-        this.grassRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-        this.cloverRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-      } catch (err) {
-        deleteRenderTarget(gl, this.groundRT);
-        deleteRenderTarget(gl, this.grassRT);
-        deleteRenderTarget(gl, this.cloverRT);
-        this.groundRT = null;
-        this.grassRT = null;
-        this.cloverRT = null;
-        if (allocatedRes > 4096) {
-          // Graceful fallback if this device's GPU VRAM cannot hold three simultaneous 8K FBOs
-          allocatedRes = 4096;
-          this.maxTextureSize = Math.min(this.maxTextureSize, 4096);
-          this.groundRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-          this.grassRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-          this.cloverRT = createRenderTarget(gl, allocatedRes, wrapMode, gl.LINEAR);
-        } else {
-          throw err;
-        }
+      this.groundRT = createRenderTarget(gl, clampedRes, wrapMode, gl.LINEAR);
+      this.grassRT = createRenderTarget(gl, clampedRes, wrapMode, gl.LINEAR);
+      this.cloverRT = createRenderTarget(gl, desiredCloverSize, wrapMode, gl.LINEAR);
+      if (desiredCloverSize === 4) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.cloverRT.fbo);
+        gl.viewport(0, 0, 4, 4);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       }
 
-      this.currentWorkRes = allocatedRes;
+      this.currentWorkRes = clampedRes;
       this.hasGround = false;
       this.hasGrass = false;
       this.hasClover = false;
       reallocated = true;
     } else {
+      if (!this.cloverRT || this.cloverRT.size !== desiredCloverSize) {
+        deleteRenderTarget(gl, this.cloverRT);
+        this.cloverRT = createRenderTarget(gl, desiredCloverSize, wrapMode, gl.LINEAR);
+        if (desiredCloverSize === 4) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.cloverRT.fbo);
+          gl.viewport(0, 0, 4, 4);
+          gl.clearColor(0, 0, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        }
+        this.hasClover = false;
+      }
       for (const rt of [this.groundRT, this.grassRT, this.cloverRT]) {
         gl.bindTexture(gl.TEXTURE_2D, rt.tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
@@ -4578,12 +5091,14 @@ export class WebGLGrassEngine {
     slices: SliceSpec[],
     seed: number,
     uvRect: [number, number, number, number],
-    animActive: boolean
+    animActive: boolean,
+    tile = true
   ): PackedGrassData | null {
     if (!this.ensurePackedGrassVao()) return null;
 
     const [mL, mR, mB, mT] = this.computeGrassWrapMargins(p, style, animActive);
-    const tuftCells = Math.max(8, Math.round(64 / p.grassScale));
+    // Keep tuft anchor grid fixed (independent of grassScale) so scaling blades never re-seeds or teleports tufts!
+    const tuftCells = 64;
     const tuftRadMax = (1 / tuftCells) * 0.58 * p.tuftSpread;
     const baseTuftProb = p.tuftClustering / 100;
     const chunkiness = p.stylizedChunkiness / 100;
@@ -4600,7 +5115,7 @@ export class WebGLGrassEngine {
       countSig += `${slices[s].count},`;
       totalBlades += slices[s].count;
     }
-    const cacheKey = `${seed >>> 0}|${style}|${tuftCells}|${effectiveTuftProb.toFixed(5)}|${effectiveRadMax.toFixed(6)}|${countSig}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
+    const cacheKey = `${seed >>> 0}|${tile ? 1 : 0}|${style}|${tuftCells}|${effectiveTuftProb.toFixed(5)}|${effectiveRadMax.toFixed(6)}|${countSig}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
 
     if (this.packedGrassData && this.packedGrassCacheKey === cacheKey) {
       const [cL, cR, cB, cT] = this.packedGrassCachedMargins;
@@ -4814,6 +5329,13 @@ export class WebGLGrassEngine {
             py = rPosB;
           }
 
+          if (!tile) {
+            if (px + effR >= minU && px - effL <= maxU && py + effT >= minV && py - effB <= maxV) {
+              out[writeIdx++] = i;
+            }
+            continue;
+          }
+
           const nearXSeam = px <= seamEps || px >= 1 - seamEps;
           const nearYSeam = py <= seamEps || py >= 1 - seamEps;
 
@@ -4876,7 +5398,8 @@ export class WebGLGrassEngine {
     sunShX: number,
     sunShY: number,
     shadowScale: number,
-    animActive: boolean
+    animActive: boolean,
+    tile = true
   ): PackedCloverData | null {
     if (!this.ensurePackedCloverVao()) return null;
 
@@ -4895,7 +5418,7 @@ export class WebGLGrassEngine {
     const mT = Math.min(1.0, bodyReach + Math.max(0, sunShY * maxShLen));
 
     const plantCluster = p.plantClustering / 100;
-    const cacheKey = `${seed >>> 0}|${counts[0]},${counts[1]},${counts[2]}|${plantCluster.toFixed(5)}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
+    const cacheKey = `${seed >>> 0}|${tile ? 1 : 0}|${counts[0]},${counts[1]},${counts[2]}|${plantCluster.toFixed(5)}|${uvRect[0].toFixed(4)},${uvRect[1].toFixed(4)},${uvRect[2].toFixed(4)},${uvRect[3].toFixed(4)}`;
 
     if (this.packedCloverData && this.packedCloverCacheKey === cacheKey) {
       const [cL, cR, cB, cT] = this.packedCloverCachedMargins;
@@ -5010,6 +5533,12 @@ export class WebGLGrassEngine {
           if (nPX && nNY) out[writeIdx++] = cid | (7 << 28);
           if (nNX && nNY) out[writeIdx++] = cid | (8 << 28);
         } else {
+          if (!tile) {
+            if (px + effR >= minU && px - effL <= maxU && py + effT >= minV && py - effB <= maxV) {
+              out[writeIdx++] = cid;
+            }
+            continue;
+          }
           const nearXSeam = px <= seamEps || px >= 1 - seamEps;
           const nearYSeam = py <= seamEps || py >= 1 - seamEps;
           const x0 = (px + effR >= minU && px - effL <= maxU) || (nearXSeam && (effR >= minU && 1 - effL <= maxU));
@@ -5082,10 +5611,12 @@ export class WebGLGrassEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.terrainRT.tex);
     gl.uniform1i(this.getLoc(this.groundProg, 'uTerrain'), 0);
 
+    const effectiveTexRes = Math.round(this.groundRT.size / Math.max(0.05, uvRect[2]));
     gl.uniform4f(this.getLoc(this.groundProg, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
     gl.uniform1i(this.getLoc(this.groundProg, 'uStyle'), styleToInt(style));
     gl.uniform1ui(this.getLoc(this.groundProg, 'uSeed'), seed >>> 0);
     gl.uniform1i(this.getLoc(this.groundProg, 'uTile'), tile ? 1 : 0);
+    gl.uniform1f(this.getLoc(this.groundProg, 'uTexRes'), effectiveTexRes);
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilBri'), p.soilBrightness / 100);
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilWarmth'), p.soilWarmth / 50);
     gl.uniform1f(this.getLoc(this.groundProg, 'uSoilGrit'), p.soilGrit / 100);
@@ -5201,20 +5732,33 @@ export class WebGLGrassEngine {
         ? Math.max(3, Math.round(baseBladeTarget * 0.24 * (p.wildflowers / 100) * 0.0095 * styleMul))
         : 0;
 
-    const packedClover = tile
-      ? this.ensurePackedCloverInstances(
-          p,
-          style,
-          seed,
-          uvRect,
-          [cloverCount, weedCount, flowerCount],
-          plantShadowAlpha,
-          sunShX,
-          sunShY,
-          shadowScale,
-          Boolean(anim?.active)
-        )
-      : null;
+    if (cloverCount === 0 && weedCount === 0 && flowerCount === 0) {
+      this.hasClover = true;
+      return;
+    }
+
+    const isFullTile =
+      uvRect[0] <= 0.0001 &&
+      uvRect[1] <= 0.0001 &&
+      uvRect[2] >= 0.9999 &&
+      uvRect[3] >= 0.9999;
+
+    const packedClover =
+      tile || !isFullTile
+        ? this.ensurePackedCloverInstances(
+            p,
+            style,
+            seed,
+            uvRect,
+            [cloverCount, weedCount, flowerCount],
+            plantShadowAlpha,
+            sunShX,
+            sunShY,
+            shadowScale,
+            Boolean(anim?.active),
+            tile
+          )
+        : null;
 
     const usePacked = packedClover !== null;
     gl.uniform1i(this.getLoc(this.cloverProg, 'uUsePackedInst'), usePacked ? 1 : 0);
@@ -5322,7 +5866,7 @@ export class WebGLGrassEngine {
     if (!this.grassRT || !this.terrainRT) return;
 
     const { sunLx, sunLy, sunLz, sunShX, sunShY, shadowScale } = this.computeSunVectors(p);
-    const tuftCells = Math.max(8, Math.round(64 / p.grassScale));
+    const tuftCells = 64;
     const tuftRadMax = (1 / tuftCells) * 0.58 * p.tuftSpread;
     const windRad = (-p.windDir * Math.PI) / 180;
     const flowFreq = Math.max(1, Math.round(3 * p.flowScale));
@@ -5436,6 +5980,373 @@ export class WebGLGrassEngine {
   // -----------------------------------------------------------------------
   // PASS 5: <0.5ms Compositor + Raw/Painterly/Stylized + Mipmap Downsample
   // -----------------------------------------------------------------------
+  private getTiledPresentProgram(): WebGLProgram {
+    if (!this.tiledPresentProg) {
+      this.tiledPresentProg = createProgram(this.gl, FULLSCREEN_VS, TILED_8K_PRESENT_FS);
+    }
+    return this.tiledPresentProg;
+  }
+
+  private getAtlasOverviewBlitProgram(): WebGLProgram {
+    if (!this.atlasOverviewBlitProg) {
+      this.atlasOverviewBlitProg = createProgram(this.gl, FULLSCREEN_VS, ATLAS_OVERVIEW_BLIT_FS);
+    }
+    return this.atlasOverviewBlitProg;
+  }
+
+  private createMipmappedOverviewTex(size: number): WebGLTexture | null {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) return null;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return tex;
+  }
+
+  private ensureTiledOverviewTex(size: number): boolean {
+    if (!this.ensureTiledAtlasFbo()) return false;
+    if (this.tiledOverviewTex && this.tiledOverviewRes === size) return true;
+    if (this.tiledOverviewTex && !this.gl.isContextLost()) {
+      this.gl.deleteTexture(this.tiledOverviewTex);
+    }
+    this.tiledOverviewTex = this.createMipmappedOverviewTex(size);
+    this.tiledOverviewRes = this.tiledOverviewTex ? size : 0;
+    this.tiledOverviewReady = false;
+    return this.tiledOverviewTex !== null;
+  }
+
+  private ensureTiledSplitOverviewTex(size: number): boolean {
+    if (!this.ensureTiledAtlasFbo()) return false;
+    if (this.tiledSplitOverviewTex && this.tiledSplitOverviewRes === size) return true;
+    if (this.tiledSplitOverviewTex && !this.gl.isContextLost()) {
+      this.gl.deleteTexture(this.tiledSplitOverviewTex);
+    }
+    this.tiledSplitOverviewTex = this.createMipmappedOverviewTex(size);
+    this.tiledSplitOverviewRes = this.tiledSplitOverviewTex ? size : 0;
+    this.tiledSplitOverviewReady = false;
+    return this.tiledSplitOverviewTex !== null;
+  }
+
+  private updateOverviewChunkFromQuad(
+    overviewTex: WebGLTexture,
+    overviewRes: number,
+    quadTex: WebGLTexture,
+    quadRes: number,
+    gx: number,
+    gy: number,
+    gridN: number
+  ): void {
+    if (!this.tiledAtlasFbo) return;
+    const gl = this.gl;
+    const tileRes = Math.round(overviewRes / gridN);
+    const dstX = gx * tileRes;
+    const dstY = gy * tileRes;
+    const srcX = (gx & 1) * 0.5;
+    const srcY = (gy & 1) * 0.5;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.tiledAtlasFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, overviewTex, 0);
+    gl.viewport(dstX, dstY, tileRes, tileRes);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+
+    const prog = this.getAtlasOverviewBlitProgram();
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, quadTex);
+    gl.uniform1i(this.getLoc(prog, 'uQuadTex'), 0);
+    gl.uniform4f(this.getLoc(prog, 'uSrcRect'), srcX, srcY, 0.5, 0.5);
+    gl.uniform1f(this.getLoc(prog, 'uQuadRes'), quadRes);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    gl.bindTexture(gl.TEXTURE_2D, overviewTex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private createAtlasQuadSet(
+    quadRes: number
+  ): [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture] | null {
+    const gl = this.gl;
+    const textures: WebGLTexture[] = [];
+    for (let i = 0; i < 4; i++) {
+      const tex = gl.createTexture();
+      if (!tex) {
+        for (const t of textures) gl.deleteTexture(t);
+        return null;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA8,
+        quadRes,
+        quadRes,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        null
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      textures.push(tex);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return textures as [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture];
+  }
+
+  private deleteAtlasQuadSet(
+    quads: [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture] | null
+  ): void {
+    if (!quads || this.gl.isContextLost()) return;
+    for (const tex of quads) {
+      this.gl.deleteTexture(tex);
+    }
+  }
+
+  private clearTiledSplitQuads(): void {
+    this.deleteAtlasQuadSet(this.tiledSplitQuads);
+    this.tiledSplitQuads = null;
+    this.tiledSplitQuadRes = 0;
+    if (this.tiledSplitOverviewTex && !this.gl.isContextLost()) {
+      this.gl.deleteTexture(this.tiledSplitOverviewTex);
+    }
+    this.tiledSplitOverviewTex = null;
+    this.tiledSplitOverviewRes = 0;
+    this.tiledSplitOverviewReady = false;
+    this.tiledAtlasSplitChannel = null;
+  }
+
+  private clearTiledSinglePreviews(): void {
+    if (!this.gl.isContextLost()) {
+      deleteRenderTarget(this.gl, this.tiledSinglePreviewRT);
+      deleteRenderTarget(this.gl, this.tiledSingleSplitRT);
+    }
+    this.tiledSinglePreviewRT = null;
+    this.tiledSingleSplitRT = null;
+    this.tiledShowingSinglePreview = false;
+  }
+
+  public clearTiledAtlas(): void {
+    this.deleteAtlasQuadSet(this.tiledAtlasQuads);
+    this.tiledAtlasQuads = null;
+    this.tiledAtlasQuadRes = 0;
+    if (this.tiledOverviewTex && !this.gl.isContextLost()) {
+      this.gl.deleteTexture(this.tiledOverviewTex);
+    }
+    this.tiledOverviewTex = null;
+    this.tiledOverviewRes = 0;
+    this.tiledOverviewReady = false;
+    this.clearTiledSplitQuads();
+    this.clearTiledSinglePreviews();
+    this.tiledAtlasActive = false;
+    this.tiledAtlasReady = false;
+    this.tiledAtlasComplete = false;
+    this.tiledAtlasSize = 0;
+  }
+
+  private ensureTiledAtlasFbo(): WebGLFramebuffer | null {
+    if (!this.tiledAtlasFbo) {
+      this.tiledAtlasFbo = this.gl.createFramebuffer();
+    }
+    return this.tiledAtlasFbo;
+  }
+
+  private ensureTiledAtlasQuads(quadRes: number): boolean {
+    if (!this.ensureTiledAtlasFbo()) return false;
+    if (this.tiledAtlasQuads && this.tiledAtlasQuadRes === quadRes) return true;
+    this.deleteAtlasQuadSet(this.tiledAtlasQuads);
+    this.tiledAtlasQuads = this.createAtlasQuadSet(quadRes);
+    this.tiledAtlasQuadRes = this.tiledAtlasQuads ? quadRes : 0;
+    this.tiledAtlasReady = false;
+    this.tiledAtlasComplete = false;
+    return this.tiledAtlasQuads !== null;
+  }
+
+  private ensureTiledSplitQuads(quadRes: number): boolean {
+    if (!this.ensureTiledAtlasFbo()) return false;
+    if (this.tiledSplitQuads && this.tiledSplitQuadRes === quadRes) return true;
+    this.deleteAtlasQuadSet(this.tiledSplitQuads);
+    this.tiledSplitQuads = this.createAtlasQuadSet(quadRes);
+    this.tiledSplitQuadRes = this.tiledSplitQuads ? quadRes : 0;
+    return this.tiledSplitQuads !== null;
+  }
+
+  private ensureTiledSinglePreviewRT(size: number, tile: boolean): RenderTarget | null {
+    const gl = this.gl;
+    const clamped = Math.max(64, Math.min(size, this.maxTextureSize));
+    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    if (!this.tiledSinglePreviewRT || this.tiledSinglePreviewRT.size !== clamped) {
+      deleteRenderTarget(gl, this.tiledSinglePreviewRT);
+      this.tiledSinglePreviewRT = createRenderTarget(gl, clamped, wrapMode, gl.LINEAR);
+    }
+    return this.tiledSinglePreviewRT;
+  }
+
+  private ensureTiledSingleSplitRT(size: number, tile: boolean): RenderTarget | null {
+    const gl = this.gl;
+    const clamped = Math.max(64, Math.min(size, this.maxTextureSize));
+    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    if (!this.tiledSingleSplitRT || this.tiledSingleSplitRT.size !== clamped) {
+      deleteRenderTarget(gl, this.tiledSingleSplitRT);
+      this.tiledSingleSplitRT = createRenderTarget(gl, clamped, wrapMode, gl.LINEAR);
+    }
+    return this.tiledSingleSplitRT;
+  }
+
+  public presentTiledAtlas(view: RenderViewOptions = this.lastTiledView): boolean {
+    if (this.disposed || this.gl.isContextLost()) return false;
+    this.lastTiledView = view;
+
+    const useSingle = this.tiledShowingSinglePreview && this.tiledSinglePreviewRT !== null;
+    if (!useSingle && (!this.tiledAtlasQuads || !this.tiledAtlasReady)) {
+      return false;
+    }
+
+    const gl = this.gl;
+    const cam = this.viewportCamera;
+    // Match native Retina pixels (2732 = 13" iPad Pro native width, 3840 = 4K desktop) so zoomed-out display has zero CSS blur
+    const maxCanvasDim = this.constrainedGpu ? 2732 : 3840;
+
+    let canvasW = 1024;
+    let canvasH = 1024;
+    let uMin = 0;
+    let vMin = 0;
+    let uSpan = 1;
+    let vSpan = 1;
+
+    if (cam && cam.vpWidth > 8 && cam.vpHeight > 8 && cam.fitSide > 8) {
+      const effDpr = Math.min(Math.max(1, cam.dpr || 1), 2);
+      const rawW = Math.max(64, Math.round(cam.vpWidth * effDpr));
+      const rawH = Math.max(64, Math.round(cam.vpHeight * effDpr));
+      const scale = Math.min(1, maxCanvasDim / Math.max(rawW, rawH));
+      canvasW = Math.max(64, Math.round(rawW * scale));
+      canvasH = Math.max(64, Math.round(rawH * scale));
+
+      const stagePx = Math.max(1, cam.fitSide * cam.zoom);
+      uMin = 0.5 - (cam.vpWidth * 0.5 + cam.panX) / stagePx;
+      uSpan = cam.vpWidth / stagePx;
+      vMin = 0.5 - (cam.vpHeight * 0.5 - cam.panY) / stagePx;
+      vSpan = cam.vpHeight / stagePx;
+    }
+
+    if (this.canvas.width !== canvasW || this.canvas.height !== canvasH) {
+      this.canvas.width = canvasW;
+      this.canvas.height = canvasH;
+    }
+
+    const vpW = Math.max(1, gl.drawingBufferWidth);
+    const vpH = Math.max(1, gl.drawingBufferHeight);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, vpW, vpH);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+
+    const prog = this.getTiledPresentProgram();
+    gl.useProgram(prog);
+
+    const primaryQuads = useSingle
+      ? ([
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+        ] as const)
+      : this.tiledAtlasQuads!;
+
+    const hasSplit = useSingle
+      ? Boolean(view.splitChannel && this.tiledSingleSplitRT)
+      : Boolean(
+          view.splitChannel &&
+            this.tiledSplitQuads &&
+            this.tiledAtlasSplitChannel === view.splitChannel
+        );
+
+    const splitQuads = hasSplit
+      ? useSingle
+        ? ([
+            this.tiledSingleSplitRT!.tex,
+            this.tiledSingleSplitRT!.tex,
+            this.tiledSingleSplitRT!.tex,
+            this.tiledSingleSplitRT!.tex,
+          ] as const)
+        : this.tiledSplitQuads!
+      : primaryQuads;
+
+    for (let i = 0; i < 4; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, primaryQuads[i]);
+      gl.uniform1i(this.getLoc(prog, `uQuad${i}`), i);
+    }
+    for (let i = 0; i < 4; i++) {
+      gl.activeTexture(gl.TEXTURE4 + i);
+      gl.bindTexture(gl.TEXTURE_2D, splitQuads[i]);
+      gl.uniform1i(this.getLoc(prog, `uSplit${i}`), 4 + i);
+    }
+
+    const hasOverview = !useSingle && Boolean(this.tiledOverviewTex && this.tiledOverviewReady);
+    const hasSplitOverview =
+      !useSingle && hasSplit && Boolean(this.tiledSplitOverviewTex && this.tiledSplitOverviewReady);
+
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, hasOverview ? this.tiledOverviewTex! : primaryQuads[0]);
+    gl.uniform1i(this.getLoc(prog, 'uOverviewTex'), 8);
+
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, hasSplitOverview ? this.tiledSplitOverviewTex! : splitQuads[0]);
+    gl.uniform1i(this.getLoc(prog, 'uSplitOverviewTex'), 9);
+
+    gl.uniform4f(this.getLoc(prog, 'uViewUvRect'), uMin, vMin, uSpan, vSpan);
+    gl.uniform2f(this.getLoc(prog, 'uViewportPx'), vpW, vpH);
+    gl.uniform1f(
+      this.getLoc(prog, 'uAtlasRes'),
+      useSingle ? this.tiledSinglePreviewRT!.size : this.tiledAtlasSize || 8192
+    );
+    gl.uniform1f(
+      this.getLoc(prog, 'uQuadRes'),
+      useSingle ? this.tiledSinglePreviewRT!.size : this.tiledAtlasQuadRes || 4096
+    );
+    gl.uniform1f(
+      this.getLoc(prog, 'uSplitQuadRes'),
+      useSingle
+        ? (this.tiledSingleSplitRT?.size ?? this.tiledSinglePreviewRT!.size)
+        : this.tiledSplitQuadRes || 2048
+    );
+    const forceOverview =
+      this.bakedMode === 'tiled8k' &&
+      this.bakedTiled8kOverviewIdx >= 0 &&
+      this.bakedTiled8kQuadsIdx !== this.bakedTiled8kOverviewIdx &&
+      hasOverview;
+
+    gl.uniform1f(this.getLoc(prog, 'uOverviewRes'), this.tiledOverviewRes || 2048);
+    gl.uniform1i(this.getLoc(prog, 'uSingleMode'), useSingle ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasOverview'), hasOverview ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasSplitOverview'), hasSplitOverview ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uForceOverview'), forceOverview ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uTileGrid'), Math.max(1, view.tileGrid));
+    gl.uniform1i(this.getLoc(prog, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasSplit'), hasSplit ? 1 : 0);
+    gl.uniform1f(this.getLoc(prog, 'uSplitPos'), view.splitPos ?? 0.5);
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return true;
+  }
+
   public compositeToCanvas(
     style: TextureStyle,
     p: GrassParams,
@@ -5446,7 +6357,55 @@ export class WebGLGrassEngine {
     outputSize?: number,
     uvRect: [number, number, number, number] = [0, 0, 1, 1]
   ): void {
-    if (this.disposed || this.gl.isContextLost() || !this.groundRT || !this.grassRT || !this.cloverRT) return;
+    if (this.disposed || this.gl.isContextLost()) return;
+
+    // Hardware-zoomed 8K viewport path: never size the visible <canvas> to 8192×8192!
+    if (resolution > this.maxTextureSize && outputSize === undefined) {
+      if (this.tiledShowingSinglePreview && this.groundRT && this.grassRT && this.cloverRT) {
+        const previewSize = Math.max(256, Math.min(this.currentWorkRes || 1280, this.maxTextureSize));
+        const previewRT = this.ensureTiledSinglePreviewRT(previewSize, tile);
+        if (previewRT) {
+          this.compositeToFramebuffer(
+            previewRT.fbo,
+            previewRT.size,
+            style,
+            p,
+            previewRT.size,
+            seed,
+            tile,
+            { tileGrid: 1, showSeams: false, mapChannel: view.mapChannel, anim: view.anim },
+            uvRect
+          );
+        }
+        if (view.splitChannel) {
+          const splitRT = this.ensureTiledSingleSplitRT(previewSize, tile);
+          if (splitRT) {
+            this.compositeToFramebuffer(
+              splitRT.fbo,
+              splitRT.size,
+              style,
+              p,
+              splitRT.size,
+              seed,
+              tile,
+              { tileGrid: 1, showSeams: false, mapChannel: view.splitChannel, anim: view.anim },
+              uvRect
+            );
+          }
+        } else if (this.tiledSingleSplitRT) {
+          deleteRenderTarget(this.gl, this.tiledSingleSplitRT);
+          this.tiledSingleSplitRT = null;
+        }
+        this.presentTiledAtlas(view);
+        return;
+      }
+      if (this.tiledAtlasActive && this.tiledAtlasReady) {
+        this.presentTiledAtlas(view);
+        return;
+      }
+    }
+
+    if (!this.groundRT || !this.grassRT || !this.cloverRT) return;
 
     let targetSize: number;
     if (outputSize !== undefined) {
@@ -5494,7 +6453,8 @@ export class WebGLGrassEngine {
     view: RenderViewOptions,
     uvRect: [number, number, number, number],
     sunLx: number,
-    sunLy: number
+    sunLy: number,
+    subRegion: [number, number, number, number] = [0, 0, 1, 1]
   ): void {
     if (!this.groundRT || !this.grassRT || !this.cloverRT) return;
     const gl = this.gl;
@@ -5530,6 +6490,13 @@ export class WebGLGrassEngine {
     // Shared compositor & weather uniforms
     gl.uniform1i(this.getLoc(prog, 'uStyle'), styleToInt(style));
     gl.uniform4f(this.getLoc(prog, 'uUvRect'), uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
+    gl.uniform4f(
+      this.getLoc(prog, 'uSubRegion'),
+      subRegion[0],
+      subRegion[1],
+      subRegion[2],
+      subRegion[3]
+    );
     gl.uniform1f(this.getLoc(prog, 'uWorkRes'), this.currentWorkRes);
     gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), this.getCombinedRelief(p));
     gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
@@ -5804,6 +6771,409 @@ export class WebGLGrassEngine {
     }
   }
 
+  private computeTiledChunkPadPx(
+    style: TextureStyle,
+    p: GrassParams,
+    channel: PbrMapChannel,
+    splitChannel: PbrMapChannel | null
+  ): number {
+    if (style === 'painterly') return 96;
+    if (style === 'stylized' || (p.rainPuddles ?? 0) > 0) return 56;
+    if (
+      channel === 'normal' ||
+      channel === 'ao' ||
+      splitChannel === 'normal' ||
+      splitChannel === 'ao'
+    ) {
+      return 24;
+    }
+    return 12;
+  }
+
+  /**
+   * 4×4 Chunked Genuine 8K (8192×8192) GPU Atlas Renderer.
+   * Renders 16 seamless padded 2048px chunks one by one into 4×4096×4096 GPU quadrant textures,
+   * then frees transient scratch FBOs immediately. Peak VRAM is ~330 MB (vs ~1.5 GB native 8K),
+   * eliminating iPadOS/iOS Jetsam crashes & GPU watchdog resets while preserving genuine 8K pixels!
+   */
+  private renderTiled8kAtlas(options: IncrementalRenderOptions): RenderHandle {
+    const gl = this.gl;
+    const {
+      style,
+      params: p,
+      resolution,
+      seed,
+      tile,
+      view,
+      suppressCanvasComposite = false,
+      onProgress,
+      onComplete,
+      onCancel,
+    } = options;
+
+    const tStart = performance.now();
+    const gridN = 4;
+    const totalChunks = gridN * gridN; // 16 chunks of 2048×2048
+    const innerRes = Math.round(resolution / gridN); // 2048 for 8K
+    const quadRes = innerRes * 2; // 4096 for 8K
+    const primaryChannel: PbrMapChannel = view.mapChannel ?? 'albedo';
+    const splitChannel: PbrMapChannel | null = view.splitChannel ?? null;
+
+    this.clearTiledSinglePreviews();
+    this.tiledAtlasActive = true;
+    this.tiledAtlasComplete = false;
+    this.tiledAtlasSize = resolution;
+    this.lastTiledView = view;
+
+    if (!this.ensureTiledAtlasQuads(quadRes)) {
+      onComplete?.(performance.now() - tStart, 0);
+      return { cancel: () => {} };
+    }
+    this.ensureTiledOverviewTex(2048);
+
+    const splitQuadRes = this.constrainedGpu ? Math.min(2048, quadRes) : quadRes;
+    const splitInnerRes = Math.round(splitQuadRes / 2);
+    if (splitChannel) {
+      if (!this.ensureTiledSplitQuads(splitQuadRes)) {
+        this.clearTiledSplitQuads();
+      } else {
+        this.ensureTiledSplitOverviewTex(2048);
+      }
+    } else {
+      this.clearTiledSplitQuads();
+    }
+
+    const padPx = this.computeTiledChunkPadPx(style, p, primaryChannel, splitChannel);
+    const chunkFboRes = innerRes + padPx * 2;
+    const padUv = padPx / resolution;
+    const subMin = padPx / chunkFboRes;
+    const subSpan = innerRes / chunkFboRes;
+    const subRegion: [number, number, number, number] = [subMin, subMin, subSpan, subSpan];
+
+    const hasAnyPlants = p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0;
+    this.ensureTargets(chunkFboRes, tile, hasAnyPlants);
+    this.currentSeed = seed;
+    this.currentTile = tile;
+    this.currentStyle = style;
+
+    this.ensureWeatherNoise(seed, tile);
+    this.renderTerrainPass(p, seed, tile);
+
+    const { slices, totalBlades } = this.computeSlices(p, style);
+    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
+    const locOffset = this.getLoc(grassProg, 'uInstanceOffset');
+    const locSliceIdx = this.getLoc(grassProg, 'uSliceIndex');
+    const locSliceZ = this.getLoc(grassProg, 'uSliceZ');
+    const locTBase = this.getLoc(grassProg, 'uTBase');
+    const locTMid = this.getLoc(grassProg, 'uTMid');
+    const locTTip = this.getLoc(grassProg, 'uTTip');
+    const locLenMul = this.getLoc(grassProg, 'uLenMul');
+    const locWMul = this.getLoc(grassProg, 'uWMul');
+    const locShadowA = this.getLoc(grassProg, 'uShadowAlpha');
+    const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
+    const shadowVerts = style === 'raw' ? 33 : 9;
+    const bladeOnlyVerts = vertsPerInstance - shadowVerts;
+    const vertWeight = vertsPerInstance / 33;
+
+    // Conservative per-frame GPU dispatch budget on Apple TBDR mobile GPUs to prevent watchdog resets
+    const costBudgetPerTick = this.constrainedGpu ? 34000 : 88000;
+    const instPerTick = Math.max(1800, Math.floor(costBudgetPerTick / vertWeight));
+    const chunkBatchSize = Math.max(1000, Math.min(instPerTick, Math.floor(40000 / vertWeight)));
+
+    const { sunLx, sunLy } = this.computeSunVectors(p);
+
+    // Reveal smoothly top-to-bottom (row 0 = top gy=3, row 3 = bottom gy=0)
+    const chunkOrder: { gx: number; gy: number }[] = [];
+    for (let row = 0; row < gridN; row++) {
+      const gy = gridN - 1 - row;
+      for (let gx = 0; gx < gridN; gx++) {
+        chunkOrder.push({ gx, gy });
+      }
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let chunkIndex = 0;
+    let chunkStarted = false;
+    let currentUvRect: [number, number, number, number] = [0, 0, 0.25, 0.25];
+    let currentPacked: PackedGrassData | null = null;
+    let sliceIdx = 0;
+    let sliceLocalOffset = 0;
+
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (this.activeCancel === cancel) this.activeCancel = null;
+      onCancel?.();
+    };
+    this.activeCancel = cancel;
+
+    const stepChunkFrame = () => {
+      if (cancelled || this.disposed || gl.isContextLost()) return;
+      if (!this.grassRT || !this.groundRT || !this.cloverRT || !this.tiledAtlasQuads || !this.tiledAtlasFbo) {
+        return;
+      }
+
+      const { gx, gy } = chunkOrder[chunkIndex];
+
+      if (!chunkStarted) {
+        const innerSpan = 1 / gridN;
+        currentUvRect = [
+          gx * innerSpan - padUv,
+          gy * innerSpan - padUv,
+          innerSpan + padUv * 2,
+          innerSpan + padUv * 2,
+        ];
+
+        this.renderGroundPass(p, seed, tile, style, currentUvRect);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.grassRT.fbo);
+        gl.viewport(0, 0, this.grassRT.size, this.grassRT.size);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        currentPacked = this.ensurePackedGrassInstances(
+          p,
+          style,
+          slices,
+          seed,
+          currentUvRect,
+          Boolean(view.anim?.active),
+          tile
+        );
+        sliceIdx = 0;
+        sliceLocalOffset = 0;
+        chunkStarted = true;
+      }
+
+      const usePacked = currentPacked !== null;
+      const fallbackWrapMul = tile && !usePacked ? 9 : 1;
+
+      this.bindGrassUniforms(
+        grassProg,
+        p,
+        seed,
+        tile,
+        style,
+        currentUvRect,
+        view.anim,
+        usePacked
+      );
+
+      let dispatchedThisTick = 0;
+      while (sliceIdx < slices.length && dispatchedThisTick < instPerTick) {
+        const L = slices[sliceIdx];
+        const sliceLimit = usePacked ? currentPacked!.sliceCounts[sliceIdx] : L.count;
+        if (sliceLimit <= 0) {
+          sliceIdx++;
+          sliceLocalOffset = 0;
+          continue;
+        }
+
+        gl.uniform1ui(locSliceIdx, sliceIdx >>> 0);
+        gl.uniform1f(locSliceZ, L.z);
+        gl.uniform1f(locTBase, L.tBase);
+        gl.uniform1f(locTMid, L.tMid);
+        gl.uniform1f(locTTip, L.tTip);
+        gl.uniform1f(locLenMul, L.lenMul);
+        gl.uniform1f(locWMul, L.wMul);
+        gl.uniform1f(locShadowA, L.shadow);
+        gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
+
+        const skipShadow = L.shadow <= 0.005;
+        const firstVert = skipShadow ? shadowVerts : 0;
+        const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
+
+        const remainingInSlice = sliceLimit - sliceLocalOffset;
+        const remainingBudget = instPerTick - dispatchedThisTick;
+
+        if (usePacked) {
+          const batch = Math.min(remainingInSlice, Math.max(400, Math.min(chunkBatchSize, remainingBudget)));
+          const bufIdx = currentPacked!.sliceOffsets[sliceIdx] + sliceLocalOffset;
+          gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, bufIdx * 4);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
+          sliceLocalOffset += batch;
+          dispatchedThisTick += batch;
+        } else {
+          const allowedBlades = Math.max(
+            400,
+            Math.floor(Math.min(chunkBatchSize, remainingBudget) / fallbackWrapMul)
+          );
+          const batch = Math.min(remainingInSlice, allowedBlades);
+          gl.uniform1ui(locOffset, sliceLocalOffset >>> 0);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
+          sliceLocalOffset += batch;
+          dispatchedThisTick += batch * fallbackWrapMul;
+        }
+
+        if (sliceLocalOffset >= sliceLimit) {
+          sliceIdx++;
+          sliceLocalOffset = 0;
+        }
+      }
+
+      if (usePacked) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindVertexArray(this.emptyVao);
+      }
+
+      if (sliceIdx < slices.length) {
+        // Chunk still has remaining grass slices — yield frame to keep GPU & iPadOS responsive
+        gl.flush();
+        const sliceFrac = sliceIdx / Math.max(1, slices.length);
+        const overallFrac = (chunkIndex + sliceFrac * 0.85) / totalChunks;
+        const pct = Math.min(99, Math.max(1, Math.round(overallFrac * 100)));
+        onProgress?.({
+          label: `8K ${chunkIndex + 1}/${totalChunks}`,
+          pct,
+          renderedBlades: Math.min(totalBlades, Math.round(overallFrac * totalBlades)),
+          totalBlades,
+        });
+        rafId = requestAnimationFrame(stepChunkFrame);
+        return;
+      }
+
+      // Grass done for this chunk -> render clovers/plants -> composite inner 2048×2048 directly into quadrant atlas!
+      if (hasAnyPlants) {
+        this.renderCloverPass(p, seed, tile, style, currentUvRect, view.anim);
+      }
+
+      const qCol = gx >> 1; // 0 = left, 1 = right
+      const qRow = gy >> 1; // 0 = bottom, 1 = top
+      const qIdx = qRow * 2 + qCol; // 0=BL, 1=BR, 2=TL, 3=TR
+      const dstX = (gx & 1) * innerRes;
+      const dstY = (gy & 1) * innerRes;
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.tiledAtlasFbo);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        this.tiledAtlasQuads[qIdx],
+        0
+      );
+      gl.viewport(dstX, dstY, innerRes, innerRes);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+
+      this.drawCompositeChannel(
+        primaryChannel,
+        resolution,
+        style,
+        p,
+        seed,
+        tile,
+        { tileGrid: 1, showSeams: false, mapChannel: primaryChannel, anim: view.anim },
+        currentUvRect,
+        sunLx,
+        sunLy,
+        subRegion
+      );
+
+      if (splitChannel && this.tiledSplitQuads) {
+        const splitDstX = (gx & 1) * splitInnerRes;
+        const splitDstY = (gy & 1) * splitInnerRes;
+        gl.framebufferTexture2D(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D,
+          this.tiledSplitQuads[qIdx],
+          0
+        );
+        gl.viewport(splitDstX, splitDstY, splitInnerRes, splitInnerRes);
+        this.drawCompositeChannel(
+          splitChannel,
+          splitQuadRes * 2,
+          style,
+          p,
+          seed,
+          tile,
+          { tileGrid: 1, showSeams: false, mapChannel: splitChannel, anim: view.anim },
+          currentUvRect,
+          sunLx,
+          sunLy,
+          subRegion
+        );
+      }
+
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      // Update the matching 512×512 tile of the 2048×2048 mipmapped overview via exact 4×4 box downsample
+      if (this.tiledOverviewTex && this.tiledOverviewRes > 0) {
+        this.updateOverviewChunkFromQuad(
+          this.tiledOverviewTex,
+          this.tiledOverviewRes,
+          this.tiledAtlasQuads[qIdx],
+          quadRes,
+          gx,
+          gy,
+          gridN
+        );
+        this.tiledOverviewReady = true;
+      }
+      if (splitChannel && this.tiledSplitQuads && this.tiledSplitOverviewTex && this.tiledSplitOverviewRes > 0) {
+        this.updateOverviewChunkFromQuad(
+          this.tiledSplitOverviewTex,
+          this.tiledSplitOverviewRes,
+          this.tiledSplitQuads[qIdx],
+          splitQuadRes,
+          gx,
+          gy,
+          gridN
+        );
+        this.tiledSplitOverviewReady = true;
+      }
+
+      this.tiledAtlasReady = true;
+      this.tiledAtlasChannel = primaryChannel;
+      this.tiledAtlasSplitChannel = splitChannel && this.tiledSplitQuads ? splitChannel : null;
+
+      chunkIndex++;
+      chunkStarted = false;
+
+      if (!suppressCanvasComposite) {
+        this.presentTiledAtlas(view);
+      }
+      gl.flush();
+
+      if (chunkIndex < totalChunks) {
+        const overallFrac = chunkIndex / totalChunks;
+        const pct = Math.min(99, Math.max(1, Math.round(overallFrac * 100)));
+        onProgress?.({
+          label: `8K ${chunkIndex}/${totalChunks}`,
+          pct,
+          renderedBlades: Math.min(totalBlades, Math.round(overallFrac * totalBlades)),
+          totalBlades,
+        });
+        rafId = requestAnimationFrame(stepChunkFrame);
+      } else {
+        this.tiledAtlasComplete = true;
+        this.tiledAtlasSeed = seed;
+        this.tiledAtlasTile = tile;
+        this.tiledAtlasStyle = style;
+        // Immediately free ~35–57 MB of scratch chunk FBOs so steady-state VRAM stays minimal!
+        this.releaseLayerTargets();
+        if (!suppressCanvasComposite) {
+          this.presentTiledAtlas(view);
+        }
+        gl.flush();
+        if (this.activeCancel === cancel) this.activeCancel = null;
+        onProgress?.({
+          label: '100%',
+          pct: 100,
+          renderedBlades: totalBlades,
+          totalBlades,
+        });
+        onComplete?.(performance.now() - tStart, totalBlades);
+      }
+    };
+
+    stepChunkFrame();
+    return { cancel };
+  }
+
   // -----------------------------------------------------------------------
   // INCREMENTAL MULTI-LAYER ORCHESTRATOR
   // -----------------------------------------------------------------------
@@ -5828,6 +7198,31 @@ export class WebGLGrassEngine {
       onCancel,
     } = options;
 
+    // Route full genuine 8K (> 4096px) through our low-memory 4×4 chunked GPU atlas pipeline!
+    if (resolution > this.maxTextureSize && workResolution === undefined) {
+      return this.renderTiled8kAtlas(options);
+    }
+
+    const is8kScrubPreview =
+      resolution > this.maxTextureSize && workResolution !== undefined && !suppressCanvasComposite;
+    if (is8kScrubPreview) {
+      // Free full 8K quads during interactive slider scrubbing on constrained devices to minimize peak RAM
+      if (this.constrainedGpu && this.tiledAtlasQuads) {
+        this.deleteAtlasQuadSet(this.tiledAtlasQuads);
+        this.tiledAtlasQuads = null;
+        this.tiledAtlasQuadRes = 0;
+        this.clearTiledSplitQuads();
+        this.tiledAtlasReady = false;
+      }
+      this.tiledAtlasActive = true;
+      this.tiledAtlasComplete = false;
+      this.tiledShowingSinglePreview = true;
+      this.lastTiledView = view;
+    } else if (this.tiledAtlasActive && !suppressCanvasComposite) {
+      // User switched down from 8K to <= 4K: immediately reclaim 256 MB+ of 8K atlas VRAM!
+      this.clearTiledAtlas();
+    }
+
     const tStart = performance.now();
 
     // Always render internal FBOs at a supersampled floor (>= 512px for normal renders,
@@ -5838,7 +7233,8 @@ export class WebGLGrassEngine {
         ? Math.max(256, Math.min(workResolution, this.maxTextureSize))
         : Math.max(512, Math.min(resolution, this.maxTextureSize));
 
-    const reallocated = this.ensureTargets(desiredWorkRes, tile);
+    const hasAnyPlants = p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0;
+    const reallocated = this.ensureTargets(desiredWorkRes, tile, hasAnyPlants);
     const styleChanged = style !== this.currentStyle;
     const globalChanged =
       reallocated || seed !== this.currentSeed || tile !== this.currentTile || styleChanged;
@@ -6144,35 +7540,390 @@ export class WebGLGrassEngine {
   }
 
   // -----------------------------------------------------------------------
-  // OFF-SCREEN GPU ANIMATION BAKER & INSTANT FRAME-CACHE PLAYBACK
+  // OFF-SCREEN EXACT-RESOLUTION ANIMATION BAKER & PLAYBACK (16px..8K)
   // -----------------------------------------------------------------------
   public clearBakedAnimation(): void {
+    this.bakedSessionId++;
     const gl = this.gl;
     if (!gl.isContextLost()) {
       for (const tex of this.bakedFrames) {
         gl.deleteTexture(tex);
       }
+      if (this.bakedStreamTex) {
+        gl.deleteTexture(this.bakedStreamTex);
+      }
     }
     this.bakedFrames = [];
+    this.bakedStreamTex = null;
+    this.bakedStreamBlobs = [];
+    this.bakedStreamCurrentIdx = -1;
+    this.bakedStreamPendingIdx = -1;
+    this.bakedStreamDecoding = false;
+    this.bakedTiled8kFrames = [];
+    this.bakedTiled8kOverviewIdx = -1;
+    this.bakedTiled8kQuadsIdx = -1;
+    this.bakedTiled8kPendingOverviewIdx = -1;
+    this.bakedTiled8kPendingQuadsIdx = -1;
+    this.bakedTiled8kDecodingOverview = false;
+    this.bakedTiled8kDecodingQuads = false;
+    this.bakedMode = 'none';
     this.bakedResolution = 0;
   }
 
   public hasBakedAnimation(): boolean {
-    return this.bakedFrames.length > 0 && this.bakedResolution > 0;
+    return this.getBakedFrameCount() > 0 && this.bakedResolution > 0;
   }
 
   public getBakedFrameCount(): number {
-    return this.bakedFrames.length;
+    if (this.bakedMode === 'gpu') return this.bakedFrames.length;
+    if (this.bakedMode === 'stream') return this.bakedStreamBlobs.length;
+    if (this.bakedMode === 'tiled8k') return this.bakedTiled8kFrames.length;
+    return 0;
   }
 
   public getBakedResolution(): number {
     return this.bakedResolution;
   }
 
+  private isTiled8kQuadsNeeded(tileGrid: number): boolean {
+    const cam = this.viewportCamera;
+    if (!cam || cam.fitSide <= 8) return false;
+    const effDpr = Math.min(Math.max(1, cam.dpr || 1), 2);
+    const stagePx = Math.max(1, cam.fitSide * cam.zoom) * effDpr;
+    const grid = Math.max(1, tileGrid);
+    const texelsPerPx = ((this.bakedResolution || 8192) * grid) / stagePx;
+    return texelsPerPx < 3.4;
+  }
+
+  private async encodeTextureToBlob(
+    tex: WebGLTexture,
+    width: number,
+    height: number,
+    scratchCanvas: HTMLCanvasElement,
+    scratchCtx: CanvasRenderingContext2D
+  ): Promise<Blob | null> {
+    if (this.disposed || this.gl.isContextLost() || !this.bakeFbo) return null;
+    const gl = this.gl;
+
+    if (scratchCanvas.width !== width || scratchCanvas.height !== height) {
+      scratchCanvas.width = width;
+      scratchCanvas.height = height;
+    }
+
+    const rowBytes = width * 4;
+    // Cap CPU readback strip at <= 8 MB so even 4096×4096 quads stay light on iPadOS RAM
+    const stripRows = Math.min(height, Math.max(64, Math.floor((8 * 1024 * 1024) / rowBytes)));
+    const rawStrip = new Uint8Array(width * stripRows * 4);
+    const imgData = scratchCtx.createImageData(width, stripRows);
+    const dst = imgData.data;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    for (let glY = 0; glY < height; glY += stripRows) {
+      const rows = Math.min(stripRows, height - glY);
+      const buf = rows === stripRows ? rawStrip : rawStrip.subarray(0, width * rows * 4);
+      gl.readPixels(0, glY, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+
+      // Flip WebGL bottom-up rows into Canvas top-down ImageData rows
+      for (let r = 0; r < rows; r++) {
+        const srcOff = r * rowBytes;
+        const dstOff = (rows - 1 - r) * rowBytes;
+        dst.set(buf.subarray(srcOff, srcOff + rowBytes), dstOff);
+      }
+
+      if (rows === stripRows) {
+        scratchCtx.putImageData(imgData, 0, height - glY - rows);
+      } else {
+        const tailData = new ImageData(
+          new Uint8ClampedArray(dst.buffer, 0, width * rows * 4),
+          width,
+          rows
+        );
+        scratchCtx.putImageData(tailData, 0, height - glY - rows);
+      }
+    }
+
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // Lossless PNG up to 1024px; near-lossless 0.96 JPEG above 1024px for ~10× smaller RAM & fast HW decode
+    const mime = width <= 1024 ? 'image/png' : 'image/jpeg';
+    const quality = width <= 1024 ? undefined : 0.96;
+
+    return await new Promise<Blob | null>((resolve) => {
+      scratchCanvas.toBlob((blob) => resolve(blob), mime, quality);
+    });
+  }
+
+  private async decodeBlobToSource(
+    blob: Blob
+  ): Promise<{ source: TexImageSource; cleanup: () => void } | null> {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bmp = await createImageBitmap(blob);
+        return {
+          source: bmp,
+          cleanup: () => {
+            try {
+              bmp.close();
+            } catch {
+              // ignore
+            }
+          },
+        };
+      } catch {
+        // Fall through to HTMLImageElement fallback
+      }
+    }
+    return await new Promise<{ source: TexImageSource; cleanup: () => void } | null>((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        resolve({
+          source: img,
+          cleanup: () => URL.revokeObjectURL(url),
+        });
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    });
+  }
+
+  private uploadSourceToTexture(
+    tex: WebGLTexture,
+    source: TexImageSource,
+    generateMipmap = false
+  ): void {
+    const gl = this.gl;
+    if (this.disposed || gl.isContextLost()) return;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    if (generateMipmap) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private drawPlaybackTexture(
+    tex: WebGLTexture,
+    view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>
+  ): boolean {
+    if (this.disposed || this.gl.isContextLost()) return false;
+    const gl = this.gl;
+    const grid = Math.max(1, view.tileGrid);
+    const targetSize =
+      grid > 1
+        ? Math.min(this.maxTextureSize, Math.max(256, this.bakedResolution * grid))
+        : Math.min(this.maxTextureSize, this.bakedResolution);
+
+    if (this.canvas.width !== targetSize || this.canvas.height !== targetSize) {
+      this.canvas.width = targetSize;
+      this.canvas.height = targetSize;
+    }
+
+    const vpW = Math.max(1, gl.drawingBufferWidth);
+    const vpH = Math.max(1, gl.drawingBufferHeight);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, vpW, vpH);
+    gl.disable(gl.BLEND);
+
+    const playbackProg = this.getPlaybackProgram();
+    gl.useProgram(playbackProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this.getLoc(playbackProg, 'uFrameTex'), 0);
+    gl.uniform1i(this.getLoc(playbackProg, 'uTileGrid'), grid);
+    gl.uniform1i(this.getLoc(playbackProg, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1f(this.getLoc(playbackProg, 'uCanvasSize'), Math.min(vpW, vpH));
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return true;
+  }
+
+  private async pumpBakedStreamDecode(): Promise<void> {
+    if (this.bakedStreamDecoding) return;
+    this.bakedStreamDecoding = true;
+    const session = this.bakedSessionId;
+
+    try {
+      while (
+        !this.disposed &&
+        !this.gl.isContextLost() &&
+        session === this.bakedSessionId &&
+        this.bakedMode === 'stream' &&
+        this.bakedStreamTex !== null &&
+        this.bakedStreamPendingIdx >= 0 &&
+        this.bakedStreamPendingIdx !== this.bakedStreamCurrentIdx
+      ) {
+        const idx = this.bakedStreamPendingIdx;
+        const blob = this.bakedStreamBlobs[idx];
+        if (!blob) break;
+
+        const decoded = await this.decodeBlobToSource(blob);
+        if (!decoded) break;
+
+        if (
+          this.disposed ||
+          this.gl.isContextLost() ||
+          session !== this.bakedSessionId ||
+          this.bakedMode !== 'stream' ||
+          !this.bakedStreamTex
+        ) {
+          decoded.cleanup();
+          break;
+        }
+
+        this.uploadSourceToTexture(this.bakedStreamTex, decoded.source, false);
+        decoded.cleanup();
+        this.bakedStreamCurrentIdx = idx;
+        this.drawPlaybackTexture(this.bakedStreamTex, this.bakedStreamLastView);
+      }
+    } finally {
+      this.bakedStreamDecoding = false;
+    }
+  }
+
+  private async pumpBakedTiled8kOverviewDecode(): Promise<void> {
+    if (this.bakedTiled8kDecodingOverview) return;
+    this.bakedTiled8kDecodingOverview = true;
+    const session = this.bakedSessionId;
+
+    try {
+      while (
+        !this.disposed &&
+        !this.gl.isContextLost() &&
+        session === this.bakedSessionId &&
+        this.bakedMode === 'tiled8k' &&
+        this.tiledOverviewTex !== null &&
+        this.bakedTiled8kPendingOverviewIdx >= 0 &&
+        this.bakedTiled8kPendingOverviewIdx !== this.bakedTiled8kOverviewIdx
+      ) {
+        const idx = this.bakedTiled8kPendingOverviewIdx;
+        const frame = this.bakedTiled8kFrames[idx];
+        if (!frame) break;
+
+        const primaryPromise = this.decodeBlobToSource(frame.overview);
+        const splitPromise =
+          frame.splitOverview && this.tiledSplitOverviewTex
+            ? this.decodeBlobToSource(frame.splitOverview)
+            : Promise.resolve(null);
+
+        const [primaryDec, splitDec] = await Promise.all([primaryPromise, splitPromise]);
+
+        if (
+          this.disposed ||
+          this.gl.isContextLost() ||
+          session !== this.bakedSessionId ||
+          this.bakedMode !== 'tiled8k' ||
+          !this.tiledOverviewTex
+        ) {
+          primaryDec?.cleanup();
+          splitDec?.cleanup();
+          break;
+        }
+
+        if (primaryDec) {
+          this.uploadSourceToTexture(this.tiledOverviewTex, primaryDec.source, true);
+          primaryDec.cleanup();
+          this.tiledOverviewReady = true;
+        }
+        if (splitDec && this.tiledSplitOverviewTex) {
+          this.uploadSourceToTexture(this.tiledSplitOverviewTex, splitDec.source, true);
+          splitDec.cleanup();
+          this.tiledSplitOverviewReady = true;
+        }
+
+        this.bakedTiled8kOverviewIdx = idx;
+        this.presentTiledAtlas(this.lastTiledView);
+      }
+    } finally {
+      this.bakedTiled8kDecodingOverview = false;
+    }
+  }
+
+  private async pumpBakedTiled8kQuadsDecode(): Promise<void> {
+    if (this.bakedTiled8kDecodingQuads) return;
+    this.bakedTiled8kDecodingQuads = true;
+    const session = this.bakedSessionId;
+
+    try {
+      while (
+        !this.disposed &&
+        !this.gl.isContextLost() &&
+        session === this.bakedSessionId &&
+        this.bakedMode === 'tiled8k' &&
+        this.tiledAtlasQuads !== null &&
+        this.bakedTiled8kPendingQuadsIdx >= 0 &&
+        this.bakedTiled8kPendingQuadsIdx !== this.bakedTiled8kQuadsIdx
+      ) {
+        const idx = this.bakedTiled8kPendingQuadsIdx;
+        const frame = this.bakedTiled8kFrames[idx];
+        if (!frame) break;
+
+        const quadDecodes = await Promise.all(
+          frame.quads.map((b) => this.decodeBlobToSource(b))
+        );
+        const splitDecodes =
+          frame.splitQuads && this.tiledSplitQuads
+            ? await Promise.all(frame.splitQuads.map((b) => this.decodeBlobToSource(b)))
+            : null;
+
+        if (
+          this.disposed ||
+          this.gl.isContextLost() ||
+          session !== this.bakedSessionId ||
+          this.bakedMode !== 'tiled8k' ||
+          !this.tiledAtlasQuads
+        ) {
+          for (const d of quadDecodes) d?.cleanup();
+          if (splitDecodes) {
+            for (const d of splitDecodes) d?.cleanup();
+          }
+          break;
+        }
+
+        for (let i = 0; i < 4; i++) {
+          const dec = quadDecodes[i];
+          if (dec) {
+            this.uploadSourceToTexture(this.tiledAtlasQuads[i], dec.source, false);
+            dec.cleanup();
+          }
+        }
+        if (splitDecodes && this.tiledSplitQuads) {
+          for (let i = 0; i < 4; i++) {
+            const dec = splitDecodes[i];
+            if (dec) {
+              this.uploadSourceToTexture(this.tiledSplitQuads[i], dec.source, false);
+              dec.cleanup();
+            }
+          }
+        }
+
+        this.bakedTiled8kQuadsIdx = idx;
+        if (this.bakedTiled8kOverviewIdx === idx) {
+          this.presentTiledAtlas(this.lastTiledView);
+        }
+      }
+    } finally {
+      this.bakedTiled8kDecodingQuads = false;
+    }
+  }
+
   /**
-   * Bake every frame [0..frameCount-1] completely off-screen into GPU RGBA8 textures
-   * without touching the visible canvas mid-frame. Once complete, presentBakedFrame()
-   * plays any frame in <0.1ms at locked FPS with zero stutter on desktop & iPad Pro.
+   * Bake every frame [0..frameCount-1] completely off-screen at the EXACT selected resolution
+   * (16px up to true genuine 8K 8192×8192) — never downgrading to 1K!
+   * Automatically picks the optimal memory-safe tier:
+   * - Tier 1 (GPU RGBA8 cache): <= 4096px when total frames fit inside safe VRAM budget (<0.1ms/frame)
+   * - Tier 2 (Exact-res streaming Blobs): <= 4096px when raw RGBA exceeds VRAM budget (safe on iPad Pro)
+   * - Tier 3 (Genuine 8K chunked atlas Blobs): 8192×8192 via 4×4096 quads + 2048 mipmapped overview
    */
   public async bakeAnimationLoop(options: BakeAnimationOptions): Promise<boolean> {
     if (this.disposed || this.gl.isContextLost()) return false;
@@ -6201,164 +7952,447 @@ export class WebGLGrassEngine {
     } = options;
 
     const totalFrames = Math.max(2, Math.round(frameCount));
-    const bakeSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
-    const workResForBake = Math.max(512, Math.min(resolution, this.maxTextureSize));
-    const isLowResCrisp = bakeSize <= 256;
-    const filterMode = isLowResCrisp ? gl.NEAREST : gl.LINEAR;
-    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    const exactRes = Math.max(16, Math.round(resolution));
 
-    const newFrames: WebGLTexture[] = [];
+    // =========================================================================
+    // TIER 3: TRUE GENUINE 8K (> maxTextureSize) CHUNKED ATLAS ANIMATION BAKER
+    // =========================================================================
+    if (exactRes > this.maxTextureSize) {
+      const scratchCanvas = document.createElement('canvas');
+      const scratchCtx = scratchCanvas.getContext('2d', { alpha: false });
+      if (!scratchCtx) return false;
 
-    try {
-      for (let f = 0; f < totalFrames; f++) {
-        if (this.disposed || gl.isContextLost() || isCancelled?.()) {
-          for (const t of newFrames) gl.deleteTexture(t);
-          return false;
-        }
+      const encodedFrames: {
+        quads: [Blob, Blob, Blob, Blob];
+        overview: Blob;
+        splitQuads?: [Blob, Blob, Blob, Blob];
+        splitOverview?: Blob;
+      }[] = [];
 
-        const phase = f / totalFrames;
-        const frameView: RenderViewOptions = {
-          tileGrid: 1,
-          showSeams: false,
-          mapChannel: view.mapChannel ?? 'albedo',
-          splitChannel: view.splitChannel ?? null,
-          splitPos: view.splitPos ?? 0.5,
-          anim: { active: true, phase },
-        };
+      try {
+        for (let f = 0; f < totalFrames; f++) {
+          if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+            return false;
+          }
 
-        const rendered = await new Promise<boolean>((resolve) => {
-          let finished = false;
-          const handle = this.renderDirty({
-            scope: f === 0 ? 'all' : tickScope,
-            style,
-            params: p,
-            resolution,
-            workResolution: workResForBake,
-            seed,
-            tile,
-            view: frameView,
-            suppressCanvasComposite: true,
-            onProgress: (prog) => {
-              if (isCancelled?.()) {
-                handle.cancel();
+          const phase = f / totalFrames;
+          const frameView: RenderViewOptions = {
+            tileGrid: 1,
+            showSeams: false,
+            mapChannel: view.mapChannel ?? 'albedo',
+            splitChannel: view.splitChannel ?? null,
+            splitPos: view.splitPos ?? 0.5,
+            anim: { active: true, phase },
+          };
+
+          const rendered = await new Promise<boolean>((resolve) => {
+            let finished = false;
+            const handle = this.renderDirty({
+              scope: 'all',
+              style,
+              params: p,
+              resolution: exactRes as TextureResolution,
+              seed,
+              tile,
+              view: frameView,
+              suppressCanvasComposite: true,
+              onProgress: (prog) => {
+                if (isCancelled?.()) {
+                  handle.cancel();
+                  if (!finished) {
+                    finished = true;
+                    resolve(false);
+                  }
+                  return;
+                }
+                const overallPct = Math.min(
+                  99,
+                  Math.round(((f + (prog.pct / 100) * 0.88) / totalFrames) * 100)
+                );
+                onProgress?.({ frame: f + 1, totalFrames, pct: overallPct });
+              },
+              onComplete: () => {
+                if (!finished) {
+                  finished = true;
+                  resolve(!isCancelled?.());
+                }
+              },
+              onCancel: () => {
                 if (!finished) {
                   finished = true;
                   resolve(false);
                 }
-                return;
-              }
-              const overallPct = Math.min(
-                99,
-                Math.round(((f + prog.pct / 100) / totalFrames) * 100)
+              },
+            });
+          });
+
+          if (
+            !rendered ||
+            this.disposed ||
+            gl.isContextLost() ||
+            isCancelled?.() ||
+            !this.tiledAtlasQuads ||
+            !this.tiledOverviewTex
+          ) {
+            return false;
+          }
+
+          // Encode 4 × 4096×4096 quads + 2048×2048 overview (~5 MB total per true 8K frame)
+          const quadBlobs: Blob[] = [];
+          for (let q = 0; q < 4; q++) {
+            if (this.disposed || gl.isContextLost() || isCancelled?.()) return false;
+            const qb = await this.encodeTextureToBlob(
+              this.tiledAtlasQuads[q],
+              this.tiledAtlasQuadRes,
+              this.tiledAtlasQuadRes,
+              scratchCanvas,
+              scratchCtx
+            );
+            if (!qb) return false;
+            quadBlobs.push(qb);
+            await new Promise<void>((r) => requestAnimationFrame(() => r()));
+          }
+
+          const ovBlob = await this.encodeTextureToBlob(
+            this.tiledOverviewTex,
+            this.tiledOverviewRes,
+            this.tiledOverviewRes,
+            scratchCanvas,
+            scratchCtx
+          );
+          if (!ovBlob) return false;
+
+          let splitQuadBlobs: [Blob, Blob, Blob, Blob] | undefined;
+          let splitOvBlob: Blob | undefined;
+          if (view.splitChannel && this.tiledSplitQuads && this.tiledSplitOverviewTex) {
+            const sqArr: Blob[] = [];
+            for (let q = 0; q < 4; q++) {
+              if (this.disposed || gl.isContextLost() || isCancelled?.()) return false;
+              const sqb = await this.encodeTextureToBlob(
+                this.tiledSplitQuads[q],
+                this.tiledSplitQuadRes,
+                this.tiledSplitQuadRes,
+                scratchCanvas,
+                scratchCtx
               );
-              onProgress?.({ frame: f + 1, totalFrames, pct: overallPct });
-            },
-            onComplete: () => {
-              if (!finished) {
-                finished = true;
-                resolve(!isCancelled?.());
-              }
-            },
-            onCancel: () => {
+              if (!sqb) return false;
+              sqArr.push(sqb);
+            }
+            splitQuadBlobs = sqArr as [Blob, Blob, Blob, Blob];
+            const sov = await this.encodeTextureToBlob(
+              this.tiledSplitOverviewTex,
+              this.tiledSplitOverviewRes,
+              this.tiledSplitOverviewRes,
+              scratchCanvas,
+              scratchCtx
+            );
+            if (sov) splitOvBlob = sov;
+          }
+
+          encodedFrames.push({
+            quads: quadBlobs as [Blob, Blob, Blob, Blob],
+            overview: ovBlob,
+            splitQuads: splitQuadBlobs,
+            splitOverview: splitOvBlob,
+          });
+
+          onProgress?.({
+            frame: f + 1,
+            totalFrames,
+            pct: Math.round(((f + 1) / totalFrames) * 100),
+          });
+          await new Promise<void>((r) => requestAnimationFrame(() => r()));
+        }
+
+        if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+          return false;
+        }
+
+        this.bakedSessionId++;
+        this.bakedTiled8kFrames = encodedFrames;
+        this.bakedResolution = exactRes;
+        this.bakedMode = 'tiled8k';
+        this.bakedTiled8kOverviewIdx = totalFrames - 1;
+        this.bakedTiled8kQuadsIdx = totalFrames - 1;
+        this.bakedTiled8kPendingOverviewIdx = -1;
+        this.bakedTiled8kPendingQuadsIdx = -1;
+        this.tiledAtlasActive = true;
+        this.tiledAtlasReady = true;
+        this.tiledAtlasComplete = true;
+        this.tiledAtlasSize = exactRes;
+        this.lastTiledView = {
+          tileGrid: view.tileGrid,
+          showSeams: view.showSeams,
+          mapChannel: view.mapChannel ?? 'albedo',
+          splitChannel: view.splitChannel ?? null,
+          splitPos: view.splitPos ?? 0.5,
+        };
+        return true;
+      } catch {
+        return false;
+      } finally {
+        scratchCanvas.width = 0;
+        scratchCanvas.height = 0;
+      }
+    }
+
+    // =========================================================================
+    // TIER 1 & TIER 2: EXACT RESOLUTION <= 4096px (16px..4K, NEVER DOWNGRADED!)
+    // =========================================================================
+    if (this.tiledAtlasActive) {
+      // Reclaim 256 MB 8K static atlas when baking <= 4K animations
+      this.clearTiledAtlas();
+    }
+
+    const bakeSize = exactRes;
+    const workResForBake = Math.max(512, Math.min(bakeSize, this.maxTextureSize));
+    const wrapMode = tile ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+
+    const rawBytesNeeded = totalFrames * bakeSize * bakeSize * 4;
+    const rawGpuBudget = this.constrainedGpu ? 192 * 1024 * 1024 : 1080 * 1024 * 1024;
+    let useStreamTier = rawBytesNeeded > rawGpuBudget;
+
+    const createFrameTexture = (): WebGLTexture | null => {
+      while (gl.getError() !== gl.NO_ERROR) {
+        // clear prior errors before verifying alloc
+      }
+      const tex = gl.createTexture();
+      if (!tex) return null;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA8,
+        bakeSize,
+        bakeSize,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        null
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+      if (gl.getError() === gl.OUT_OF_MEMORY) {
+        gl.deleteTexture(tex);
+        return null;
+      }
+      return tex;
+    };
+
+    const renderSingleFrameIntoTex = async (
+      f: number,
+      targetTex: WebGLTexture,
+      frameWeight: number
+    ): Promise<boolean> => {
+      const phase = f / totalFrames;
+      const frameView: RenderViewOptions = {
+        tileGrid: 1,
+        showSeams: false,
+        mapChannel: view.mapChannel ?? 'albedo',
+        splitChannel: view.splitChannel ?? null,
+        splitPos: view.splitPos ?? 0.5,
+        anim: { active: true, phase },
+      };
+
+      const rendered = await new Promise<boolean>((resolve) => {
+        let finished = false;
+        const handle = this.renderDirty({
+          scope: f === 0 ? 'all' : tickScope,
+          style,
+          params: p,
+          resolution: bakeSize as TextureResolution,
+          workResolution: workResForBake,
+          seed,
+          tile,
+          view: frameView,
+          suppressCanvasComposite: true,
+          onProgress: (prog) => {
+            if (isCancelled?.()) {
+              handle.cancel();
               if (!finished) {
                 finished = true;
                 resolve(false);
               }
-            },
-          });
+              return;
+            }
+            const overallPct = Math.min(
+              99,
+              Math.round(((f + (prog.pct / 100) * frameWeight) / totalFrames) * 100)
+            );
+            onProgress?.({ frame: f + 1, totalFrames, pct: overallPct });
+          },
+          onComplete: () => {
+            if (!finished) {
+              finished = true;
+              resolve(!isCancelled?.());
+            }
+          },
+          onCancel: () => {
+            if (!finished) {
+              finished = true;
+              resolve(false);
+            }
+          },
         });
+      });
 
-        if (!rendered || this.disposed || gl.isContextLost() || isCancelled?.()) {
-          for (const t of newFrames) gl.deleteTexture(t);
+      if (!rendered || this.disposed || gl.isContextLost() || isCancelled?.()) {
+        return false;
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
+      gl.framebufferTexture2D(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        targetTex,
+        0
+      );
+
+      this.compositeToFramebuffer(
+        this.bakeFbo,
+        bakeSize,
+        style,
+        p,
+        bakeSize,
+        seed,
+        tile,
+        frameView
+      );
+
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.flush();
+      return true;
+    };
+
+    // Attempt Tier 1 (direct GPU textures) when within raw budget; fall back to Tier 2 on OOM
+    if (!useStreamTier) {
+      const newFrames: WebGLTexture[] = [];
+      let hitOom = false;
+      try {
+        for (let f = 0; f < totalFrames; f++) {
+          if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+            for (const t of newFrames) gl.deleteTexture(t);
+            return false;
+          }
+
+          const tex = createFrameTexture();
+          if (!tex) {
+            hitOom = true;
+            break;
+          }
+
+          const ok = await renderSingleFrameIntoTex(f, tex, 1.0);
+          if (!ok) {
+            gl.deleteTexture(tex);
+            for (const t of newFrames) gl.deleteTexture(t);
+            return false;
+          }
+
+          newFrames.push(tex);
+          onProgress?.({
+            frame: f + 1,
+            totalFrames,
+            pct: Math.round(((f + 1) / totalFrames) * 100),
+          });
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
+
+        if (!hitOom) {
+          if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+            for (const t of newFrames) gl.deleteTexture(t);
+            return false;
+          }
+          this.bakedSessionId++;
+          this.bakedFrames = newFrames;
+          this.bakedResolution = bakeSize;
+          this.bakedMode = 'gpu';
+          return true;
+        }
+
+        // OOM during Tier 1: free GPU frames and seamlessly continue in Tier 2 at the EXACT same resolution!
+        for (const t of newFrames) {
+          if (!gl.isContextLost()) gl.deleteTexture(t);
+        }
+        useStreamTier = true;
+      } catch {
+        for (const t of newFrames) {
+          if (!gl.isContextLost()) gl.deleteTexture(t);
+        }
+        return false;
+      }
+    }
+
+    // Tier 2: Exact-resolution single reusable GPU texture + compressed full-resolution Blobs
+    const streamTex = createFrameTexture();
+    if (!streamTex) return false;
+
+    const scratchCanvas = document.createElement('canvas');
+    const scratchCtx = scratchCanvas.getContext('2d', { alpha: false });
+    if (!scratchCtx) {
+      gl.deleteTexture(streamTex);
+      return false;
+    }
+
+    const blobs: Blob[] = [];
+    try {
+      for (let f = 0; f < totalFrames; f++) {
+        if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+          gl.deleteTexture(streamTex);
           return false;
         }
 
-        while (gl.getError() !== gl.NO_ERROR) {
-          // clear prior errors before verifying frame texture alloc
-        }
-        const tex = gl.createTexture();
-        if (!tex) {
-          for (const t of newFrames) gl.deleteTexture(t);
-          return false;
-        }
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA8,
-          bakeSize,
-          bakeSize,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          null
-        );
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
-
-        if (gl.getError() === gl.OUT_OF_MEMORY) {
-          gl.deleteTexture(tex);
-          for (const t of newFrames) gl.deleteTexture(t);
+        const ok = await renderSingleFrameIntoTex(f, streamTex, 0.85);
+        if (!ok) {
+          gl.deleteTexture(streamTex);
           return false;
         }
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakeFbo);
-        gl.framebufferTexture2D(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT0,
-          gl.TEXTURE_2D,
-          tex,
-          0
-        );
-
-        this.compositeToFramebuffer(
-          this.bakeFbo,
+        const blob = await this.encodeTextureToBlob(
+          streamTex,
           bakeSize,
-          style,
-          p,
           bakeSize,
-          seed,
-          tile,
-          frameView
+          scratchCanvas,
+          scratchCtx
         );
+        if (!blob) {
+          gl.deleteTexture(streamTex);
+          return false;
+        }
 
-        gl.framebufferTexture2D(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT0,
-          gl.TEXTURE_2D,
-          null,
-          0
-        );
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-        gl.flush();
-
-        newFrames.push(tex);
+        blobs.push(blob);
         onProgress?.({
           frame: f + 1,
           totalFrames,
           pct: Math.round(((f + 1) / totalFrames) * 100),
         });
-
-        // Yield 1 animation frame between baked frames so UI & GPU stay responsive
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
 
       if (this.disposed || gl.isContextLost() || isCancelled?.()) {
-        for (const t of newFrames) gl.deleteTexture(t);
+        gl.deleteTexture(streamTex);
         return false;
       }
 
-      this.bakedFrames = newFrames;
+      this.bakedSessionId++;
+      this.bakedStreamTex = streamTex;
+      this.bakedStreamBlobs = blobs;
+      this.bakedStreamCurrentIdx = totalFrames - 1;
+      this.bakedStreamPendingIdx = -1;
+      this.bakedStreamLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
       this.bakedResolution = bakeSize;
+      this.bakedMode = 'stream';
       return true;
     } catch {
-      for (const t of newFrames) {
-        if (!gl.isContextLost()) gl.deleteTexture(t);
-      }
+      if (!gl.isContextLost()) gl.deleteTexture(streamTex);
       return false;
+    } finally {
+      scratchCanvas.width = 0;
+      scratchCanvas.height = 0;
     }
   }
 
@@ -6389,12 +8423,18 @@ export class WebGLGrassEngine {
     } = options;
 
     const totalFrames = Math.max(2, Math.round(frameCount));
-    const bakeSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
-    const workResForBake = Math.max(512, Math.min(resolution, this.maxTextureSize));
+    // 3D PBR animation caches 5×2D canvases + 5×mipmapped WebGL textures (~47 bytes/px/frame)
+    const maxPbrBytes = this.constrainedGpu ? 160 * 1024 * 1024 : 512 * 1024 * 1024;
+    const maxPbrSide = Math.floor(Math.sqrt(maxPbrBytes / (totalFrames * 47)));
+    const safePbrPow2 =
+      maxPbrSide >= 1024 ? 1024 : maxPbrSide >= 512 ? 512 : 256;
+    const bakeSize = Math.max(16, Math.min(resolution, this.maxTextureSize, safePbrPow2));
+    const workResForBake = Math.max(512, Math.min(bakeSize, this.maxTextureSize));
     const isLowResCrisp = bakeSize <= 256;
 
     const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
     const pbrFrames: PbrSnapshotSet[] = [];
+    const hadTiledAtlas = this.tiledAtlasActive && this.tiledAtlasReady;
 
     try {
       for (let f = 0; f < totalFrames; f++) {
@@ -6417,7 +8457,7 @@ export class WebGLGrassEngine {
             scope: f === 0 ? 'all' : tickScope,
             style,
             params: p,
-            resolution,
+            resolution: bakeSize as TextureResolution,
             workResolution: workResForBake,
             seed,
             tile,
@@ -6462,7 +8502,7 @@ export class WebGLGrassEngine {
           this.compositeToCanvas(
             style,
             p,
-            resolution,
+            bakeSize as TextureResolution,
             seed,
             tile,
             { tileGrid: 1, showSeams: false, mapChannel: ch, anim: frameAnim },
@@ -6500,7 +8540,12 @@ export class WebGLGrassEngine {
         return null;
       }
 
-      this.compositeToCanvas(style, p, resolution, seed, tile, restoreView);
+      if (hadTiledAtlas) {
+        this.releaseLayerTargets();
+        this.presentTiledAtlas(restoreView);
+      } else {
+        this.compositeToCanvas(style, p, resolution, seed, tile, restoreView);
+      }
       return pbrFrames;
     } catch {
       return null;
@@ -6508,59 +8553,264 @@ export class WebGLGrassEngine {
   }
 
   /**
-   * Present a pre-baked GPU frame texture onto the visible canvas in <0.1ms.
-   * Supports live 1×1..4×4 tile grid & seam guides with zero re-baking.
+   * Present a pre-baked exact-resolution animation frame onto the visible canvas.
+   * Supports Tier 1 (GPU RGBA8), Tier 2 (streaming exact-res Blobs), and Tier 3 (genuine 8K atlas).
    */
   public presentBakedFrame(
     frameIndex: number,
     view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>,
-    resolution: TextureResolution
+    _resolution: TextureResolution
   ): boolean {
-    if (this.disposed || this.gl.isContextLost() || this.bakedFrames.length === 0) return false;
-    const gl = this.gl;
-    const count = this.bakedFrames.length;
+    if (this.disposed || this.gl.isContextLost() || !this.hasBakedAnimation()) return false;
+    const count = this.getBakedFrameCount();
     const idx = ((Math.floor(frameIndex) % count) + count) % count;
-    const tex = this.bakedFrames[idx];
 
-    const grid = Math.max(1, view.tileGrid);
-    const isLowResCrisp = resolution <= 256 || this.bakedResolution <= 256;
-    const targetSize = isLowResCrisp
-      ? grid > 1
-        ? Math.min(this.maxTextureSize, Math.max(256, this.bakedResolution * grid))
-        : this.bakedResolution
-      : grid > 1
-        ? Math.min(this.maxTextureSize, Math.max(512, this.bakedResolution * Math.min(grid, 2)))
-        : Math.max(256, this.bakedResolution);
-
-    if (this.canvas.width !== targetSize || this.canvas.height !== targetSize) {
-      this.canvas.width = targetSize;
-      this.canvas.height = targetSize;
+    if (this.bakedMode === 'gpu') {
+      const tex = this.bakedFrames[idx];
+      if (!tex) return false;
+      return this.drawPlaybackTexture(tex, view);
     }
 
-    const vpW = Math.max(1, gl.drawingBufferWidth);
-    const vpH = Math.max(1, gl.drawingBufferHeight);
+    if (this.bakedMode === 'stream') {
+      if (!this.bakedStreamTex) return false;
+      this.bakedStreamLastView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
+      if (idx === this.bakedStreamCurrentIdx) {
+        return this.drawPlaybackTexture(this.bakedStreamTex, view);
+      }
+      this.bakedStreamPendingIdx = idx;
+      if (this.bakedStreamCurrentIdx >= 0) {
+        this.drawPlaybackTexture(this.bakedStreamTex, view);
+      }
+      void this.pumpBakedStreamDecode();
+      return true;
+    }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, vpW, vpH);
+    if (this.bakedMode === 'tiled8k') {
+      this.lastTiledView = {
+        ...this.lastTiledView,
+        tileGrid: view.tileGrid,
+        showSeams: view.showSeams,
+      };
+      const needQuads = this.isTiled8kQuadsNeeded(view.tileGrid);
+      if (idx !== this.bakedTiled8kOverviewIdx) {
+        this.bakedTiled8kPendingOverviewIdx = idx;
+        void this.pumpBakedTiled8kOverviewDecode();
+      }
+      if (needQuads && idx !== this.bakedTiled8kQuadsIdx) {
+        this.bakedTiled8kPendingQuadsIdx = idx;
+        void this.pumpBakedTiled8kQuadsDecode();
+      }
+      return this.presentTiledAtlas(this.lastTiledView);
+    }
+
+    return false;
+  }
+
+  /**
+   * Render the currently cached 8K tiled atlas (or single scrub preview) into a small
+   * square 2D canvas without allocating any full-size 8K buffer.
+   */
+  private renderTiledAtlasTo2DCanvas(outSize: number): HTMLCanvasElement | null {
+    if (this.disposed || this.gl.isContextLost()) return null;
+    const useSingle = this.tiledShowingSinglePreview && this.tiledSinglePreviewRT !== null;
+    if (!useSingle && (!this.tiledAtlasQuads || !this.tiledAtlasReady)) return null;
+
+    const gl = this.gl;
+    const size = Math.max(32, Math.min(outSize, 1024));
+    const snapRT = createRenderTarget(gl, size, gl.CLAMP_TO_EDGE, gl.LINEAR);
+    const prog = this.getTiledPresentProgram();
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, snapRT.fbo);
+    gl.viewport(0, 0, size, size);
     gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.useProgram(prog);
 
-    const playbackProg = this.getPlaybackProgram();
-    gl.useProgram(playbackProg);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.uniform1i(this.getLoc(playbackProg, 'uFrameTex'), 0);
-    gl.uniform1i(this.getLoc(playbackProg, 'uTileGrid'), grid);
-    gl.uniform1i(this.getLoc(playbackProg, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1f(this.getLoc(playbackProg, 'uCanvasSize'), Math.min(vpW, vpH));
+    const quads = useSingle
+      ? ([
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+          this.tiledSinglePreviewRT!.tex,
+        ] as const)
+      : this.tiledAtlasQuads!;
+
+    for (let i = 0; i < 4; i++) {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, quads[i]);
+      gl.uniform1i(this.getLoc(prog, `uQuad${i}`), i);
+      gl.activeTexture(gl.TEXTURE4 + i);
+      gl.bindTexture(gl.TEXTURE_2D, quads[i]);
+      gl.uniform1i(this.getLoc(prog, `uSplit${i}`), 4 + i);
+    }
+
+    gl.uniform4f(this.getLoc(prog, 'uViewUvRect'), 0, 0, 1, 1);
+    gl.uniform2f(this.getLoc(prog, 'uViewportPx'), size, size);
+    gl.uniform1f(
+      this.getLoc(prog, 'uAtlasRes'),
+      useSingle ? this.tiledSinglePreviewRT!.size : this.tiledAtlasSize || 8192
+    );
+    gl.uniform1f(
+      this.getLoc(prog, 'uQuadRes'),
+      useSingle ? this.tiledSinglePreviewRT!.size : this.tiledAtlasQuadRes || 4096
+    );
+    gl.uniform1f(this.getLoc(prog, 'uSplitQuadRes'), this.tiledAtlasQuadRes || 4096);
+    gl.uniform1i(this.getLoc(prog, 'uSingleMode'), useSingle ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uTileGrid'), 1);
+    gl.uniform1i(this.getLoc(prog, 'uShowSeams'), 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasSplit'), 0);
+    gl.uniform1f(this.getLoc(prog, 'uSplitPos'), 0.5);
 
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    const pixels = new Uint8Array(size * size * 4);
+    gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    deleteRenderTarget(gl, snapRT);
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = size;
+    outCanvas.height = size;
+    const ctx = outCanvas.getContext('2d');
+    if (!ctx) return null;
+    const imgData = ctx.createImageData(size, size);
+    const dst = imgData.data;
+    const rowBytes = size * 4;
+    for (let y = 0; y < size; y++) {
+      const srcOff = (size - 1 - y) * rowBytes;
+      dst.set(pixels.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return outCanvas;
+  }
+
+  /**
+   * Synchronous single-pass full-tile render into scratch FBOs (capped at <= 2048px)
+   * used when scratch layer FBOs were freed after an 8K tiled atlas completed.
+   */
+  private renderSyncScratchTile(
+    size: number,
+    style: TextureStyle,
+    p: GrassParams,
+    seed: number,
+    tile: boolean,
+    anim?: AnimationRenderState
+  ): boolean {
+    if (this.disposed || this.gl.isContextLost()) return false;
+    const gl = this.gl;
+    const workSize = Math.max(256, Math.min(size, this.maxTextureSize));
+    const hasAnyPlants = p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0;
+
+    this.ensureTargets(workSize, tile, hasAnyPlants);
+    this.ensureWeatherNoise(seed, tile);
+    this.renderTerrainPass(p, seed, tile);
+    this.renderGroundPass(p, seed, tile, style);
+
+    if (!this.grassRT || !this.terrainRT) return false;
+    const { slices } = this.computeSlices(p, style);
+    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
+    const fullUvRect: [number, number, number, number] = [0, 0, 1, 1];
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.grassRT.fbo);
+    gl.viewport(0, 0, this.grassRT.size, this.grassRT.size);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    const packedGrass = tile
+      ? this.ensurePackedGrassInstances(p, style, slices, seed, fullUvRect, Boolean(anim?.active), tile)
+      : null;
+    const usePacked = packedGrass !== null;
+    const fallbackWrapMul = tile && !usePacked ? 9 : 1;
+    const shadowVerts = style === 'raw' ? 33 : 9;
+    const bladeOnlyVerts = vertsPerInstance - shadowVerts;
+    const locOffset = this.getLoc(grassProg, 'uInstanceOffset');
+    const locSliceIdx = this.getLoc(grassProg, 'uSliceIndex');
+    const locSliceZ = this.getLoc(grassProg, 'uSliceZ');
+    const locTBase = this.getLoc(grassProg, 'uTBase');
+    const locTMid = this.getLoc(grassProg, 'uTMid');
+    const locTTip = this.getLoc(grassProg, 'uTTip');
+    const locLenMul = this.getLoc(grassProg, 'uLenMul');
+    const locWMul = this.getLoc(grassProg, 'uWMul');
+    const locShadowA = this.getLoc(grassProg, 'uShadowAlpha');
+    const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
+
+    this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, anim, usePacked);
+    for (let s = 0; s < slices.length; s++) {
+      const L = slices[s];
+      const sliceCount = usePacked ? packedGrass.sliceCounts[s] : L.count;
+      if (sliceCount <= 0) continue;
+      gl.uniform1ui(locSliceIdx, s >>> 0);
+      gl.uniform1f(locSliceZ, L.z);
+      gl.uniform1f(locTBase, L.tBase);
+      gl.uniform1f(locTMid, L.tMid);
+      gl.uniform1f(locTTip, L.tTip);
+      gl.uniform1f(locLenMul, L.lenMul);
+      gl.uniform1f(locWMul, L.wMul);
+      gl.uniform1f(locShadowA, L.shadow);
+      gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
+
+      const skipShadow = L.shadow <= 0.005;
+      const firstVert = skipShadow ? shadowVerts : 0;
+      const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
+      const step = usePacked ? 24000 : Math.max(400, Math.floor(24000 / fallbackWrapMul));
+      for (let offset = 0; offset < sliceCount; offset += step) {
+        const batch = Math.min(step, sliceCount - offset);
+        if (usePacked) {
+          gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, (packedGrass.sliceOffsets[s] + offset) * 4);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
+        } else {
+          gl.uniform1ui(locOffset, offset >>> 0);
+          gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
+        }
+      }
+    }
+    if (usePacked) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindVertexArray(this.emptyVao);
+    }
+    this.hasGrass = true;
+    if (hasAnyPlants) {
+      this.renderCloverPass(p, seed, tile, style, fullUvRect, anim);
+    }
     return true;
   }
 
   /**
+   * Capture a safe <=1024px PNG data URL for A/B Snapshot Compare without ever
+   * calling canvas.toDataURL() on a massive 8K canvas.
+   */
+  public captureSnapshotDataUrl(maxDim = 1024): string | null {
+    if (this.disposed || this.gl.isContextLost()) return null;
+    if (this.tiledAtlasActive && (this.tiledAtlasReady || this.tiledShowingSinglePreview)) {
+      const snapCanvas = this.renderTiledAtlasTo2DCanvas(maxDim);
+      if (!snapCanvas) return null;
+      const url = snapCanvas.toDataURL('image/png');
+      snapCanvas.width = 0;
+      snapCanvas.height = 0;
+      return url;
+    }
+    const srcW = this.canvas.width;
+    const srcH = this.canvas.height;
+    if (srcW <= 0 || srcH <= 0) return null;
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const dstW = Math.max(16, Math.round(srcW * scale));
+    const dstH = Math.max(16, Math.round(srcH * scale));
+    const out = document.createElement('canvas');
+    out.width = dstW;
+    out.height = dstH;
+    const ctx = out.getContext('2d', { alpha: false });
+    if (!ctx) return null;
+    ctx.drawImage(this.canvas, 0, 0, dstW, dstH);
+    const url = out.toDataURL('image/png');
+    out.width = 0;
+    out.height = 0;
+    return url;
+  }
+
+  /**
    * Capture a clean single-tile Color (Albedo) thumbnail synchronously, even while
-   * multi-tile preview or another PBR map channel is active.
+   * multi-tile preview, another PBR map channel, or 8K tiled atlas mode is active.
    */
   public withSingleTileFrame<T>(
     style: TextureStyle,
@@ -6571,6 +8821,41 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions,
     fn: (canvas: HTMLCanvasElement) => T
   ): T {
+    if (this.tiledAtlasActive) {
+      if (this.tiledAtlasChannel === 'albedo' && (this.tiledAtlasReady || this.tiledShowingSinglePreview)) {
+        const snapCanvas = this.renderTiledAtlasTo2DCanvas(512);
+        if (snapCanvas) {
+          try {
+            return fn(snapCanvas);
+          } finally {
+            snapCanvas.width = 0;
+            snapCanvas.height = 0;
+          }
+        }
+      }
+      // Viewing a non-albedo PBR map at 8K: render a quick 512px scratch albedo without touching 8K quads
+      const hadScratch = Boolean(this.groundRT && this.grassRT && this.cloverRT);
+      if (!hadScratch) {
+        this.renderSyncScratchTile(512, style, p, seed, tile, currentView.anim);
+      }
+      this.compositeToCanvas(
+        style,
+        p,
+        512,
+        seed,
+        tile,
+        { tileGrid: 1, showSeams: false, mapChannel: 'albedo', anim: currentView.anim },
+        512
+      );
+      this.gl.finish();
+      const result = fn(this.canvas);
+      if (!hadScratch) {
+        this.releaseLayerTargets();
+      }
+      this.presentTiledAtlas(currentView);
+      return result;
+    }
+
     const needsSwitch =
       currentView.tileGrid > 1 ||
       currentView.showSeams ||
@@ -6598,6 +8883,7 @@ export class WebGLGrassEngine {
   /**
    * Capture all 5 PBR texture maps (Albedo, Normal, Height, Roughness, AO) into offscreen
    * canvases for the real-time interactive 3D PBR material preview.
+   * Caps map size safely on 8K / Apple mobile GPUs so 5×2D + 5×3D mipmapped maps never OOM!
    */
   public capturePbrMapsFor3D(
     style: TextureStyle,
@@ -6608,13 +8894,27 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions,
     previewSize: number = resolution
   ): PbrSnapshotSet | null {
-    if (
-      this.disposed ||
-      this.gl.isContextLost() ||
-      !this.groundRT ||
-      !this.grassRT ||
-      !this.cloverRT
-    ) {
+    if (this.disposed || this.gl.isContextLost()) return null;
+
+    // Cap 3D preview map size to avoid 5×8K 2D canvas + 5×8K mipmapped WebGL texture (~3 GB crash!)
+    const max3dDim =
+      resolution > this.maxTextureSize
+        ? this.constrainedGpu
+          ? 1024
+          : 2048
+        : this.constrainedGpu
+          ? 2048
+          : 4096;
+
+    const needsScratchForTiled =
+      this.tiledAtlasActive && (!this.groundRT || !this.grassRT || !this.cloverRT);
+
+    if (needsScratchForTiled) {
+      const scratchSize = Math.max(512, Math.min(previewSize, max3dDim));
+      if (!this.renderSyncScratchTile(scratchSize, style, p, seed, tile, currentView.anim)) {
+        return null;
+      }
+    } else if (!this.groundRT || !this.grassRT || !this.cloverRT) {
       return null;
     }
 
@@ -6622,7 +8922,7 @@ export class WebGLGrassEngine {
       resolution <= 512
         ? resolution
         : Math.min(resolution, this.currentWorkRes || resolution);
-    const size = Math.max(16, Math.min(previewSize, effectiveRes, this.maxTextureSize));
+    const size = Math.max(16, Math.min(previewSize, effectiveRes, this.maxTextureSize, max3dDim));
     const isLowResCrisp = resolution <= 256;
 
     const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
@@ -6632,7 +8932,7 @@ export class WebGLGrassEngine {
       this.compositeToCanvas(
         style,
         p,
-        resolution,
+        Math.min(resolution, this.maxTextureSize) as TextureResolution,
         seed,
         tile,
         { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
@@ -6659,15 +8959,94 @@ export class WebGLGrassEngine {
       result[ch] = out;
     }
 
-    // Restore the 2D preview canvas to the user's current view
-    this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
+    if (needsScratchForTiled) {
+      this.releaseLayerTargets();
+      this.presentTiledAtlas(currentView);
+    } else {
+      // Restore the 2D preview canvas to the user's current view
+      this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
+    }
     return result;
   }
 
   /**
+   * Stream a 2×2 quadrant GPU atlas (e.g. 4 × 4096×4096 = 8192×8192) directly into a
+   * lossless 24-bit RGB PNG Blob using 128-row readPixels strips (~7 MB total RAM, ZERO 8K 2D canvas!).
+   */
+  private async encodeTiledAtlasToPngBlob(
+    quads: [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture],
+    quadSize: number,
+    onProgress?: (pct: number) => void,
+    isCancelled?: () => boolean
+  ): Promise<Blob | null> {
+    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return null;
+    const fbo = this.ensureTiledAtlasFbo();
+    if (!fbo) return null;
+
+    const gl = this.gl;
+    const fullSize = quadSize * 2;
+    const stripHeight = Math.min(128, quadSize);
+    const leftBuf = new Uint8Array(quadSize * stripHeight * 4);
+    const rightBuf = new Uint8Array(quadSize * stripHeight * 4);
+    const rowBytesOut = 1 + fullSize * 3;
+    const filteredStrip = new Uint8Array(rowBytesOut * stripHeight);
+
+    try {
+      const blob = await encodeStreamingRgbPng({
+        width: fullSize,
+        height: fullSize,
+        stripHeight,
+        isCancelled: () => this.disposed || gl.isContextLost() || Boolean(isCancelled?.()),
+        onProgress,
+        produceScanlineStrip: (yTop, rows) => {
+          const isTopHalf = yTop < quadSize;
+          const localTop = isTopHalf ? yTop : yTop - quadSize;
+          const glY = quadSize - (localTop + rows);
+          const leftTex = isTopHalf ? quads[2] : quads[0];
+          const rightTex = isTopHalf ? quads[3] : quads[1];
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, leftTex, 0);
+          gl.readPixels(
+            0,
+            glY,
+            quadSize,
+            rows,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            rows === stripHeight ? leftBuf : leftBuf.subarray(0, quadSize * rows * 4)
+          );
+
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rightTex, 0);
+          gl.readPixels(
+            0,
+            glY,
+            quadSize,
+            rows,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            rows === stripHeight ? rightBuf : rightBuf.subarray(0, quadSize * rows * 4)
+          );
+
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+          const outSlice =
+            rows === stripHeight ? filteredStrip : filteredStrip.subarray(0, rowBytesOut * rows);
+          packSplitRgbaStripToSubFilteredRgb(leftBuf, rightBuf, quadSize, rows, outSlice);
+          return outSlice;
+        },
+      });
+      return blob;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Export a clean single-tile PNG Blob asynchronously for the active PBR map channel.
-   * For 8K (8192×8192) or resolutions exceeding GPU maxTextureSize, renders seamless
-   * GPU UV-quadrant tiles stitched onto an offscreen canvas so 8K export works reliably everywhere!
+   * For 8K (8192×8192), streams directly from the 4×4096 GPU atlas into a lossless PNG
+   * with ~7 MB scratch memory and zero 8K 2D canvas allocation!
    */
   public async exportPNGBlob(
     style: TextureStyle,
@@ -6681,8 +9060,28 @@ export class WebGLGrassEngine {
     if (this.disposed || this.gl.isContextLost()) return null;
     const ch: PbrMapChannel = currentView.mapChannel ?? 'albedo';
 
-    // Seamless tiled GPU quadrant bake for 8K (or whenever target > maxTextureSize)
     if (resolution > this.maxTextureSize) {
+      // Instant zero-rerender streaming PNG export when our genuine 8K GPU atlas already holds this map!
+      if (
+        this.tiledAtlasComplete &&
+        this.tiledAtlasQuads &&
+        this.tiledAtlasSize === resolution &&
+        this.tiledAtlasChannel === ch &&
+        this.tiledAtlasSeed === seed &&
+        this.tiledAtlasTile === tile &&
+        this.tiledAtlasStyle === style &&
+        !currentView.anim?.active
+      ) {
+        onExportProgress?.(5);
+        const blob = await this.encodeTiledAtlasToPngBlob(
+          this.tiledAtlasQuads,
+          this.tiledAtlasQuadRes,
+          (pct) => onExportProgress?.(Math.min(99, Math.max(5, pct)))
+        );
+        onExportProgress?.(100);
+        return blob;
+      }
+
       const maps = await this.exportTiledHighResPbrMaps(
         style,
         p,
@@ -6710,8 +9109,6 @@ export class WebGLGrassEngine {
     );
     this.gl.finish();
 
-    // If the browser silently clamped the WebGL drawing buffer below the requested size (e.g. 8K on a 4K-capped canvas),
-    // seamlessly stitch quadrants onto a full-resolution 2D canvas so the exported PNG is guaranteed exact resolution!
     const actualBufDim = Math.min(this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
     if (actualBufDim < resolution) {
       const maps = await this.exportTiledHighResPbrMaps(
@@ -6723,9 +9120,7 @@ export class WebGLGrassEngine {
         [ch],
         currentView,
         onExportProgress,
-        true,
-        undefined,
-        Math.min(this.maxTextureSize, actualBufDim)
+        true
       );
       return maps[ch] ?? null;
     }
@@ -6846,8 +9241,7 @@ export class WebGLGrassEngine {
             { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
             onExportProgress,
             false,
-            isCancelled,
-            Math.min(this.maxTextureSize, actualBufDim)
+            isCancelled
           );
         }
       }
@@ -6893,6 +9287,11 @@ export class WebGLGrassEngine {
     return maps[mapChannel] ?? null;
   }
 
+  /**
+   * Zero-2D-canvas 8K PBR exporter: renders one channel at a time via our seamless 4×4
+   * chunked GPU atlas (peak ~330 MB VRAM) and streams each 8192×8192 map directly to PNG
+   * using 128-row readPixels strips (~7 MB RAM). Safe on iPad Pro, iPhone, and Desktop!
+   */
   private async exportTiledHighResPbrMaps(
     style: TextureStyle,
     p: GrassParams,
@@ -6903,235 +9302,131 @@ export class WebGLGrassEngine {
     currentView: RenderViewOptions,
     onExportProgress?: (pct: number) => void,
     restoreAfter = true,
-    isCancelled?: () => boolean,
-    maxTileSize: number = this.maxTextureSize
+    isCancelled?: () => boolean
   ): Promise<Partial<Record<PbrMapChannel, Blob>>> {
-    const gl = this.gl;
-    const effectiveTileMax = Math.max(512, Math.min(this.maxTextureSize, maxTileSize));
-    const gridN = Math.max(2, Math.ceil(resolution / effectiveTileMax)); // 2×2 for 8K on 4K tile
-    const tileRes = Math.round(resolution / gridN);
-    const totalTiles = gridN * gridN;
+    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
+    const out: Partial<Record<PbrMapChannel, Blob>> = {};
+    const activeChannel: PbrMapChannel = currentView.mapChannel ?? 'albedo';
 
-    const stitchEntries: {
-      channel: PbrMapChannel;
-      canvas: HTMLCanvasElement;
-      ctx: CanvasRenderingContext2D;
-    }[] = [];
+    // Check if our currently cached 8K atlas already matches one of the requested channels
+    const canReuseCached =
+      this.tiledAtlasComplete &&
+      this.tiledAtlasQuads !== null &&
+      this.tiledAtlasSize === resolution &&
+      this.tiledAtlasSeed === seed &&
+      this.tiledAtlasTile === tile &&
+      this.tiledAtlasStyle === style &&
+      !currentView.anim?.active;
 
+    const cachedCh = canReuseCached ? this.tiledAtlasChannel : null;
+
+    // Order channels: cached channel FIRST (0 re-render!), activeChannel LAST (0 restore render!)
+    const orderedChannels: PbrMapChannel[] = [];
+    if (cachedCh && channels.includes(cachedCh)) {
+      orderedChannels.push(cachedCh);
+    }
     for (const ch of channels) {
-      const c = document.createElement('canvas');
-      c.width = resolution;
-      c.height = resolution;
-      const ctx = c.getContext('2d', { alpha: false });
-      if (!ctx) return {};
-      stitchEntries.push({ channel: ch, canvas: c, ctx });
+      if (ch !== cachedCh && ch !== activeChannel) {
+        orderedChannels.push(ch);
+      }
+    }
+    if (channels.includes(activeChannel) && activeChannel !== cachedCh) {
+      orderedChannels.push(activeChannel);
     }
 
-    const prevWorkRes = this.currentWorkRes;
-    this.ensureTargets(tileRes, tile);
-    this.ensureWeatherNoise(seed, tile);
-    this.renderTerrainPass(p, seed, tile);
+    const totalChannels = Math.max(1, orderedChannels.length);
 
-    const { slices } = this.computeSlices(p, style);
-    const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
-    const locOffset = this.getLoc(grassProg, 'uInstanceOffset');
-    const locSliceIdx = this.getLoc(grassProg, 'uSliceIndex');
-    const locSliceZ = this.getLoc(grassProg, 'uSliceZ');
-    const locTBase = this.getLoc(grassProg, 'uTBase');
-    const locTMid = this.getLoc(grassProg, 'uTMid');
-    const locTTip = this.getLoc(grassProg, 'uTTip');
-    const locLenMul = this.getLoc(grassProg, 'uLenMul');
-    const locWMul = this.getLoc(grassProg, 'uWMul');
-    const locShadowA = this.getLoc(grassProg, 'uShadowAlpha');
-    const locUpper = this.getLoc(grassProg, 'uIsUpperLayer');
-    const shadowVerts = style === 'raw' ? 33 : 9;
-    const bladeOnlyVerts = vertsPerInstance - shadowVerts;
-    const vertWeight = vertsPerInstance / 33;
-    const instPerFrame = Math.max(2400, Math.floor(60000 / vertWeight));
-    const chunkInstSize = Math.max(1200, Math.min(instPerFrame, Math.floor(44000 / vertWeight)));
+    // Free secondary split quads during export for maximum memory headroom
+    if (this.tiledSplitQuads) {
+      this.clearTiledSplitQuads();
+    }
 
-    let completedTiles = 0;
-    onExportProgress?.(2);
+    for (let idx = 0; idx < orderedChannels.length; idx++) {
+      if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return out;
+      const ch = orderedChannels[idx];
+      const basePct = (idx / totalChannels) * 100;
+      const spanPct = 100 / totalChannels;
 
-    // Row 0 on 2D canvas is TOP (v near 1.0); row gridN-1 is BOTTOM (v near 0.0)
-    for (let row = 0; row < gridN; row++) {
-      for (let col = 0; col < gridN; col++) {
-        if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
+      const isAlreadyInAtlas = idx === 0 && ch === cachedCh && this.tiledAtlasQuads !== null;
 
-        const minU = col / gridN;
-        const spanU = 1 / gridN;
-        const minV = (gridN - 1 - row) / gridN;
-        const spanV = 1 / gridN;
-        const uvRect: [number, number, number, number] = [minU, minV, spanU, spanV];
-
-        this.renderGroundPass(p, seed, tile, style, uvRect);
-
-        if (this.grassRT) {
-          gl.bindFramebuffer(gl.FRAMEBUFFER, this.grassRT.fbo);
-          gl.viewport(0, 0, this.grassRT.size, this.grassRT.size);
-          gl.clearColor(0, 0, 0, 0);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-        }
-
-        const packedQuad = tile
-          ? this.ensurePackedGrassInstances(
-              p,
-              style,
-              slices,
-              seed,
-              uvRect,
-              Boolean(currentView.anim?.active)
-            )
-          : null;
-        const usePacked = packedQuad !== null;
-        const fallbackWrapMul = tile && !usePacked ? 9 : 1;
-        const tileTotalInst = usePacked
-          ? packedQuad.totalInstances
-          : slices.reduce((sum, sl) => sum + sl.count, 0) * fallbackWrapMul;
-
-        let dispatchedSinceYield = 0;
-        let completedInTile = 0;
-        this.bindGrassUniforms(grassProg, p, seed, tile, style, uvRect, currentView.anim, usePacked);
-        for (let s = 0; s < slices.length; s++) {
-          const L = slices[s];
-          const sliceLimit = usePacked ? packedQuad.sliceCounts[s] : L.count;
-          if (sliceLimit <= 0) continue;
-
-          gl.uniform1ui(locSliceIdx, s >>> 0);
-          gl.uniform1f(locSliceZ, L.z);
-          gl.uniform1f(locTBase, L.tBase);
-          gl.uniform1f(locTMid, L.tMid);
-          gl.uniform1f(locTTip, L.tTip);
-          gl.uniform1f(locLenMul, L.lenMul);
-          gl.uniform1f(locWMul, L.wMul);
-          gl.uniform1f(locShadowA, L.shadow);
-          gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
-
-          const skipShadow = L.shadow <= 0.005;
-          const firstVert = skipShadow ? shadowVerts : 0;
-          const drawVerts = skipShadow ? bladeOnlyVerts : vertsPerInstance;
-          const step = usePacked
-            ? chunkInstSize
-            : Math.max(400, Math.floor(chunkInstSize / fallbackWrapMul));
-
-          for (let offset = 0; offset < sliceLimit; offset += step) {
-            if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-            const batch = Math.min(step, sliceLimit - offset);
-            if (usePacked) {
-              gl.vertexAttribIPointer(
-                0,
-                1,
-                gl.UNSIGNED_INT,
-                0,
-                (packedQuad.sliceOffsets[s] + offset) * 4
-              );
-              gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch);
-              dispatchedSinceYield += batch;
-              completedInTile += batch;
-            } else {
-              gl.uniform1ui(locOffset, offset >>> 0);
-              gl.drawArraysInstanced(gl.TRIANGLES, firstVert, drawVerts, batch * fallbackWrapMul);
-              dispatchedSinceYield += batch * fallbackWrapMul;
-              completedInTile += batch * fallbackWrapMul;
+      if (!isAlreadyInAtlas) {
+        const rendered = await new Promise<boolean>((resolve) => {
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (!settled) {
+              settled = true;
+              resolve(ok);
             }
-
-            if (dispatchedSinceYield >= instPerFrame) {
-              if (usePacked) {
-                gl.bindBuffer(gl.ARRAY_BUFFER, null);
-                gl.bindVertexArray(this.emptyVao);
-              }
-              gl.flush();
-              dispatchedSinceYield = 0;
-              const tileFrac = completedInTile / Math.max(1, tileTotalInst);
-              const pct = Math.min(
-                86,
-                Math.max(2, Math.round(((completedTiles + tileFrac) / totalTiles) * 84))
-              );
-              onExportProgress?.(pct);
-              await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-              if (this.disposed || gl.isContextLost() || isCancelled?.()) return {};
-              this.bindGrassUniforms(
-                grassProg,
-                p,
-                seed,
-                tile,
-                style,
-                uvRect,
-                currentView.anim,
-                usePacked
-              );
-              gl.uniform1ui(locSliceIdx, s >>> 0);
-              gl.uniform1f(locSliceZ, L.z);
-              gl.uniform1f(locTBase, L.tBase);
-              gl.uniform1f(locTMid, L.tMid);
-              gl.uniform1f(locTTip, L.tTip);
-              gl.uniform1f(locLenMul, L.lenMul);
-              gl.uniform1f(locWMul, L.wMul);
-              gl.uniform1f(locShadowA, L.shadow);
-              gl.uniform1i(locUpper, L.z > 0.72 ? 1 : 0);
-            }
-          }
-        }
-        if (usePacked) {
-          gl.bindBuffer(gl.ARRAY_BUFFER, null);
-          gl.bindVertexArray(this.emptyVao);
-        }
-
-        this.renderCloverPass(p, seed, tile, style, uvRect, currentView.anim);
-
-        // Composite every requested PBR channel for this quadrant in <0.5ms each!
-        for (const entry of stitchEntries) {
-          this.compositeToCanvas(
+          };
+          const handle = this.renderTiled8kAtlas({
+            scope: 'all',
             style,
-            p,
+            params: p,
             resolution,
             seed,
             tile,
-            { tileGrid: 1, showSeams: false, mapChannel: entry.channel, anim: currentView.anim },
-            tileRes,
-            uvRect
-          );
-          gl.finish();
-          entry.ctx.drawImage(this.canvas, col * tileRes, row * tileRes, tileRes, tileRes);
+            view: { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
+            suppressCanvasComposite: true,
+            onProgress: (prog) => {
+              if (isCancelled?.()) {
+                handle.cancel();
+                finish(false);
+                return;
+              }
+              onExportProgress?.(
+                Math.min(99, Math.max(1, Math.round(basePct + (prog.pct / 100) * spanPct * 0.72)))
+              );
+            },
+            onComplete: () => finish(!isCancelled?.()),
+            onCancel: () => finish(false),
+          });
+        });
+
+        if (!rendered || !this.tiledAtlasQuads || this.disposed || this.gl.isContextLost() || isCancelled?.()) {
+          return out;
         }
-
-        completedTiles++;
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       }
+
+      const encStartPct = isAlreadyInAtlas ? basePct : basePct + spanPct * 0.72;
+      const encSpanPct = isAlreadyInAtlas ? spanPct : spanPct * 0.28;
+
+      const blob = await this.encodeTiledAtlasToPngBlob(
+        this.tiledAtlasQuads!,
+        this.tiledAtlasQuadRes,
+        (encPct) => {
+          onExportProgress?.(
+            Math.min(99, Math.max(1, Math.round(encStartPct + (encPct / 100) * encSpanPct)))
+          );
+        },
+        isCancelled
+      );
+      if (blob) out[ch] = blob;
     }
 
-    const out: Partial<Record<PbrMapChannel, Blob>> = {};
-    for (let i = 0; i < stitchEntries.length; i++) {
-      const entry = stitchEntries[i];
-      if (!this.disposed && !isCancelled?.()) {
-        const blob = await new Promise<Blob | null>((resolve) => {
-          entry.canvas.toBlob((b) => resolve(b), 'image/png');
+    if (restoreAfter && !this.disposed && !this.gl.isContextLost() && !isCancelled?.()) {
+      const wantSplit = currentView.splitChannel ?? null;
+      if (
+        this.tiledAtlasComplete &&
+        this.tiledAtlasChannel === activeChannel &&
+        this.tiledAtlasSize === resolution &&
+        (!wantSplit || this.tiledAtlasSplitChannel === wantSplit)
+      ) {
+        this.presentTiledAtlas(currentView);
+      } else {
+        await new Promise<void>((resolve) => {
+          this.renderDirty({
+            scope: 'all',
+            style,
+            params: p,
+            resolution,
+            seed,
+            tile,
+            view: currentView,
+            onComplete: () => resolve(),
+            onCancel: () => resolve(),
+          });
         });
-        if (blob) out[entry.channel] = blob;
-        onExportProgress?.(Math.min(99, 88 + Math.round(((i + 1) / stitchEntries.length) * 11)));
       }
-      entry.canvas.width = 0;
-      entry.canvas.height = 0;
-    }
-
-    // Invalidate cached FBOs (since they held the last quadrant) and optionally restore full-tile viewport
-    this.hasGround = false;
-    this.hasGrass = false;
-    this.hasClover = false;
-    if (restoreAfter && !this.disposed && !isCancelled?.()) {
-      await new Promise<void>((resolve) => {
-        this.renderDirty({
-          scope: 'all',
-          style,
-          params: p,
-          resolution,
-          workResolution: prevWorkRes || Math.max(512, Math.min(resolution, this.maxTextureSize)),
-          seed,
-          tile,
-          view: currentView,
-          onComplete: () => resolve(),
-        });
-      });
     }
 
     onExportProgress?.(100);
@@ -7145,8 +9440,26 @@ export class WebGLGrassEngine {
 
     const gl = this.gl;
     if (gl.isContextLost()) {
+      this.bakedSessionId++;
       this.bakedFrames = [];
+      this.bakedStreamTex = null;
+      this.bakedStreamBlobs = [];
+      this.bakedTiled8kFrames = [];
+      this.bakedMode = 'none';
+      this.bakedResolution = 0;
       this.bakeFbo = null;
+      this.tiledAtlasFbo = null;
+      this.tiledAtlasQuads = null;
+      this.tiledSplitQuads = null;
+      this.tiledOverviewTex = null;
+      this.tiledOverviewReady = false;
+      this.tiledSplitOverviewTex = null;
+      this.tiledSplitOverviewReady = false;
+      this.tiledSinglePreviewRT = null;
+      this.tiledSingleSplitRT = null;
+      this.tiledAtlasActive = false;
+      this.tiledAtlasReady = false;
+      this.tiledAtlasComplete = false;
       this.terrainRT = null;
       this.weatherNoiseRT = null;
       this.hasWeatherNoise = false;
@@ -7171,9 +9484,14 @@ export class WebGLGrassEngine {
     }
 
     this.clearBakedAnimation();
+    this.clearTiledAtlas();
     if (this.bakeFbo) {
       gl.deleteFramebuffer(this.bakeFbo);
       this.bakeFbo = null;
+    }
+    if (this.tiledAtlasFbo) {
+      gl.deleteFramebuffer(this.tiledAtlasFbo);
+      this.tiledAtlasFbo = null;
     }
 
     deleteRenderTarget(gl, this.terrainRT);
@@ -7221,6 +9539,8 @@ export class WebGLGrassEngine {
     if (this.compositePbrProg) gl.deleteProgram(this.compositePbrProg);
     if (this.downsampleBlitProg) gl.deleteProgram(this.downsampleBlitProg);
     if (this.playbackProg) gl.deleteProgram(this.playbackProg);
+    if (this.tiledPresentProg) gl.deleteProgram(this.tiledPresentProg);
+    if (this.atlasOverviewBlitProg) gl.deleteProgram(this.atlasOverviewBlitProg);
     if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
     this.uniformCache.clear();
   }
