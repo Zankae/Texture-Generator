@@ -15,7 +15,7 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={install}
-        className="inline-flex items-center gap-1.5 rounded-[7px] border border-[#66b858]/45 bg-[#66b858]/15 px-2.5 py-1.5 text-xs font-medium text-[#82d474] transition hover:bg-[#66b858]/25 active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer"
+        className="inline-flex items-center gap-1 rounded-[7px] border border-[#66b858]/45 bg-[#66b858]/15 px-2 py-1 text-[11.5px] font-medium text-[#82d474] transition hover:bg-[#66b858]/25 active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-xs"
         title="Install Texture Generator"
       >
         <Download className="h-3.5 w-3.5" />
@@ -30,7 +30,7 @@ export const PWAInstallButton: React.FC = () => {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="inline-flex items-center gap-1.5 rounded-[7px] border border-[#66b858]/45 bg-[#66b858]/15 px-2.5 py-1.5 text-xs font-medium text-[#82d474] transition hover:bg-[#66b858]/25 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-[7px] border border-[#66b858]/45 bg-[#66b858]/15 px-2 py-1 text-[11.5px] font-medium text-[#82d474] transition hover:bg-[#66b858]/25 whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-xs"
           title="Install on iPad / iPhone"
         >
           <Share className="h-3.5 w-3.5" />

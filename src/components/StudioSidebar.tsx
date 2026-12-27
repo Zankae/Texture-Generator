@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -95,6 +95,15 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
       return acc;
     }, {})
   );
+  // Resizable bottom sheet height percentage on phone (< md)
+  const [mobileHeightPct, setMobileHeightPct] = useState<number>(44);
+  const [isDraggingSheet, setIsDraggingSheet] = useState<boolean>(false);
+  const asideRef = useRef<HTMLElement | null>(null);
+  const dragRef = useRef<{
+    startY: number;
+    startPct: number;
+    parentHeight: number;
+  } | null>(null);
 
   // Auto-open the dedicated style controls panel when user switches into Painterly or Stylized
   useEffect(() => {
@@ -109,6 +118,44 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleSheetPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const parent = asideRef.current?.parentElement;
+    if (!parent) return;
+    const parentHeight = parent.getBoundingClientRect().height;
+    if (parentHeight <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      startY: e.clientY,
+      startPct: mobileHeightPct,
+      parentHeight,
+    };
+    setIsDraggingSheet(true);
+  };
+
+  const handleSheetPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const deltaPct = ((d.startY - e.clientY) / d.parentHeight) * 100;
+    const nextPct = Math.max(12, Math.min(76, d.startPct + deltaPct));
+    setMobileHeightPct(nextPct);
+  };
+
+  const handleSheetPointerUp = () => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setIsDraggingSheet(false);
+    if (mobileHeightPct < 17) {
+      setMobileHeightPct(44);
+      onClose();
+    } else if (mobileHeightPct < 24) {
+      setMobileHeightPct(24);
+    }
+  };
+
+  const handleCycleSheetHeight = () => {
+    setMobileHeightPct((cur) => (cur < 40 ? 44 : cur < 58 ? 64 : 30));
+  };
+
   if (!open) return null;
 
   const visibleSections = SLIDER_SECTIONS.filter(
@@ -117,41 +164,66 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
 
   return (
     <aside
+      ref={asideRef}
+      style={{ '--mobile-sheet-h': `${mobileHeightPct}%` } as React.CSSProperties}
       className={[
-        'z-20 flex shrink-0 flex-col bg-[#0d1110]',
-        'h-[52%] w-full border-t border-[#1f2b24]',
+        'flex shrink-0 flex-col bg-[#0d1110]',
+        'h-[var(--mobile-sheet-h)] w-full border-t border-[#1f2b24]',
         'md:h-full md:w-[296px] md:border-t-0 md:border-r lg:w-[328px]',
+        isDraggingSheet ? 'select-none' : 'transition-[height] duration-150 ease-out md:transition-none',
       ].join(' ')}
       aria-label="Texture Parameters"
     >
-      {/* Compact Header: Preset Dropdown + Live Update + Reset */}
-      <div className="flex shrink-0 flex-col gap-2 border-b border-[#1f2b24] px-3 py-2">
-        <PresetDropdown
-          presets={presets}
-          activePresetId={activePresetId}
-          onSelectPreset={onSelectPreset}
-          onToggleFavorite={onToggleFavoritePreset}
-          onDeletePreset={onDeletePreset}
-          onRequestThumbnail={onRequestThumbnail}
-          onSavePreset={onSavePreset}
+      {/* Mobile Drag-to-Resize Handle Bar (drag to balance viewport vs controls, double-tap to cycle size) */}
+      <div
+        onPointerDown={handleSheetPointerDown}
+        onPointerMove={handleSheetPointerMove}
+        onPointerUp={handleSheetPointerUp}
+        onPointerCancel={handleSheetPointerUp}
+        onDoubleClick={handleCycleSheetHeight}
+        className="flex shrink-0 cursor-ns-resize touch-none items-center justify-center py-1.5 md:hidden"
+        title="Drag to resize controls panel (double-tap to toggle size)"
+        aria-label="Resize controls panel"
+      >
+        <div
+          className={[
+            'h-1 w-10 rounded-full transition-colors',
+            isDraggingSheet ? 'bg-[#82d474]' : 'bg-[#2c3c32]',
+          ].join(' ')}
         />
+      </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <label className="inline-flex cursor-pointer select-none items-center gap-2 text-xs font-medium text-[#c5d4c9]">
+      {/* Compact Header: Single row on phone (< md), stacked 2-row on tablet/desktop (md+) */}
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-[#1f2b24] px-2 pt-0 pb-1.5 md:flex-col md:items-stretch md:gap-2 md:px-3 md:py-2">
+        <div className="min-w-0 flex-1 md:flex-none">
+          <PresetDropdown
+            presets={presets}
+            activePresetId={activePresetId}
+            onSelectPreset={onSelectPreset}
+            onToggleFavorite={onToggleFavoritePreset}
+            onDeletePreset={onDeletePreset}
+            onRequestThumbnail={onRequestThumbnail}
+            onSavePreset={onSavePreset}
+          />
+        </div>
+
+        <div className="flex shrink-0 items-center justify-between gap-1.5 md:gap-2">
+          <label className="inline-flex cursor-pointer select-none items-center gap-1.5 text-[11px] font-medium text-[#c5d4c9] md:gap-2 md:text-xs">
             <input
               type="checkbox"
               checked={liveUpdate}
               onChange={(e) => onToggleLiveUpdate(e.target.checked)}
               className="h-3.5 w-3.5 cursor-pointer accent-[#66b858]"
             />
-            <span>Live Update</span>
+            <span className="md:hidden">Live</span>
+            <span className="hidden md:inline">Live Update</span>
           </label>
 
           <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={onResetAll}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#1f2b24] bg-[#131917] text-[#8a9b90] hover:border-[#2d3e34] hover:text-[#e3ebe5] cursor-pointer"
+              className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[#1f2b24] bg-[#131917] text-[#8a9b90] hover:border-[#2d3e34] hover:text-[#e3ebe5] md:h-7 md:w-7 cursor-pointer"
               title="Reset defaults"
               aria-label="Reset defaults"
             >
@@ -160,7 +232,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#1f2b24] bg-[#131917] text-[#8a9b90] hover:border-[#2d3e34] hover:text-[#e3ebe5] md:hidden cursor-pointer"
+              className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[#1f2b24] bg-[#131917] text-[#8a9b90] hover:border-[#2d3e34] hover:text-[#e3ebe5] md:hidden cursor-pointer"
               title="Hide controls"
               aria-label="Hide controls"
             >
@@ -171,7 +243,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
       </div>
 
       {/* Collapsible Parameter Sections */}
-      <div className="studio-scroll flex-1 overflow-y-auto px-2.5 pt-2 pb-4">
+      <div className="studio-scroll flex-1 overflow-y-auto px-2 pt-1.5 pb-3 md:px-2.5 md:pt-2 md:pb-4">
         {visibleSections.map((sec) => {
           const isOpen = !!openSections[sec.id];
           const visibleSliders = sec.sliders.filter(
@@ -192,12 +264,12 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
           return (
             <div
               key={sec.id}
-              className="mb-2 overflow-hidden rounded-lg border border-[#1f2b24] bg-[#131917]"
+              className="mb-1.5 overflow-hidden rounded-lg border border-[#1f2b24] bg-[#131917] md:mb-2"
             >
               <button
                 type="button"
                 onClick={() => toggleSection(sec.id)}
-                className="flex w-full items-center justify-between px-2.5 py-2 text-left text-xs font-semibold text-[#e3ebe5] transition hover:bg-white/[0.03] cursor-pointer"
+                className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs font-semibold text-[#e3ebe5] transition hover:bg-white/[0.03] md:py-2 cursor-pointer"
               >
                 <span className="flex items-center gap-2">
                   <span>{sec.title}</span>
@@ -240,7 +312,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
               </button>
 
               {isOpen && (
-                <div className="touch-slider-gutter border-t border-[#1f2b24] pl-6 pr-2.5 pt-1 pb-3 lg:px-2.5">
+                <div className="touch-slider-gutter border-t border-[#1f2b24] pl-4 pr-2.5 pt-1 pb-2.5 md:pl-6 md:pb-3 lg:px-2.5">
                   {/* Inline Baked Animation Playback & Loop Controls */}
                   {isAnimSec && animationControls && (
                     <div className="mt-2 mb-3 border-b border-[#1f2b24] pb-3">

@@ -129,7 +129,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -137,10 +137,10 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
-    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
@@ -240,7 +240,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
         type="button"
         onClick={() => setOpen((v) => !v)}
         className={[
-          'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-xs font-medium transition active:translate-y-px whitespace-nowrap',
+          'inline-flex cursor-pointer items-center justify-center gap-1 rounded-[7px] border px-2 py-1 text-[11.5px] font-medium transition active:translate-y-px whitespace-nowrap sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-xs',
           open
             ? 'border-[#66b858]/50 bg-[#66b858]/15 text-[#82d474]'
             : 'border-[#1f2b24] bg-[#131917] text-[#e3ebe5] hover:border-[#2d3e34] hover:bg-[#19221e]',
@@ -263,7 +263,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
       {open && (
         <div
           role="menu"
-          className="studio-scroll fixed top-12 right-2.5 z-50 max-h-[calc(100dvh-64px)] w-[min(378px,calc(100vw-20px))] overflow-y-auto rounded-xl border border-[#26352c] bg-[#0e1311]/98 shadow-[0_20px_50px_rgba(0,0,0,0.78)] backdrop-blur-xl sm:absolute sm:top-full sm:right-0 sm:mt-1.5"
+          className="studio-scroll fixed top-[calc(env(safe-area-inset-top)+5.1rem)] right-2.5 z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-5.75rem)] w-[min(378px,calc(100vw-20px))] overflow-y-auto rounded-xl border border-[#26352c] bg-[#0e1311]/98 shadow-[0_20px_50px_rgba(0,0,0,0.78)] backdrop-blur-xl sm:absolute sm:top-full sm:right-0 sm:mt-14 sm:max-h-[calc(100dvh-118px)]"
         >
           {/* Option 1 & 2: Single PNG + Single Flipbook Sprite Sheet */}
           <div className="space-y-1.5 p-2">

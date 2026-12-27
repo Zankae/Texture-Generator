@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { BookmarkPlus, ChevronDown, Heart, Trash2, X } from 'lucide-react';
 import {
   TEXTURE_STYLE_BY_KEY,
@@ -78,27 +79,27 @@ export function PresetDropdown<T>({
   };
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-1.5">
+    <div ref={containerRef} className="relative flex items-center gap-1 md:gap-1.5">
       {/* Compact Dropdown Trigger */}
       <button
         type="button"
         onClick={() => setMenuOpen((v) => !v)}
-        className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1.5 text-left text-xs font-medium text-[#e3ebe5] transition hover:border-[#2d3e34] hover:bg-[#19221e] cursor-pointer"
+        className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1 text-left text-[11.5px] font-medium text-[#e3ebe5] transition hover:border-[#2d3e34] hover:bg-[#19221e] md:gap-2 md:py-1.5 md:text-xs cursor-pointer"
         aria-expanded={menuOpen}
         aria-haspopup="listbox"
       >
-        <span className="flex min-w-0 items-center gap-2">
+        <span className="flex min-w-0 items-center gap-1.5 md:gap-2">
           {activePreset?.thumbnail ? (
             <img
               src={activePreset.thumbnail}
               alt=""
               className={[
-                'h-5 w-5 shrink-0 rounded-[4px] border border-white/10 object-cover',
+                'h-4.5 w-4.5 shrink-0 rounded-[4px] border border-white/10 object-cover md:h-5 md:w-5',
                 activePreset.resolution <= 128 ? '[image-rendering:pixelated]' : '',
               ].join(' ')}
             />
           ) : (
-            <span className="h-5 w-5 shrink-0 rounded-[4px] border border-dashed border-[#2d3e34] bg-[#0d1110]" />
+            <span className="h-4.5 w-4.5 shrink-0 rounded-[4px] border border-dashed border-[#2d3e34] bg-[#0d1110] md:h-5 md:w-5" />
           )}
           <span className="truncate">
             {activePreset ? activePreset.name : `Presets (${presets.length})`}
@@ -116,11 +117,12 @@ export function PresetDropdown<T>({
       <button
         type="button"
         onClick={openSaveDialog}
-        className="inline-flex shrink-0 items-center gap-1 rounded-[7px] border border-[#66b858]/40 bg-[#66b858]/15 px-2.5 py-1.5 text-xs font-medium text-[#82d474] transition hover:bg-[#66b858]/25 cursor-pointer"
+        className="inline-flex h-6.5 shrink-0 items-center justify-center gap-1 rounded-[7px] border border-[#66b858]/40 bg-[#66b858]/15 px-2 text-xs font-medium text-[#82d474] transition hover:bg-[#66b858]/25 md:h-auto md:px-2.5 md:py-1.5 cursor-pointer"
         title="Save current preset"
+        aria-label="Save current preset"
       >
         <BookmarkPlus className="h-3.5 w-3.5" />
-        <span>Save</span>
+        <span className="hidden md:inline">Save</span>
       </button>
 
       {/* Preset Picker: Centered modal on phone (<md), crisp anchored dropdown on tablet/desktop (md+) */}
@@ -263,12 +265,13 @@ export function PresetDropdown<T>({
         </>
       )}
 
-      {/* Save Preset Modal */}
-      {saveOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-          onClick={() => setSaveOpen(false)}
-        >
+      {/* Save Preset Modal (portaled so it sits above header & all HUD layers) */}
+      {saveOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+            onClick={() => setSaveOpen(false)}
+          >
           <form
             onSubmit={handleSubmitSave}
             onClick={(e) => e.stopPropagation()}
@@ -344,8 +347,9 @@ export function PresetDropdown<T>({
               </button>
             </div>
           </form>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   );
 }

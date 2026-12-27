@@ -95,7 +95,12 @@ input[type="range"].studio-range.studio-range-tod {
     border-width: 2px;
   }
   .touch-slider-gutter {
-    padding-left: 1.65rem;
+    padding-left: 1rem;
+  }
+  @media (min-width: 768px) {
+    .touch-slider-gutter {
+      padding-left: 1.65rem;
+    }
   }
 }
 

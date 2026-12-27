@@ -13,6 +13,8 @@ interface ZoomableCanvasViewportProps {
   topCenterSlot?: React.ReactNode;
   overlaySlot?: React.ReactNode;
   hideZoomHud?: boolean;
+  /** When true on phone (< md), shifts the compact Zoom HUD out of the bottom-right corner so it never collides with Compare/Animation bars */
+  hasBottomHud?: boolean;
   bottomSlot?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -33,6 +35,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   topCenterSlot,
   overlaySlot,
   hideZoomHud = false,
+  hasBottomHud = false,
   bottomSlot,
   children,
 }) => {
@@ -74,7 +77,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
 
     const updateSize = () => {
       const rect = vp.getBoundingClientRect();
-      const pad = rect.width < 520 ? 16 : 32;
+      const pad = rect.width < 520 ? 10 : 32;
       const side = Math.max(120, Math.floor(Math.min(rect.width - pad, rect.height - pad)));
       setFitSide(side);
       setVpSize((prev) =>
@@ -281,9 +284,14 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
       {topLeftSlot}
       {topCenterSlot}
 
-      {/* Minimal Floating Image Zoom HUD */}
+      {/* Minimal Floating Image Zoom HUD (bottom-right on phone to keep top HUD single-row, top-right on tablet/desktop) */}
       {!hideZoomHud && (
-        <div className="absolute top-2.5 right-2.5 z-20 flex items-center">
+        <div
+          className={[
+            'absolute right-2 z-20 flex items-center md:top-2.5 md:right-2.5 md:bottom-auto',
+            hasBottomHud ? 'top-10' : 'bottom-2',
+          ].join(' ')}
+        >
           <div
             className="inline-flex items-center gap-0.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 p-0.5 backdrop-blur-md"
             role="group"
@@ -300,7 +308,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
             <button
               type="button"
               onClick={resetFit}
-              className="min-w-[42px] rounded-[5px] px-1 py-1 text-center font-mono text-[11px] tabular-nums text-[#e3ebe5] transition hover:bg-white/[0.05] cursor-pointer"
+              className="min-w-[38px] rounded-[5px] px-1 py-1 text-center font-mono text-[10.5px] tabular-nums text-[#e3ebe5] transition hover:bg-white/[0.05] sm:min-w-[42px] sm:text-[11px] cursor-pointer"
               title="Reset zoom to fit"
             >
               {Math.round(zoom * 100)}%
@@ -317,7 +325,7 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
             <button
               type="button"
               onClick={zoomPixel1to1}
-              className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-1 text-[11px] font-medium text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#82d474] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-1 text-[10.5px] font-medium text-[#8a9b90] transition hover:bg-white/[0.05] hover:text-[#82d474] sm:text-[11px] cursor-pointer"
               title="Actual pixels (1:1)"
             >
               <Scan className="h-3 w-3" />

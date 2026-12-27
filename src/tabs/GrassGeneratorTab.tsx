@@ -2662,6 +2662,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         <ZoomableCanvasViewport
           textureResolution={resolution}
           hideZoomHud={view3D}
+          hasBottomHud={
+            !view3D && (compareMode !== 'off' || animActive || animBaking || animBakedReady)
+          }
           hardwareCameraMode={resolution > 4096}
           onCameraChange={handleViewportCameraChange}
           stageOverlaySlot={
@@ -2746,21 +2749,39 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             </div>
           }
           topLeftSlot={
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((v) => !v)}
-              className="absolute top-2.5 left-2.5 z-20 hidden items-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] backdrop-blur-md transition hover:border-[#2d3e34] hover:bg-[#19221e] md:inline-flex cursor-pointer"
-              aria-label="Toggle Controls"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-[#82d474]" />
-              <span>Controls</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                className="absolute top-2.5 left-2.5 z-20 hidden items-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917]/90 px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] backdrop-blur-md transition hover:border-[#2d3e34] hover:bg-[#19221e] md:inline-flex cursor-pointer"
+                aria-label="Toggle Controls"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[#82d474]" />
+                <span>Controls</span>
+              </button>
+              {!sidebarOpen &&
+                !view3D &&
+                compareMode === 'off' &&
+                !animActive &&
+                !animBaking &&
+                !animBakedReady && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(true)}
+                    className="absolute bottom-2 left-2 z-20 inline-flex items-center gap-1.5 rounded-[7px] border border-[#24332a] bg-[#131917]/92 px-2.5 py-1.5 text-[11px] font-medium text-[#e3ebe5] shadow-md backdrop-blur-md transition hover:border-[#66b858]/45 hover:bg-[#19221e] md:hidden cursor-pointer"
+                    aria-label="Show Controls"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[#82d474]" />
+                    <span>Controls</span>
+                  </button>
+                )}
+            </>
           }
           topCenterSlot={
             <div
               className={[
-                'absolute left-1/2 z-20 flex max-w-[calc(100%-16px)] -translate-x-1/2 items-center',
-                view3D ? 'top-2.5' : 'top-12 lg:top-2.5',
+                'absolute left-1/2 z-20 flex max-w-[calc(100%-12px)] -translate-x-1/2 items-center sm:max-w-[calc(100%-16px)]',
+                view3D ? 'top-1.5 md:top-2.5' : 'top-1.5 md:top-12 lg:top-2.5',
               ].join(' ')}
             >
               <div
@@ -2780,7 +2801,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                       }}
                       title={`${ch.label} Map — ${ch.description}`}
                       className={[
-                        'cursor-pointer whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-medium transition',
+                        'cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-medium transition sm:px-2 sm:text-[11px]',
                         active
                           ? 'bg-[#66b858]/20 text-[#92e084]'
                           : 'text-[#8a9b90] hover:bg-white/[0.05] hover:text-[#e3ebe5]',
@@ -2832,7 +2853,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   }}
                   title="Interactive 3D PBR Material Preview (Terrain, Sphere, Plane with real height displacement, lighting & 3D animation playback)"
                   className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
                     view3D
                       ? 'bg-[#66b858] text-[#081207]'
                       : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
@@ -2846,7 +2867,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   onClick={handleToggleCompare}
                   title="Split-Screen Material Compare (Live PBR Channel Wipe or Pinned A/B Snapshot)"
                   className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
                     !view3D && compareMode !== 'off'
                       ? 'bg-[#66b858] text-[#081207]'
                       : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
@@ -2874,7 +2895,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                             : 'Bake & play seamless wind loop'
                   }
                   className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 py-1 text-[11px] font-semibold transition',
+                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
                     animBaking
                       ? 'bg-[#d8b765]/22 text-[#f0d484]'
                       : animPlaying
@@ -3073,7 +3094,7 @@ function renderResolutionControl(t: GrassToolbarState) {
         onChange={(e) => t.onSelectResolution(Number(e.target.value) as TextureResolution)}
         aria-label="Resolution"
         title="Texture resolution (16px to 8K)"
-        className="h-[30px] appearance-none rounded-[7px] border border-[#1f2b24] bg-[#131917] py-1 pr-6 pl-2.5 font-mono text-xs font-medium tabular-nums text-[#82d474] outline-none transition hover:border-[#2d3e34] hover:bg-[#19221e] focus:border-[#66b858]/60 cursor-pointer"
+        className="h-[26px] appearance-none rounded-[7px] border border-[#1f2b24] bg-[#131917] py-0.5 pr-5.5 pl-2 font-mono text-[11px] font-medium tabular-nums text-[#82d474] outline-none transition hover:border-[#2d3e34] hover:bg-[#19221e] focus:border-[#66b858]/60 sm:h-[30px] sm:py-1 sm:pr-6 sm:pl-2.5 sm:text-xs cursor-pointer"
       >
         {RESOLUTION_OPTIONS.map((r) => (
           <option
@@ -3085,7 +3106,7 @@ function renderResolutionControl(t: GrassToolbarState) {
           </option>
         ))}
       </select>
-      <ChevronDown className="pointer-events-none absolute right-1.5 h-3.5 w-3.5 text-[#8a9b90]" />
+      <ChevronDown className="pointer-events-none absolute right-1.5 h-3 w-3 text-[#8a9b90] sm:h-3.5 sm:w-3.5" />
     </div>
   );
 }
@@ -3113,7 +3134,7 @@ function renderStyleButtons(t: GrassToolbarState) {
             title={`${st.label} — ${st.subtitle}`}
             aria-pressed={active}
             className={[
-              'inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2 py-1 text-xs font-medium transition whitespace-nowrap shrink-0',
+              'inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium transition whitespace-nowrap shrink-0 sm:px-2 sm:py-1 sm:text-xs',
               active
                 ? activeClasses
                 : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
@@ -3132,7 +3153,7 @@ function renderStyleButtons(t: GrassToolbarState) {
 
 export function renderGrassToolbarControls(t: GrassToolbarState) {
   const btnBase =
-    'inline-flex items-center justify-center gap-1.5 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2.5 py-1.5 text-xs font-medium text-[#e3ebe5] transition hover:border-[#2d3e34] hover:bg-[#19221e] active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer';
+    'inline-flex items-center justify-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1 text-[11px] font-medium text-[#e3ebe5] transition hover:border-[#2d3e34] hover:bg-[#19221e] active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-2.5 sm:py-1.5 sm:text-xs';
   const btnActive = '!border-[#66b858]/45 !bg-[#66b858]/15 !text-[#82d474]';
 
   const styleSwitcher = renderStyleButtons(t);
@@ -3224,7 +3245,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           <button
             type="button"
             onClick={t.onGenerate}
-            className="inline-flex items-center gap-1.5 rounded-[7px] border border-[#82d474] bg-[#66b858] px-3 py-1.5 text-xs font-semibold text-[#081207] transition hover:bg-[#82d474] active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-[7px] border border-[#82d474] bg-[#66b858] px-2.5 py-1 text-[11.5px] font-semibold text-[#081207] transition hover:bg-[#82d474] active:translate-y-px whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-3 sm:py-1.5 sm:text-xs"
           >
             <Play className="h-3 w-3 fill-current" />
             <span>Generate</span>
@@ -3233,7 +3254,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           <button
             type="button"
             onClick={t.onStop}
-            className="inline-flex items-center gap-1.5 rounded-[7px] border border-[#d95c5c]/50 bg-[#d95c5c]/20 px-3 py-1.5 text-xs font-semibold text-[#f08a8a] transition hover:bg-[#d95c5c]/30 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-[7px] border border-[#d95c5c]/50 bg-[#d95c5c]/20 px-2.5 py-1 text-[11.5px] font-semibold text-[#f08a8a] transition hover:bg-[#d95c5c]/30 whitespace-nowrap shrink-0 cursor-pointer sm:gap-1.5 sm:px-3 sm:py-1.5 sm:text-xs"
           >
             <Square className="h-3 w-3 fill-current" />
             <span>Stop</span>
@@ -3257,12 +3278,12 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
       </>
     ),
     mobileSubStrip: (
-      <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto border-t border-[#1f2b24] px-3 py-1.5 lg:hidden">
+      <div className="no-scrollbar flex items-center gap-1 overflow-x-auto border-t border-[#1f2b24] px-2 py-1 sm:gap-1.5 sm:px-3 sm:py-1.5 lg:hidden">
         <button
           type="button"
           onClick={t.onInit}
           disabled={t.isExporting}
-          className={`${btnBase} font-mono text-[11px] font-semibold tracking-wider text-[#b7cabd] hover:border-[#66b858]/45 hover:text-[#92e084] disabled:cursor-not-allowed disabled:opacity-45 sm:hidden`}
+          className={`${btnBase} font-mono text-[10.5px] font-semibold tracking-wider text-[#b7cabd] hover:border-[#66b858]/45 hover:text-[#92e084] disabled:cursor-not-allowed disabled:opacity-45 sm:hidden`}
           title="Initialize clean starting point: 4K Raw grass, 12:00 noon, no flowers/weeds/water/clouds/bare soil/animation"
         >
           INIT
@@ -3284,21 +3305,21 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           className={`${btnBase} ${t.tileGrid > 1 ? btnActive : ''}`}
           title="Cycle tile preview grid (1×1 → 2×2 → 3×3 → 4×4)"
         >
-          <Grid2X2 className="h-3.5 w-3.5" />
+          <Grid2X2 className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           <span className="font-mono tabular-nums">{t.tileGrid}×{t.tileGrid}</span>
         </button>
 
-        <label className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1.5 text-xs text-[#8a9b90]">
+        <label className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] px-2 py-1 text-[11px] text-[#8a9b90] sm:py-1.5 sm:text-xs">
           <input
             type="checkbox"
             checked={t.showSeams}
             onChange={(e) => t.onToggleSeams(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[#66b858]"
+            className="h-3 w-3 accent-[#66b858] sm:h-3.5 sm:w-3.5"
           />
           <span>Seams</span>
         </label>
 
-        <div className="inline-flex shrink-0 items-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] py-1 pr-1.5 pl-2 text-[11px] text-[#8a9b90]">
+        <div className="inline-flex shrink-0 items-center gap-1 rounded-[7px] border border-[#1f2b24] bg-[#131917] py-0.5 pr-1.5 pl-2 text-[11px] text-[#8a9b90] sm:py-1">
           <input
             type="number"
             value={t.seedInput}
@@ -3310,7 +3331,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
               if (e.key === 'Enter') t.onCommitSeed();
             }}
             aria-label="Seed"
-            className="w-14 bg-transparent text-right font-mono text-xs text-[#e3ebe5] outline-none"
+            className="w-13 bg-transparent text-right font-mono text-[11px] text-[#e3ebe5] outline-none sm:w-14 sm:text-xs"
           />
           <button
             type="button"
@@ -3318,7 +3339,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
             className="rounded p-0.5 text-[#8a9b90] hover:text-[#e3ebe5] cursor-pointer"
             aria-label="New seed"
           >
-            <Dices className="h-3.5 w-3.5" />
+            <Dices className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
           </button>
         </div>
       </div>

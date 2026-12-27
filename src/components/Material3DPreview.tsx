@@ -1786,15 +1786,15 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       </div>
 
       {/* Bottom Interactive 3D Material Studio HUD (+ optional Animation Transport bar stacked cleanly above) */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex flex-col items-center gap-2 px-3">
+      <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex flex-col items-center gap-1.5 px-2 sm:bottom-3 sm:gap-2 sm:px-3">
         {hudOverlaySlot && (
-          <div data-hud-interactive="true" className="pointer-events-auto flex justify-center">
+          <div data-hud-interactive="true" className="pointer-events-auto flex max-w-full justify-center">
             {hudOverlaySlot}
           </div>
         )}
         <div
           data-hud-interactive="true"
-          className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md"
+          className="no-scrollbar pointer-events-auto flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md sm:flex-wrap sm:justify-center"
         >
           {/* Mesh Switcher */}
           <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
