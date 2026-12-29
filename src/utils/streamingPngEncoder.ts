@@ -1,9 +1,9 @@
 /**
- * Low-memory streaming 24-bit RGB PNG encoder designed for true 8K (8192×8192) exports
- * on iPadOS / iOS / mobile Safari and desktop browsers without allocating giant
- * 256MB–1.28GB 2D <canvas> backing stores.
+ * Low-memory streaming PNG encoder supporting 8-bit and 16-bit Grayscale / RGB / RGBA
+ * designed for up to true 8K (8192×8192) exports on iPadOS / iOS / mobile Safari and
+ * desktop browsers without allocating giant 256MB–1.28GB 2D <canvas> backing stores.
  *
- * Reads pixels in small horizontal strips (e.g. 128 rows = ~4–7 MB scratch),
+ * Reads pixels in small horizontal strips (e.g. 64–128 rows = ~4–8 MB scratch),
  * applies PNG Sub filtering, and streams through native browser zlib
  * (`CompressionStream('deflate')`) directly into valid PNG IDAT chunks.
  */
@@ -25,7 +25,12 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-function crc32Update(crc: number, bytes: Uint8Array, offset = 0, length = bytes.length - offset): number {
+function crc32Update(
+  crc: number,
+  bytes: Uint8Array,
+  offset = 0,
+  length = bytes.length - offset
+): number {
   let c = crc >>> 0;
   const end = offset + length;
   for (let i = offset; i < end; i++) {
@@ -49,13 +54,22 @@ function makePngChunk(typeStr: string, payload: Uint8Array): Uint8Array<ArrayBuf
   return chunk;
 }
 
-function makeIhdrChunk(width: number, height: number): Uint8Array<ArrayBuffer> {
+export type PngBitDepth = 8 | 16;
+/** 0 = Grayscale, 2 = RGB, 6 = RGBA */
+export type PngColorType = 0 | 2 | 6;
+
+function makeIhdrChunk(
+  width: number,
+  height: number,
+  bitDepth: PngBitDepth = 8,
+  colorType: PngColorType = 2
+): Uint8Array<ArrayBuffer> {
   const data = new Uint8Array(13);
   const view = new DataView(data.buffer);
   view.setUint32(0, width, false);
   view.setUint32(4, height, false);
-  data[8] = 8; // bit depth: 8-bit
-  data[9] = 2; // color type: 2 = Truecolor RGB (lossless opaque, 25% smaller than RGBA)
+  data[8] = bitDepth;
+  data[9] = colorType;
   data[10] = 0; // compression: zlib/deflate
   data[11] = 0; // filter method: standard adaptive
   data[12] = 0; // interlace: none
@@ -76,7 +90,8 @@ export function packRgbaStripToSubFilteredRgb(
   const rowStrideRgb = 1 + width * 3;
   const rowStrideRgba = width * 4;
   const totalBytes = stripHeight * rowStrideRgb;
-  const dst = outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
+  const dst =
+    outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
 
   for (let y = 0; y < stripHeight; y++) {
     const srcRow = flipY ? stripHeight - 1 - y : y;
@@ -122,7 +137,8 @@ export function packSplitRgbaStripToSubFilteredRgb(
   const rowStrideRgb = 1 + width * 3;
   const halfStrideRgba = halfWidth * 4;
   const totalBytes = stripHeight * rowStrideRgb;
-  const dst = outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
+  const dst =
+    outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
 
   for (let y = 0; y < stripHeight; y++) {
     const srcRow = stripHeight - 1 - y; // WebGL readPixels is bottom-up
@@ -170,12 +186,136 @@ export function packSplitRgbaStripToSubFilteredRgb(
   return dst;
 }
 
+/**
+ * Pack a top-to-bottom RGBA strip into PNG scanlines for any supported
+ * (bitDepth: 8|16, colorType: 0|2|6) combination.
+ * When `rg16HeightSource` is true and `bitDepth === 16 && colorType === 0`,
+ * uses `(R = highByte, G = lowByte)` for genuine 65,536-level 16-bit height!
+ */
+export function packRgbaStripToPngScanlines(
+  rgba: Uint8Array,
+  width: number,
+  stripHeight: number,
+  flipY: boolean,
+  bitDepth: PngBitDepth,
+  colorType: PngColorType,
+  outBuf: Uint8Array,
+  rg16HeightSource = false
+): Uint8Array {
+  const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : 4;
+  const bytesPerSample = bitDepth === 16 ? 2 : 1;
+  const bpp = channels * bytesPerSample;
+  const rowStrideOut = 1 + width * bpp;
+  const rowStrideIn = width * 4;
+  const totalBytes = stripHeight * rowStrideOut;
+  const dst =
+    outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
+
+  if (bitDepth === 8 && colorType === 2) {
+    return packRgbaStripToSubFilteredRgb(rgba, width, stripHeight, flipY, dst);
+  }
+
+  for (let y = 0; y < stripHeight; y++) {
+    const srcRow = flipY ? stripHeight - 1 - y : y;
+    let srcIdx = srcRow * rowStrideIn;
+    let dstIdx = y * rowStrideOut;
+
+    if (bitDepth === 8 && colorType === 6) {
+      // Sub filter (bpp = 4)
+      dst[dstIdx++] = 1;
+      let pR = 0;
+      let pG = 0;
+      let pB = 0;
+      let pA = 0;
+      for (let x = 0; x < width; x++) {
+        const r = rgba[srcIdx];
+        const g = rgba[srcIdx + 1];
+        const b = rgba[srcIdx + 2];
+        const a = rgba[srcIdx + 3];
+        srcIdx += 4;
+        dst[dstIdx++] = (r - pR) & 0xff;
+        dst[dstIdx++] = (g - pG) & 0xff;
+        dst[dstIdx++] = (b - pB) & 0xff;
+        dst[dstIdx++] = (a - pA) & 0xff;
+        pR = r;
+        pG = g;
+        pB = b;
+        pA = a;
+      }
+    } else if (bitDepth === 8 && colorType === 0) {
+      // Sub filter (bpp = 1)
+      dst[dstIdx++] = 1;
+      let pY = 0;
+      for (let x = 0; x < width; x++) {
+        const lum = rgba[srcIdx];
+        srcIdx += 4;
+        dst[dstIdx++] = (lum - pY) & 0xff;
+        pY = lum;
+      }
+    } else if (bitDepth === 16 && colorType === 0) {
+      // 16-bit Grayscale, Filter 0 (None) — big-endian [hi, lo]
+      dst[dstIdx++] = 0;
+      if (rg16HeightSource) {
+        for (let x = 0; x < width; x++) {
+          dst[dstIdx++] = rgba[srcIdx];
+          dst[dstIdx++] = rgba[srcIdx + 1];
+          srcIdx += 4;
+        }
+      } else {
+        for (let x = 0; x < width; x++) {
+          const v = rgba[srcIdx];
+          srcIdx += 4;
+          dst[dstIdx++] = v;
+          dst[dstIdx++] = v;
+        }
+      }
+    } else if (bitDepth === 16 && colorType === 2) {
+      // 16-bit RGB, Filter 0 (None) — exact full-range expansion (v * 257 => [v, v])
+      dst[dstIdx++] = 0;
+      for (let x = 0; x < width; x++) {
+        const r = rgba[srcIdx];
+        const g = rgba[srcIdx + 1];
+        const b = rgba[srcIdx + 2];
+        srcIdx += 4;
+        dst[dstIdx++] = r;
+        dst[dstIdx++] = r;
+        dst[dstIdx++] = g;
+        dst[dstIdx++] = g;
+        dst[dstIdx++] = b;
+        dst[dstIdx++] = b;
+      }
+    } else {
+      // 16-bit RGBA, Filter 0 (None)
+      dst[dstIdx++] = 0;
+      for (let x = 0; x < width; x++) {
+        const r = rgba[srcIdx];
+        const g = rgba[srcIdx + 1];
+        const b = rgba[srcIdx + 2];
+        const a = rgba[srcIdx + 3];
+        srcIdx += 4;
+        dst[dstIdx++] = r;
+        dst[dstIdx++] = r;
+        dst[dstIdx++] = g;
+        dst[dstIdx++] = g;
+        dst[dstIdx++] = b;
+        dst[dstIdx++] = b;
+        dst[dstIdx++] = a;
+        dst[dstIdx++] = a;
+      }
+    }
+  }
+
+  return dst;
+}
+
 export interface StreamingPngOptions {
   width: number;
   height: number;
+  bitDepth?: PngBitDepth;
+  colorType?: PngColorType;
   stripHeight?: number;
   /**
-   * Produces PNG-filtered RGB scanline bytes for rows `[topRowY, topRowY + rows)`.
+   * Produces PNG-filtered scanline bytes for rows `[topRowY, topRowY + rows)`.
    * May reuse a caller-owned buffer only if `encodeStreamingPng` copies or consumes it before the next call.
    */
   produceScanlineStrip: (topRowY: number, rows: number) => Uint8Array | null;
@@ -184,21 +324,23 @@ export interface StreamingPngOptions {
 }
 
 /**
- * Stream-encode a full-resolution lossless 24-bit RGB PNG Blob using native
- * `CompressionStream('deflate')` with minimal peak memory (~8–16 MB scratch).
+ * Stream-encode a full-resolution lossless PNG Blob (8-bit or 16-bit, Grayscale / RGB / RGBA)
+ * using native `CompressionStream('deflate')` with minimal peak memory (~8–16 MB scratch).
  */
-export async function encodeStreamingRgbPng(options: StreamingPngOptions): Promise<Blob | null> {
+export async function encodeStreamingPng(options: StreamingPngOptions): Promise<Blob | null> {
   const { width, height, produceScanlineStrip, onProgress, isCancelled } = options;
+  const bitDepth: PngBitDepth = options.bitDepth ?? 8;
+  const colorType: PngColorType = options.colorType ?? 2;
   const stripHeight = Math.max(16, Math.min(height, options.stripHeight ?? 128));
 
-  const parts: BlobPart[] = [PNG_SIGNATURE, makeIhdrChunk(width, height)];
+  const parts: BlobPart[] = [PNG_SIGNATURE, makeIhdrChunk(width, height, bitDepth, colorType)];
 
   if (typeof CompressionStream !== 'undefined') {
     let cs: CompressionStream;
     try {
       cs = new CompressionStream('deflate');
     } catch {
-      return encodeUncompressedZlibPng(options);
+      return encodeUncompressedZlibPng(options, bitDepth, colorType);
     }
 
     const writer = cs.writable.getWriter();
@@ -230,7 +372,7 @@ export async function encodeStreamingRgbPng(options: StreamingPngOptions): Promi
           await drainPromise.catch(() => {});
           return null;
         }
-        // Pass an owned copy of this small (~3 MB) strip to the stream writer
+        // Pass an owned copy of this small strip to the stream writer
         const chunkCopy = new Uint8Array(stripBytes.byteLength);
         chunkCopy.set(stripBytes);
         await writer.write(chunkCopy);
@@ -255,17 +397,26 @@ export async function encodeStreamingRgbPng(options: StreamingPngOptions): Promi
     return new Blob(parts, { type: 'image/png' });
   }
 
-  return encodeUncompressedZlibPng(options);
+  return encodeUncompressedZlibPng(options, bitDepth, colorType);
+}
+
+/** Backwards-compatible alias for 8-bit RGB streaming PNG encoding */
+export function encodeStreamingRgbPng(options: StreamingPngOptions): Promise<Blob | null> {
+  return encodeStreamingPng({ ...options, bitDepth: 8, colorType: 2 });
 }
 
 /**
  * Standards-compliant RFC 1950 zlib stored-block fallback for very old browsers
  * lacking `CompressionStream`. Still avoids allocating an 8K 2D canvas.
  */
-async function encodeUncompressedZlibPng(options: StreamingPngOptions): Promise<Blob | null> {
+async function encodeUncompressedZlibPng(
+  options: StreamingPngOptions,
+  bitDepth: PngBitDepth,
+  colorType: PngColorType
+): Promise<Blob | null> {
   const { width, height, produceScanlineStrip, onProgress, isCancelled } = options;
   const stripHeight = Math.max(16, Math.min(height, options.stripHeight ?? 64));
-  const parts: BlobPart[] = [PNG_SIGNATURE, makeIhdrChunk(width, height)];
+  const parts: BlobPart[] = [PNG_SIGNATURE, makeIhdrChunk(width, height, bitDepth, colorType)];
 
   // Zlib header (CMF=0x78, FLG=0x01)
   parts.push(makePngChunk('IDAT', new Uint8Array([0x78, 0x01])) as Uint8Array<ArrayBuffer>);

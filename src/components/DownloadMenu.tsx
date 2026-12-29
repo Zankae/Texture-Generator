@@ -7,6 +7,7 @@ import {
   FolderArchive,
   Grid3X3,
   ImageDown,
+  Layers,
   X,
 } from 'lucide-react';
 import {
@@ -29,6 +30,18 @@ import {
   type AnimationExportFormat,
   type AnimationExportOptions,
 } from '../utils/animationExport';
+import {
+  CHANNEL_PACK_BY_ID,
+  CHANNEL_PACK_LIST,
+  DEFAULT_EXPORT_FORMAT_OPTIONS,
+  EXPORT_FORMAT_BY_ID,
+  EXPORT_FORMAT_LIST,
+  getExportExtension,
+  type ChannelPackMode,
+  type ExportFormatOptions,
+  type ExportImageFormat,
+  type NormalConvention,
+} from '../utils/exportFormats';
 
 export interface BatchExportTarget {
   resolution: TextureResolution;
@@ -58,9 +71,9 @@ const QUICK_RESOLUTION_BUNDLES: { label: string; items: TextureResolution[] }[] 
 const DEFAULT_SELECTION: TextureResolution[] = [4096, 2048, 1024, 512, 256, 64];
 
 const ANIM_FORMAT_OPTIONS: { id: AnimationExportFormat; label: string; desc: string }[] = [
-  { id: 'sequence', label: 'Frames', desc: 'Numbered PNG sequence inside each resolution folder' },
+  { id: 'sequence', label: 'Frames', desc: 'Numbered image sequence inside each resolution folder' },
   { id: 'flipbook', label: 'Flipbook', desc: 'Single grid sprite sheet PNG per resolution' },
-  { id: 'both', label: 'Both', desc: 'Both PNG frame sequence and flipbook sheet per resolution' },
+  { id: 'both', label: 'Both', desc: 'Both image sequence and flipbook sheet per resolution' },
 ];
 
 interface DownloadMenuProps {
@@ -72,17 +85,23 @@ interface DownloadMenuProps {
   animFps: number;
   animActive: boolean;
   isExporting: boolean;
-  onDownloadActive: () => void;
-  onDownloadFlipbook: (frameCount: number, fps: number) => void;
+  onDownloadActive: (formatOptions: ExportFormatOptions) => void;
+  onDownloadPacked: (formatOptions: ExportFormatOptions) => void;
+  onDownloadFlipbook: (
+    frameCount: number,
+    fps: number,
+    formatOptions: ExportFormatOptions
+  ) => void;
   onDownloadZip: (
     targets: BatchExportTarget[],
     channels: PbrMapChannel[],
-    animation: AnimationExportOptions
+    animation: AnimationExportOptions,
+    formatOptions: ExportFormatOptions
   ) => void;
   onCancelExport: () => void;
 }
 
-export const DownloadMenu: React.FC<DownloadMenuProps> = ({
+export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
   assetPrefix = 'texture',
   activeStyle,
   activeResolution,
@@ -92,6 +111,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
   animActive,
   isExporting,
   onDownloadActive,
+  onDownloadPacked,
   onDownloadFlipbook,
   onDownloadZip,
   onCancelExport,
@@ -103,13 +123,24 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
   const [selectedMaps, setSelectedMaps] = useState<Set<PbrMapChannel>>(
     () => new Set<PbrMapChannel>(['albedo'])
   );
+  const [exportFormat, setExportFormat] = useState<ExportImageFormat>(
+    DEFAULT_EXPORT_FORMAT_OPTIONS.format
+  );
+  const [exportQuality, setExportQuality] = useState<number>(
+    Math.round(DEFAULT_EXPORT_FORMAT_OPTIONS.quality * 100)
+  );
+  const [normalConvention, setNormalConvention] = useState<NormalConvention>(
+    DEFAULT_EXPORT_FORMAT_OPTIONS.normalConvention
+  );
+  const [channelPack, setChannelPack] = useState<ChannelPackMode>(
+    DEFAULT_EXPORT_FORMAT_OPTIONS.channelPack
+  );
   const [includeAnimation, setIncludeAnimation] = useState<boolean>(false);
   const [zipFrames, setZipFrames] = useState<number>(animFrameCount);
   const [zipFps, setZipFps] = useState<number>(animFps);
   const [zipAnimFormat, setZipAnimFormat] = useState<AnimationExportFormat>('sequence');
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Sync default ZIP frame count when user changes it in the Animation panel
   useEffect(() => {
     setZipFrames(animFrameCount);
   }, [animFrameCount]);
@@ -118,7 +149,6 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     setZipFps(animFps);
   }, [animFps]);
 
-  // If the user currently has live animation active when opening Export, default ZIP animation on
   const prevOpenRef = useRef(false);
   useEffect(() => {
     if (open && !prevOpenRef.current && animActive) {
@@ -145,6 +175,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     };
   }, [open]);
 
+  const currentFormatOptions: ExportFormatOptions = {
+    format: exportFormat,
+    quality: exportQuality / 100,
+    normalConvention,
+    channelPack,
+  };
+
   const toggleResolution = (res: TextureResolution) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -158,7 +195,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     setSelectedMaps((prev) => {
       const next = new Set(prev);
       if (next.has(ch)) {
-        if (next.size > 1) next.delete(ch);
+        if (next.size > 1 || channelPack !== 'none') next.delete(ch);
       } else {
         next.add(ch);
       }
@@ -184,7 +221,10 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
     .map((resolution) => ({ resolution }));
 
   const selectedCount = orderedTargets.length;
-  const mapCount = selectedMaps.size;
+  const packedActive = channelPack !== 'none';
+  const packInfo = CHANNEL_PACK_BY_ID[channelPack];
+  const formatInfo = EXPORT_FORMAT_BY_ID[exportFormat];
+  const mapCount = selectedMaps.size + (packedActive ? 1 : 0);
   const perTierFiles = !includeAnimation
     ? mapCount
     : zipAnimFormat === 'sequence'
@@ -192,10 +232,12 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
       : zipAnimFormat === 'flipbook'
         ? mapCount
         : (zipFrames + 1) * mapCount;
-  const totalPngs = selectedCount * perTierFiles;
-  const allPbrSelected = mapCount === PBR_MAP_CHANNELS.length;
+  const totalFiles = selectedCount * perTierFiles;
+  const allPbrSelected = selectedMaps.size === PBR_MAP_CHANNELS.length;
   const activeStyleInfo = TEXTURE_STYLE_BY_KEY[activeStyle];
   const activeMapInfo = PBR_MAP_CHANNEL_BY_ID[activeMapChannel];
+  const activeExt = getExportExtension(exportFormat, false).toUpperCase();
+  const packedExt = getExportExtension(exportFormat, packInfo.needsAlpha).toUpperCase();
 
   const activeFlipbookLayout = computeSafeFlipbookLayout(activeResolution, zipFrames);
   const zipGrid = computeFlipbookGrid(zipFrames);
@@ -211,12 +253,17 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
       selectedMaps.has(id)
     );
     setOpen(false);
-    onDownloadZip(orderedTargets, orderedChannels, {
-      enabled: includeAnimation,
-      frameCount: zipFrames,
-      fps: zipFps,
-      format: zipAnimFormat,
-    });
+    onDownloadZip(
+      orderedTargets,
+      orderedChannels,
+      {
+        enabled: includeAnimation,
+        frameCount: zipFrames,
+        fps: zipFps,
+        format: zipAnimFormat,
+      },
+      currentFormatOptions
+    );
   };
 
   if (isExporting) {
@@ -245,7 +292,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
             ? 'border-[#66b858]/50 bg-[#66b858]/15 text-[#82d474]'
             : 'border-[#1f2b24] bg-[#131917] text-[#e3ebe5] hover:border-[#2d3e34] hover:bg-[#19221e]',
         ].join(' ')}
-        title="Download PNG, Flipbook Sprite Sheet, or Multi-Resolution ZIP Pack"
+        title="Export textures (PNG 8/16-bit, WebP, JPEG, TGA, DirectX/OpenGL Normals, ORM/MaskMap, ZIP)"
         aria-label="Download options"
         aria-expanded={open}
         aria-haspopup="menu"
@@ -263,15 +310,143 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
       {open && (
         <div
           role="menu"
-          className="studio-scroll fixed top-[calc(env(safe-area-inset-top)+5.1rem)] right-2.5 z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-5.75rem)] w-[min(378px,calc(100vw-20px))] overflow-y-auto rounded-xl border border-[#26352c] bg-[#0e1311]/98 shadow-[0_20px_50px_rgba(0,0,0,0.78)] backdrop-blur-xl sm:absolute sm:top-full sm:right-0 sm:mt-14 sm:max-h-[calc(100dvh-118px)]"
+          className="studio-scroll fixed top-[calc(env(safe-area-inset-top)+5.1rem)] right-2.5 z-50 max-h-[calc(100dvh-env(safe-area-inset-top)-5.75rem)] w-[min(392px,calc(100vw-20px))] overflow-y-auto rounded-xl border border-[#26352c] bg-[#0e1311]/98 shadow-[0_20px_50px_rgba(0,0,0,0.78)] backdrop-blur-xl sm:absolute sm:top-full sm:right-0 sm:mt-1.5 sm:max-h-[calc(100dvh-118px)]"
         >
-          {/* Option 1 & 2: Single PNG + Single Flipbook Sprite Sheet */}
+          {/* Format, Normal Convention & Channel Packing Settings */}
+          <div className="space-y-2 border-b border-[#1f2b24] bg-[#0b100e] p-2.5">
+            {/* File Format & Bit Depth */}
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[#9cb0a3]">Format</span>
+                <span className="text-[10px] text-[#73867b]">{formatInfo.label}</span>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {EXPORT_FORMAT_LIST.map((fmt) => {
+                  const active = exportFormat === fmt.id;
+                  return (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      onClick={() => setExportFormat(fmt.id)}
+                      title={fmt.description}
+                      className={[
+                        'cursor-pointer rounded-[5px] border px-1.5 py-1 text-center font-mono text-[10.5px] font-medium transition whitespace-nowrap',
+                        active
+                          ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
+                          : 'border-[#202d25] bg-[#121815] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
+                      ].join(' ')}
+                    >
+                      {fmt.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              {formatInfo.hasQuality && (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <span className="text-[10.5px] text-[#8a9b90]">Quality</span>
+                  <input
+                    type="range"
+                    min={60}
+                    max={100}
+                    step={1}
+                    value={exportQuality}
+                    onChange={(e) => setExportQuality(Number(e.target.value))}
+                    aria-label="Export compression quality"
+                    className="studio-range flex-1"
+                  />
+                  <span className="min-w-[32px] text-right font-mono text-[10.5px] tabular-nums text-[#82d474]">
+                    {exportQuality}%
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Normal Map Convention: OpenGL (+Y) vs DirectX (-Y) */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[#9cb0a3]">Normal Y</span>
+              <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[#202d25] bg-[#121815] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setNormalConvention('opengl')}
+                  title="OpenGL (+Y Green Up) — Blender, Unity, Godot, Three.js"
+                  className={[
+                    'cursor-pointer rounded-[4px] px-2 py-0.5 text-[10.5px] font-medium transition whitespace-nowrap',
+                    normalConvention === 'opengl'
+                      ? 'bg-[#66b858]/22 text-[#93e285]'
+                      : 'text-[#83958a] hover:text-[#dce6df]',
+                  ].join(' ')}
+                >
+                  OpenGL (+Y)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNormalConvention('directx')}
+                  title="DirectX (-Y Green Inverted) — Unreal Engine, 3ds Max, Substance"
+                  className={[
+                    'cursor-pointer rounded-[4px] px-2 py-0.5 text-[10.5px] font-medium transition whitespace-nowrap',
+                    normalConvention === 'directx'
+                      ? 'bg-[#66b858]/22 text-[#93e285]'
+                      : 'text-[#83958a] hover:text-[#dce6df]',
+                  ].join(' ')}
+                >
+                  DirectX (-Y)
+                </button>
+              </div>
+            </div>
+
+            {/* Engine PBR Channel Packing */}
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[#9cb0a3]">
+                  Channel Packing
+                </span>
+                <span className="truncate font-mono text-[9.5px] text-[#73867b]">
+                  {packInfo.channelsSummary}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {CHANNEL_PACK_LIST.map((pack) => {
+                  const active = channelPack === pack.id;
+                  return (
+                    <button
+                      key={pack.id}
+                      type="button"
+                      onClick={() => {
+                        setChannelPack(pack.id);
+                        if (pack.id === 'none') {
+                          setSelectedMaps((prev) =>
+                            prev.size === 0 ? new Set<PbrMapChannel>(['albedo']) : prev
+                          );
+                        }
+                      }}
+                      title={`${pack.label}: ${pack.channelsSummary}`}
+                      className={[
+                        'cursor-pointer rounded-[5px] border px-1.5 py-1 text-center text-[10.5px] font-medium transition whitespace-nowrap',
+                        active
+                          ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
+                          : 'border-[#202d25] bg-[#121815] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
+                      ].join(' ')}
+                    >
+                      {pack.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              {channelPack === 'unity_mask' && exportFormat === 'jpeg' && (
+                <div className="mt-1 text-[10px] text-[#d8b765]">
+                  MaskMap requires alpha and will automatically save as PNG.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Quick Single Exports: Active Map, Optional Packed Map, Flipbook Sheet */}
           <div className="space-y-1.5 p-2">
             <button
               type="button"
               onClick={() => {
                 setOpen(false);
-                onDownloadActive();
+                onDownloadActive(currentFormatOptions);
               }}
               className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f]"
             >
@@ -281,7 +456,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[#e3ebe5]">
-                    Download Active PNG
+                    Download Active {activeExt}
                   </div>
                   <div className="truncate text-[11px] text-[#8a9b90]">
                     {activeStyleInfo.label} ·{' '}
@@ -289,19 +464,53 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                       {formatResolutionLabel(activeResolution)}
                     </span>{' '}
                     · <span className="text-[#c5d6cb]">{activeMapInfo.label}</span>
+                    {activeMapChannel === 'normal' && normalConvention === 'directx'
+                      ? ' (DX)'
+                      : ''}
                   </div>
                 </div>
               </div>
               <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#82d474]">
-                1 PNG
+                {formatInfo.shortLabel}
               </span>
             </button>
+
+            {packedActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onDownloadPacked(currentFormatOptions);
+                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#66b858]/35 bg-[#131f18] px-3 py-2 text-left transition hover:border-[#66b858]/60 hover:bg-[#18271e]"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#66b858]/22 text-[#93e285]">
+                    <Layers className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#e3ebe5]">
+                      Download {packInfo.label}
+                    </div>
+                    <div className="truncate text-[11px] text-[#8a9b90]">
+                      <span className="font-mono tabular-nums text-[#a9c4b0]">
+                        {formatResolutionLabel(activeResolution)}
+                      </span>{' '}
+                      · _{packInfo.fileSuffix}.{packedExt.toLowerCase()}
+                    </div>
+                  </div>
+                </div>
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#93e285]">
+                  Packed
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => {
                 setOpen(false);
-                onDownloadFlipbook(zipFrames, zipFps);
+                onDownloadFlipbook(zipFrames, zipFps, currentFormatOptions);
               }}
               className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f]"
             >
@@ -333,7 +542,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
 
           <div className="border-t border-[#1f2b24]" />
 
-          {/* Option 3: Multi-Resolution · PBR · Animation ZIP Pack Builder */}
+          {/* Multi-Resolution · PBR · Animation ZIP Pack Builder */}
           <div className="flex flex-col p-2.5">
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
@@ -344,7 +553,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="font-mono text-[10.5px] tabular-nums text-[#8a9b90]">
-                  {selectedCount} Res · {totalPngs} PNG
+                  {selectedCount} Res · {totalFiles} {activeExt}
                 </span>
                 {selectedCount > 0 && (
                   <button
@@ -380,7 +589,6 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
 
               {includeAnimation && (
                 <div className="mt-2 space-y-2 border-t border-[#1e2a23] pt-2">
-                  {/* Frame Count */}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] text-[#8a9b90]">Frames</span>
                     <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[#202d25] bg-[#0d1110] p-0.5">
@@ -402,9 +610,8 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     </div>
                   </div>
 
-                  {/* Format: Frames Sequence / Flipbook Sheet / Both */}
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-[#8a9b90]">Format</span>
+                    <span className="text-[11px] text-[#8a9b90]">Layout</span>
                     <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[#202d25] bg-[#0d1110] p-0.5">
                       {ANIM_FORMAT_OPTIONS.map((opt) => (
                         <button
@@ -425,7 +632,6 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     </div>
                   </div>
 
-                  {/* Target FPS Metadata */}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] text-[#8a9b90]">Loop FPS</span>
                     <div className="inline-flex items-center gap-0.5 rounded-[5px] border border-[#202d25] bg-[#0d1110] p-0.5">
@@ -447,14 +653,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     </div>
                   </div>
 
-                  {/* Clean Readable ZIP Folder Layout Preview */}
                   <div className="rounded-md border border-[#1a241e] bg-[#0a0e0c] px-2 py-1.5 font-mono text-[10px] leading-relaxed text-[#8a9b90]">
                     <div className="truncate text-[#a9c4b0]">{previewFolder}/</div>
                     {(zipAnimFormat === 'sequence' || zipAnimFormat === 'both') && (
                       <div className="truncate pl-2.5">
                         {mapCount > 1
-                          ? `albedo/${assetPrefix}_albedo_frame_01..${String(zipFrames).padStart(2, '0')}.png`
-                          : `${assetPrefix}_frame_01..${String(zipFrames).padStart(2, '0')}.png`}
+                          ? `albedo/${assetPrefix}_albedo_frame_01..${String(zipFrames).padStart(2, '0')}.${activeExt.toLowerCase()}`
+                          : `${assetPrefix}_frame_01..${String(zipFrames).padStart(2, '0')}.${activeExt.toLowerCase()}`}
                       </div>
                     )}
                     {(zipAnimFormat === 'flipbook' || zipAnimFormat === 'both') && (
@@ -510,6 +715,15 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                     </button>
                   );
                 })}
+                {packedActive && (
+                  <span
+                    title={`Automatically included: ${packInfo.label} (${packInfo.channelsSummary})`}
+                    className="inline-flex items-center gap-1 rounded-[5px] border border-[#d8b765]/50 bg-[#d8b765]/15 px-2 py-0.5 text-[11px] font-medium text-[#e6c97a]"
+                  >
+                    <Check className="h-2.5 w-2.5 shrink-0" />
+                    <span>+ {packInfo.shortLabel}</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -564,7 +778,7 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
             {/* Download ZIP CTA */}
             <button
               type="button"
-              disabled={selectedCount === 0}
+              disabled={selectedCount === 0 || mapCount === 0}
               onClick={handleTriggerZip}
               className="mt-2.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#82d474] bg-[#66b858] px-3 py-2 text-xs font-semibold text-[#081207] transition hover:bg-[#82d474] active:translate-y-px disabled:cursor-not-allowed disabled:border-[#243129] disabled:bg-[#17201b] disabled:text-[#5b6d62]"
             >
@@ -573,10 +787,10 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
                 {selectedCount === 0
                   ? 'Select at least 1 resolution'
                   : includeAnimation
-                    ? `Download Animated ZIP (${totalPngs} PNGs · ${selectedCount} ${selectedCount === 1 ? 'Res' : 'Sizes'})`
+                    ? `Download Animated ZIP (${totalFiles} ${activeExt}s · ${selectedCount} ${selectedCount === 1 ? 'Res' : 'Sizes'})`
                     : mapCount > 1
-                      ? `Download ZIP (${totalPngs} PNGs · ${mapCount} PBR Maps)`
-                      : `Download ZIP (${totalPngs} ${totalPngs === 1 ? 'image' : 'images'})`}
+                      ? `Download ZIP (${totalFiles} ${activeExt}s · ${mapCount} Maps)`
+                      : `Download ZIP (${totalFiles} ${totalFiles === 1 ? 'image' : 'images'})`}
               </span>
             </button>
           </div>
@@ -584,4 +798,4 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = ({
       )}
     </div>
   );
-};
+});

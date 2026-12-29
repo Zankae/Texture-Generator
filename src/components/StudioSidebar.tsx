@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Lock,
+  LockOpen,
   Pause,
   Play,
   RefreshCw,
@@ -58,13 +60,22 @@ interface StudioSidebarProps {
   textureStyle: TextureStyle;
   params: GrassParams;
   presets: UserPreset<GrassParams>[];
+  builtInPresets: UserPreset<GrassParams>[];
   activePresetId: string | null;
+  lockedParams: ReadonlySet<ParamKey>;
   liveUpdate: boolean;
   animationControls?: SidebarAnimationControls;
   onToggleLiveUpdate: (checked: boolean) => void;
+  onToggleLockParam: (key: ParamKey) => void;
+  onUnlockAllParams: () => void;
   onSelectPreset: (preset: UserPreset<GrassParams>) => void;
   onToggleFavoritePreset: (id: string) => void;
   onDeletePreset: (id: string) => void;
+  onRenamePreset: (id: string, nextName: string) => void;
+  onOverwritePreset: (id: string, thumbnail: string) => void;
+  onDuplicatePreset: (preset: UserPreset<GrassParams>) => void;
+  onExportPresetsJson: () => void;
+  onImportPresetsJson: (jsonText: string) => { importedCount: number; error?: string };
   onRequestThumbnail: () => string;
   onSavePreset: (name: string, favorite: boolean, thumbnail: string) => void;
   onChangeParam: (key: ParamKey, value: number) => void;
@@ -72,25 +83,47 @@ interface StudioSidebarProps {
   onResetAll: () => void;
 }
 
-export const StudioSidebar: React.FC<StudioSidebarProps> = ({
+export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
   open,
   onClose,
   textureStyle,
   params,
   presets,
+  builtInPresets,
   activePresetId,
+  lockedParams,
   liveUpdate,
   animationControls,
   onToggleLiveUpdate,
+  onToggleLockParam,
+  onUnlockAllParams,
   onSelectPreset,
   onToggleFavoritePreset,
   onDeletePreset,
+  onRenamePreset,
+  onOverwritePreset,
+  onDuplicatePreset,
+  onExportPresetsJson,
+  onImportPresetsJson,
   onRequestThumbnail,
   onSavePreset,
   onChangeParam,
   onResetParam,
   onResetAll,
 }) => {
+  const onChangeParamRef = useRef(onChangeParam);
+  onChangeParamRef.current = onChangeParam;
+
+  const sliderChangeHandlers = useMemo(() => {
+    const map = {} as Record<ParamKey, (nextVal: number) => void>;
+    for (const sec of SLIDER_SECTIONS) {
+      for (const s of sec.sliders) {
+        const key = s.key;
+        map[key] = (nextVal: number) => onChangeParamRef.current(key, nextVal);
+      }
+    }
+    return map;
+  }, []);
   const [openSections, setOpenSections] = useState<Record<string, boolean>>(() =>
     SLIDER_SECTIONS.reduce<Record<string, boolean>>((acc, s) => {
       acc[s.id] = s.defaultOpen;
@@ -298,10 +331,16 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
         <div className="min-w-0 flex-1 md:flex-none">
           <PresetDropdown
             presets={presets}
+            builtInPresets={builtInPresets}
             activePresetId={activePresetId}
             onSelectPreset={onSelectPreset}
             onToggleFavorite={onToggleFavoritePreset}
             onDeletePreset={onDeletePreset}
+            onRenamePreset={onRenamePreset}
+            onOverwritePreset={onOverwritePreset}
+            onDuplicatePreset={onDuplicatePreset}
+            onExportPresetsJson={onExportPresetsJson}
+            onImportPresetsJson={onImportPresetsJson}
             onRequestThumbnail={onRequestThumbnail}
             onSavePreset={onSavePreset}
           />
@@ -320,6 +359,18 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
           </label>
 
           <div className="flex items-center gap-1">
+            {lockedParams.size > 0 && (
+              <button
+                type="button"
+                onClick={onUnlockAllParams}
+                className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md border border-[#d8b765]/45 bg-[#d8b765]/12 px-1.5 text-[10.5px] font-medium text-[#e6c97a] transition hover:bg-[#d8b765]/22 md:h-7"
+                title="Unlock all locked parameters"
+                aria-label={`Unlock all ${lockedParams.size} locked parameters`}
+              >
+                <LockOpen className="h-3 w-3" />
+                <span className="font-mono tabular-nums">{lockedParams.size}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onResetAll}
@@ -627,18 +678,49 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                     const val = params[s.key];
                     const isModified = Math.abs(val - DEFAULT_PARAMS[s.key]) > 0.0001;
                     const isTimeOfDay = s.key === 'timeOfDay';
+                    const isLocked = lockedParams.has(s.key);
                     return (
                       <div key={s.key} className="mt-2.5">
                         <div className="mb-1 flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onToggleLockParam(s.key)}
+                              aria-pressed={isLocked}
+                              aria-label={
+                                isLocked
+                                  ? `Unlock ${s.label} for Randomize and Time of Day`
+                                  : `Lock ${s.label} from Randomize and Time of Day`
+                              }
+                              title={
+                                isLocked
+                                  ? 'Locked — protected from Randomize & Time of Day (click to unlock)'
+                                  : 'Unlocked — affected by Randomize & Time of Day (click to lock)'
+                              }
+                              className={[
+                                'inline-flex h-[18px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-[4px] border transition',
+                                isLocked
+                                  ? 'border-[#d8b765]/55 bg-[#d8b765]/18 text-[#e6c97a] hover:bg-[#d8b765]/28'
+                                  : 'border-transparent text-[#586a5f] hover:border-[#26352c] hover:bg-[#19221e] hover:text-[#b7cabd]',
+                              ].join(' ')}
+                            >
+                              {isLocked ? (
+                                <Lock className="h-2.5 w-2.5" />
+                              ) : (
+                                <LockOpen className="h-2.5 w-2.5" />
+                              )}
+                            </button>
                             <span
                               onDoubleClick={() => onResetParam(s.key)}
-                              className="cursor-pointer select-none text-[11.5px] text-[#98a89d] transition hover:text-[#e3ebe5]"
+                              className={[
+                                'cursor-pointer select-none truncate text-[11.5px] transition hover:text-[#e3ebe5]',
+                                isLocked ? 'text-[#e6c97a]' : 'text-[#98a89d]',
+                              ].join(' ')}
                             >
                               {s.label}
                             </span>
                             {isTimeOfDay && (
-                              <span className="rounded bg-[#1a241f] px-1.5 py-0.25 text-[10px] font-medium text-[#8a9b90]">
+                              <span className="shrink-0 rounded bg-[#1a241f] px-1.5 py-0.25 text-[10px] font-medium text-[#8a9b90]">
                                 {getTimeOfDayPhase(val)}
                               </span>
                             )}
@@ -695,7 +777,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                             value={val}
                             ariaLabel={s.label}
                             ariaValueText={s.fmt(val)}
-                            onChange={(nextVal) => onChangeParam(s.key, nextVal)}
+                            onChange={sliderChangeHandlers[s.key]}
                           />
                         )}
                       </div>
@@ -709,4 +791,4 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
       </div>
     </aside>
   );
-};
+});

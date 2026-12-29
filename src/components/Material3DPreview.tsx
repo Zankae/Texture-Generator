@@ -1,8 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Globe, Layers, Mountain, RotateCcw, Square, Sun } from 'lucide-react';
+import {
+  Box,
+  Cloud,
+  Globe,
+  Grid3x3,
+  Hexagon,
+  Layers,
+  Moon,
+  Mountain,
+  RectangleHorizontal,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Sun,
+  Sunrise,
+  Thermometer,
+} from 'lucide-react';
 import type { PbrSnapshotSet } from '../engine/webglGrassEngine';
 
-export type PreviewMeshType = 'terrain' | 'sphere' | 'plane';
+export type PreviewMeshType = 'terrain' | 'sphere' | 'plane' | 'cube' | 'slab' | 'rock';
+export type LightingEnvType = 'studio' | 'golden' | 'overcast' | 'night';
 
 interface Material3DPreviewProps {
   maps: PbrSnapshotSet | null;
@@ -35,7 +52,8 @@ uniform mat4 uViewProj;
 uniform sampler2D uHeightMap;
 uniform float uRepeat;
 uniform float uDispScale;
-uniform float uIsSphere;
+uniform float uUseTriplanar;
+uniform float uTriScale;
 
 out vec3 vWorldPos;
 out vec3 vObjPos;
@@ -46,17 +64,16 @@ out vec2 vUv;
 void main() {
   vec2 uv = aUv * uRepeat;
   float h;
-  if (uIsSphere > 0.5) {
+  if (uUseTriplanar > 0.5) {
     vec3 sn = normalize(aNormal);
     vec3 triW = pow(abs(sn), vec3(10.0));
     triW /= max(0.0001, triW.x + triW.y + triW.z);
-    float triScale = uRepeat * 0.48;
     float sx = sn.x >= 0.0 ? 1.0 : -1.0;
     float sy = sn.y >= 0.0 ? 1.0 : -1.0;
     float sz = sn.z >= 0.0 ? 1.0 : -1.0;
-    vec2 uvX = vec2(-sx * aPos.z, aPos.y) * triScale + 0.5;
-    vec2 uvY = vec2(aPos.x, -sy * aPos.z) * triScale + 0.5;
-    vec2 uvZ = vec2(sz * aPos.x, aPos.y) * triScale + 0.5;
+    vec2 uvX = vec2(-sx * aPos.z, aPos.y) * uTriScale + 0.5;
+    vec2 uvY = vec2(aPos.x, -sy * aPos.z) * uTriScale + 0.5;
+    vec2 uvZ = vec2(sz * aPos.x, aPos.y) * uTriScale + 0.5;
     h =
       textureLod(uHeightMap, uvX, 0.0).r * triW.x +
       textureLod(uHeightMap, uvY, 0.0).r * triW.y +
@@ -96,11 +113,14 @@ uniform vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uRepeat;
-uniform float uIsSphere;
+uniform float uUseTriplanar;
+uniform float uTriScale;
 uniform float uNormalStrength;
 uniform float uPomDepth;
 uniform float uVoxelGrid;
 uniform float uFrostSnow;
+uniform int uLightingEnv;
+uniform float uShowHeatmap;
 
 out vec4 fragColor;
 
@@ -464,7 +484,29 @@ struct SurfaceSample {
   float pomShadow;
   float waterSmooth;
   vec3 snowGlint;
+  float height;
 };
+
+vec3 evalHeightHeatmap(float h) {
+  float t = clamp(h, 0.0, 1.0);
+  vec3 c0 = vec3(0.06, 0.11, 0.24);
+  vec3 c1 = vec3(0.09, 0.44, 0.50);
+  vec3 c2 = vec3(0.22, 0.74, 0.44);
+  vec3 c3 = vec3(0.92, 0.77, 0.27);
+  vec3 c4 = vec3(0.99, 0.96, 0.88);
+  vec3 col = t < 0.25
+    ? mix(c0, c1, t * 4.0)
+    : (t < 0.50
+      ? mix(c1, c2, (t - 0.25) * 4.0)
+      : (t < 0.75
+        ? mix(c2, c3, (t - 0.50) * 4.0)
+        : mix(c3, c4, (t - 0.75) * 4.0)));
+  // Subtle topographic elevation contour lines
+  float band = fract(t * 10.0);
+  float fw = max(fwidth(t * 10.0), 0.02);
+  float line = 1.0 - smoothstep(0.0, fw * 1.4, min(band, 1.0 - band));
+  return mix(col, vec3(0.03, 0.06, 0.09), line * 0.28);
+}
 
 SurfaceSample evalPlanarSurface(
   vec2 baseUv,
@@ -508,6 +550,9 @@ SurfaceSample evalPlanarSurface(
     ? textureLod(uAlbedoMap, uv, 0.0).rgb
     : textureGrad(uAlbedoMap, uv, ddx, ddy).rgb;
   vec3 albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
+  float surfHeight = useVoxelLod
+    ? textureLod(uHeightMap, uv, 0.0).r
+    : textureGrad(uHeightMap, uv, ddx, ddy).r;
   float roughness = clamp(
     useVoxelLod
       ? textureLod(uRoughnessMap, uv, 0.0).r
@@ -563,6 +608,7 @@ SurfaceSample evalPlanarSurface(
   s.pomShadow = pomShadow;
   s.waterSmooth = waterSmooth;
   s.snowGlint = snowGlint;
+  s.height = surfHeight;
   return s;
 }
 
@@ -574,7 +620,7 @@ void main() {
   // Compute screen-space derivatives in uniform control flow for GLSL ES 3.00 compliance
   vec2 ddxUv = dFdx(vUv);
   vec2 ddyUv = dFdy(vUv);
-  float triScale = uRepeat * 0.48;
+  float triScale = uTriScale;
   vec3 dPdx = dFdx(vObjPos) * triScale;
   vec3 dPdy = dFdy(vObjPos) * triScale;
 
@@ -585,9 +631,10 @@ void main() {
   float pomShadow = 1.0;
   float waterSmooth = 0.0;
   vec3 snowGlint = vec3(0.0);
+  float surfHeight = 0.5;
 
-  if (uIsSphere > 0.5) {
-    // Seamless, pole-free triplanar projection across the equal-area spherified cube
+  if (uUseTriplanar > 0.5) {
+    // Seamless, pole-free triplanar projection across closed 3D meshes (Sphere, Cube, Slab, Rock)
     vec3 triW = pow(abs(Ngeom), vec3(10.0));
     triW /= max(0.0001, triW.x + triW.y + triW.z);
 
@@ -602,6 +649,7 @@ void main() {
     float accShadow = 0.0;
     float accWater = 0.0;
     vec3 accGlint = vec3(0.0);
+    float accHeight = 0.0;
     float wSum = 0.0;
 
     if (triW.x > 0.004) {
@@ -619,6 +667,7 @@ void main() {
       accShadow += sX.pomShadow * triW.x;
       accWater += sX.waterSmooth * triW.x;
       accGlint += sX.snowGlint * triW.x;
+      accHeight += sX.height * triW.x;
       wSum += triW.x;
     }
 
@@ -637,6 +686,7 @@ void main() {
       accShadow += sY.pomShadow * triW.y;
       accWater += sY.waterSmooth * triW.y;
       accGlint += sY.snowGlint * triW.y;
+      accHeight += sY.height * triW.y;
       wSum += triW.y;
     }
 
@@ -655,6 +705,7 @@ void main() {
       accShadow += sZ.pomShadow * triW.z;
       accWater += sZ.waterSmooth * triW.z;
       accGlint += sZ.snowGlint * triW.z;
+      accHeight += sZ.height * triW.z;
       wSum += triW.z;
     }
 
@@ -666,6 +717,7 @@ void main() {
     pomShadow = accShadow * invW;
     waterSmooth = accWater * invW;
     snowGlint = accGlint * invW;
+    surfHeight = accHeight * invW;
   } else {
     vec3 T = normalize(vTangent - dot(vTangent, Ngeom) * Ngeom);
     vec3 B = cross(Ngeom, T);
@@ -677,6 +729,70 @@ void main() {
     pomShadow = s.pomShadow;
     waterSmooth = s.waterSmooth;
     snowGlint = s.snowGlint;
+    surfHeight = s.height;
+  }
+
+  // Height Heatmap Inspection Overlay
+  if (uShowHeatmap > 0.5) {
+    vec3 heatCol = evalHeightHeatmap(surfHeight);
+    float ndl = max(dot(N, L), 0.0);
+    float shade = (0.64 + 0.36 * ndl) * (0.72 + 0.28 * ao);
+    fragColor = vec4(clamp(heatCol * shade, 0.0, 1.0), 1.0);
+    return;
+  }
+
+  // Switchable Lighting Environment IBL & directional energy balance
+  vec3 effSunCol = uSunColor;
+  float directBoost = 2.15;
+  vec3 skyCol = vec3(0.46, 0.56, 0.68);
+  vec3 groundCol = vec3(0.14, 0.16, 0.11);
+  float ambScale = 0.52;
+  vec3 reflHorizon = vec3(0.68, 0.77, 0.84);
+  vec3 reflZenith = vec3(0.22, 0.38, 0.60);
+  vec3 cloudCol = vec3(0.86, 0.90, 0.94);
+  float cloudAmt = 0.34;
+  vec3 rimCol = vec3(0.32, 0.44, 0.54);
+  float rimAmt = 0.18;
+
+  if (uLightingEnv == 1) {
+    // Golden Hour: warm raking amber sunlight + peach horizon + twilight-blue zenith
+    effSunCol = vec3(1.18, 0.72, 0.36);
+    directBoost = 2.35;
+    skyCol = vec3(0.56, 0.42, 0.34);
+    groundCol = vec3(0.18, 0.12, 0.08);
+    ambScale = 0.48;
+    reflHorizon = vec3(0.95, 0.58, 0.32);
+    reflZenith = vec3(0.16, 0.24, 0.46);
+    cloudCol = vec3(0.98, 0.74, 0.52);
+    cloudAmt = 0.38;
+    rimCol = vec3(0.36, 0.42, 0.62);
+    rimAmt = 0.22;
+  } else if (uLightingEnv == 2) {
+    // Overcast: soft diffused sky dome, gentle directional fill, rich ambient bounce
+    effSunCol = vec3(0.86, 0.90, 0.94);
+    directBoost = 0.92;
+    skyCol = vec3(0.66, 0.72, 0.76);
+    groundCol = vec3(0.22, 0.24, 0.21);
+    ambScale = 0.92;
+    reflHorizon = vec3(0.76, 0.80, 0.84);
+    reflZenith = vec3(0.54, 0.60, 0.66);
+    cloudCol = vec3(0.86, 0.89, 0.92);
+    cloudAmt = 0.62;
+    rimCol = vec3(0.54, 0.60, 0.65);
+    rimAmt = 0.14;
+  } else if (uLightingEnv == 3) {
+    // Moonlit Night: crisp silver-blue key light, deep indigo sky, luminous cool rim
+    effSunCol = vec3(0.46, 0.64, 0.96);
+    directBoost = 1.28;
+    skyCol = vec3(0.10, 0.16, 0.30);
+    groundCol = vec3(0.03, 0.04, 0.06);
+    ambScale = 0.46;
+    reflHorizon = vec3(0.16, 0.26, 0.44);
+    reflZenith = vec3(0.03, 0.06, 0.15);
+    cloudCol = vec3(0.24, 0.34, 0.52);
+    cloudAmt = 0.22;
+    rimCol = vec3(0.34, 0.54, 0.88);
+    rimAmt = 0.32;
   }
 
   vec3 H = normalize(V + L);
@@ -699,24 +815,20 @@ void main() {
 
   vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001);
   vec3 kD = vec3(1.0) - F;
-  vec3 direct = (kD * albedo / PI + spec) * uSunColor * NdotL * pomShadow;
+  vec3 direct = (kD * albedo / PI + spec) * effSunCol * NdotL * pomShadow;
 
   // Soft wrap subsurface glow for foliage catching direct sun (suppressed on open standing water/ice)
   float foliageMask = 1.0 - waterOrIce;
   float wrapNdotL = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
-  vec3 foliageScatter = albedo * uSunColor * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao * foliageMask;
+  vec3 foliageScatter = albedo * effSunCol * wrapNdotL * (0.04 + 0.08 * pomShadow) * ao * foliageMask;
 
   // Hemisphere sky / ground IBL with physically grounded water & ice Fresnel sky, cloud & sun-glint reflection
   float hemi = N.y * 0.5 + 0.5;
-  vec3 skyCol = vec3(0.46, 0.56, 0.68);
-  vec3 groundCol = vec3(0.14, 0.16, 0.11);
-  vec3 ambientIrr = mix(groundCol, skyCol, hemi) * 0.52;
+  vec3 ambientIrr = mix(groundCol, skyCol, hemi) * ambScale;
 
   vec3 R = reflect(-V, N);
   float rUp = clamp(R.y, 0.0, 1.0);
   float rSun = max(dot(R, L), 0.0);
-  vec3 reflHorizon = vec3(0.68, 0.77, 0.84);
-  vec3 reflZenith = vec3(0.22, 0.38, 0.60);
   vec3 reflSky = mix(reflHorizon, reflZenith, pow(rUp, 0.62));
   // Subtle procedural drifting sky clouds reflected across calm puddles & frozen ice as camera orbits
   float skyCloudBand = smoothstep(
@@ -724,9 +836,10 @@ void main() {
     0.72,
     0.5 + 0.28 * sin(R.x * 5.2 + R.z * 3.1) + 0.22 * cos(R.z * 4.4 - R.x * 2.8)
   ) * smoothstep(0.06, 0.45, rUp);
-  reflSky = mix(reflSky, vec3(0.86, 0.90, 0.94), skyCloudBand * 0.34);
-  // Warm atmospheric sun halo & crisp solar reflection disc on grazing water/ice
-  reflSky += uSunColor * (pow(rSun, 7.0) * 0.42 + pow(rSun, 96.0) * 1.45 * pomShadow);
+  reflSky = mix(reflSky, cloudCol, skyCloudBand * cloudAmt);
+  // Atmospheric sun halo & crisp solar reflection disc on grazing water/ice
+  float sunHaloMul = uLightingEnv == 2 ? 0.22 : (uLightingEnv == 3 ? 0.55 : 1.0);
+  reflSky += effSunCol * (pow(rSun, 7.0) * 0.42 + pow(rSun, 96.0) * 1.45 * pomShadow) * sunHaloMul;
 
   vec3 waterEnv = mix(groundCol * 0.45, reflSky, smoothstep(-0.08, 0.14, R.y));
   vec3 envReflCol = mix(skyCol, waterEnv, waterOrIce);
@@ -741,15 +854,64 @@ void main() {
   vec3 baseAmbientBed = ambientIrr * albedo * mix(1.0, clamp(1.0 - waterEnvWeight.r * 0.65, 0.28, 1.0), waterOrIce);
   vec3 ambient = (baseAmbientBed + envReflCol * envWeight) * mix(ao, mix(ao, 1.0, 0.65), waterOrIce);
 
-  // Subtle cool rim light opposite the sun for 3D silhouette clarity
+  // Rim light opposite the sun for 3D silhouette clarity
   vec3 rimL = normalize(vec3(-L.x, 0.45, -L.z));
   float rimNdotL = max(dot(N, rimL), 0.0);
-  vec3 rim = albedo * vec3(0.32, 0.44, 0.54) * rimNdotL * 0.18 * ao * foliageMask;
+  vec3 rim = albedo * rimCol * rimNdotL * rimAmt * ao * foliageMask;
 
-  vec3 hdr = ambient + direct * 2.15 + foliageScatter + rim + snowGlint;
+  vec3 hdr = ambient + direct * directBoost + foliageScatter + rim + snowGlint * (uLightingEnv == 2 ? 0.4 : 1.0);
   vec3 mapped = acesToneMap(hdr);
   vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
   fragColor = vec4(srgb, 1.0);
+}
+`;
+
+// Displaced quad wireframe overlay shader (hugs active height displacement 1:1)
+const WIRE_3D_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 3) in vec2 aUv;
+
+uniform mat4 uViewProj;
+uniform sampler2D uHeightMap;
+uniform float uRepeat;
+uniform float uDispScale;
+uniform float uUseTriplanar;
+uniform float uTriScale;
+
+void main() {
+  vec2 uv = aUv * uRepeat;
+  float h;
+  if (uUseTriplanar > 0.5) {
+    vec3 sn = normalize(aNormal);
+    vec3 triW = pow(abs(sn), vec3(10.0));
+    triW /= max(0.0001, triW.x + triW.y + triW.z);
+    float sx = sn.x >= 0.0 ? 1.0 : -1.0;
+    float sy = sn.y >= 0.0 ? 1.0 : -1.0;
+    float sz = sn.z >= 0.0 ? 1.0 : -1.0;
+    vec2 uvX = vec2(-sx * aPos.z, aPos.y) * uTriScale + 0.5;
+    vec2 uvY = vec2(aPos.x, -sy * aPos.z) * uTriScale + 0.5;
+    vec2 uvZ = vec2(sz * aPos.x, aPos.y) * uTriScale + 0.5;
+    h =
+      textureLod(uHeightMap, uvX, 0.0).r * triW.x +
+      textureLod(uHeightMap, uvY, 0.0).r * triW.y +
+      textureLod(uHeightMap, uvZ, 0.0).r * triW.z;
+  } else {
+    h = textureLod(uHeightMap, uv, 0.0).r;
+  }
+  vec3 displaced = aPos + aNormal * ((h - 0.5) * uDispScale + 0.0028);
+  gl_Position = uViewProj * vec4(displaced, 1.0);
+}
+`;
+
+const WIRE_3D_FS = `#version 300 es
+precision highp float;
+uniform vec4 uWireColor;
+out vec4 fragColor;
+void main() {
+  fragColor = uWireColor;
 }
 `;
 
@@ -808,6 +970,58 @@ interface MeshBuffers {
   vbo: WebGLBuffer;
   ibo: WebGLBuffer;
   indexCount: number;
+  wireVao: WebGLVertexArrayObject;
+  wireIbo: WebGLBuffer;
+  wireIndexCount: number;
+}
+
+interface MeshGeometryData {
+  vertices: Float32Array;
+  indices: Uint32Array;
+  wireIndices: Uint32Array;
+}
+
+// Build clean quad wireframe line indices (skipping diagonals & downsampling dense grids slightly for crisp legibility)
+function buildGridWireIndices(
+  faceCount: number,
+  segs: number,
+  wireStride = 2
+): Uint32Array {
+  const cols = segs + 1;
+  const vertsPerFace = cols * cols;
+  const lines: number[] = [];
+
+  for (let f = 0; f < faceCount; f++) {
+    const base = f * vertsPerFace;
+    // Horizontal lines along U
+    for (let iv = 0; iv <= segs; iv += wireStride) {
+      for (let iu = 0; iu < segs; iu++) {
+        const a = base + iv * cols + iu;
+        lines.push(a, a + 1);
+      }
+    }
+    if (segs % wireStride !== 0) {
+      for (let iu = 0; iu < segs; iu++) {
+        const a = base + segs * cols + iu;
+        lines.push(a, a + 1);
+      }
+    }
+    // Vertical lines along V
+    for (let iu = 0; iu <= segs; iu += wireStride) {
+      for (let iv = 0; iv < segs; iv++) {
+        const a = base + iv * cols + iu;
+        lines.push(a, a + cols);
+      }
+    }
+    if (segs % wireStride !== 0) {
+      for (let iv = 0; iv < segs; iv++) {
+        const a = base + iv * cols + segs;
+        lines.push(a, a + cols);
+      }
+    }
+  }
+
+  return new Uint32Array(lines);
 }
 
 function terrainHeightFn(x: number, z: number): number {
@@ -819,10 +1033,7 @@ function terrainHeightFn(x: number, z: number): number {
   return mound + wave1 + wave2 + edgeRoll - 0.08;
 }
 
-function buildGridGeometry(segs: number, size: number, rolling: boolean): {
-  vertices: Float32Array;
-  indices: Uint32Array;
-} {
+function buildGridGeometry(segs: number, size: number, rolling: boolean): MeshGeometryData {
   const cols = segs + 1;
   const vertices = new Float32Array(cols * cols * 11);
   const indices = new Uint32Array(segs * segs * 6);
@@ -893,37 +1104,35 @@ function buildGridGeometry(segs: number, size: number, rolling: boolean): {
     }
   }
 
-  return { vertices, indices };
+  const wireIndices = buildGridWireIndices(1, segs, 4);
+  return { vertices, indices, wireIndices };
 }
 
-// Equal-area Spherified Cube geometry: uniform triangle density at poles & equator with zero pinching
-function buildSphereGeometry(faceSegs: number, radius: number): {
-  vertices: Float32Array;
-  indices: Uint32Array;
-} {
-  const faces: Array<{
-    n: [number, number, number];
-    u: [number, number, number];
-    v: [number, number, number];
-  }> = [
-    { n: [1, 0, 0], u: [0, 0, -1], v: [0, 1, 0] },
-    { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0] },
-    { n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, -1] },
-    { n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, 1] },
-    { n: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0] },
-    { n: [0, 0, -1], u: [-1, 0, 0], v: [0, 1, 0] },
-  ];
+const CUBE_FACES: Array<{
+  n: [number, number, number];
+  u: [number, number, number];
+  v: [number, number, number];
+}> = [
+  { n: [1, 0, 0], u: [0, 0, -1], v: [0, 1, 0] },
+  { n: [-1, 0, 0], u: [0, 0, 1], v: [0, 1, 0] },
+  { n: [0, 1, 0], u: [1, 0, 0], v: [0, 0, -1] },
+  { n: [0, -1, 0], u: [1, 0, 0], v: [0, 0, 1] },
+  { n: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0] },
+  { n: [0, 0, -1], u: [-1, 0, 0], v: [0, 1, 0] },
+];
 
+// Equal-area Spherified Cube geometry: uniform triangle density at poles & equator with zero pinching
+function buildSphereGeometry(faceSegs: number, radius: number): MeshGeometryData {
   const cols = faceSegs + 1;
   const vertsPerFace = cols * cols;
-  const vertices = new Float32Array(faces.length * vertsPerFace * 11);
-  const indices = new Uint32Array(faces.length * faceSegs * faceSegs * 6);
+  const vertices = new Float32Array(CUBE_FACES.length * vertsPerFace * 11);
+  const indices = new Uint32Array(CUBE_FACES.length * faceSegs * faceSegs * 6);
 
   let vi = 0;
   let ii = 0;
 
-  for (let f = 0; f < faces.length; f++) {
-    const face = faces[f];
+  for (let f = 0; f < CUBE_FACES.length; f++) {
+    const face = CUBE_FACES[f];
     const baseVert = f * vertsPerFace;
 
     for (let iv = 0; iv <= faceSegs; iv++) {
@@ -949,7 +1158,6 @@ function buildSphereGeometry(faceSegs: number, radius: number): {
         const ny = sy / len;
         const nz = sz / len;
 
-        // Orthogonalized face tangent (shader uses seamless triplanar basis on Sphere)
         const dotUN = face.u[0] * nx + face.u[1] * ny + face.u[2] * nz;
         const rtx = face.u[0] - dotUN * nx;
         const rty = face.u[1] - dotUN * ny;
@@ -986,23 +1194,344 @@ function buildSphereGeometry(faceSegs: number, radius: number): {
     }
   }
 
-  return { vertices, indices };
+  const wireIndices = buildGridWireIndices(CUBE_FACES.length, faceSegs, 3);
+  return { vertices, indices, wireIndices };
+}
+
+// Watertight bevelled rounded box (used for both Cube and thick architectural Slab)
+// Identical smooth outward normals at all shared bevel edges so vertex displacement never cracks
+function buildBevelBoxGeometry(
+  faceSegs: number,
+  hx: number,
+  hy: number,
+  hz: number,
+  bevelRadius: number
+): MeshGeometryData {
+  const r = Math.min(bevelRadius, hx * 0.45, hy * 0.45, hz * 0.45);
+  const ix = Math.max(0.001, hx - r);
+  const iy = Math.max(0.001, hy - r);
+  const iz = Math.max(0.001, hz - r);
+
+  const cols = faceSegs + 1;
+  const vertsPerFace = cols * cols;
+  const vertices = new Float32Array(CUBE_FACES.length * vertsPerFace * 11);
+  const indices = new Uint32Array(CUBE_FACES.length * faceSegs * faceSegs * 6);
+
+  let vi = 0;
+  let ii = 0;
+
+  for (let f = 0; f < CUBE_FACES.length; f++) {
+    const face = CUBE_FACES[f];
+    const baseVert = f * vertsPerFace;
+
+    for (let iv = 0; iv <= faceSegs; iv++) {
+      const vf = iv / faceSegs;
+      const sv = vf * 2 - 1;
+      for (let iu = 0; iu <= faceSegs; iu++) {
+        const uf = iu / faceSegs;
+        const su = uf * 2 - 1;
+
+        const cx = face.n[0] + su * face.u[0] + sv * face.v[0];
+        const cy = face.n[1] + su * face.u[1] + sv * face.v[1];
+        const cz = face.n[2] + su * face.u[2] + sv * face.v[2];
+
+        const px = cx * hx;
+        const py = cy * hy;
+        const pz = cz * hz;
+
+        const kx = Math.max(-ix, Math.min(ix, px));
+        const ky = Math.max(-iy, Math.min(iy, py));
+        const kz = Math.max(-iz, Math.min(iz, pz));
+
+        const dx = px - kx;
+        const dy = py - ky;
+        const dz = pz - kz;
+        const d = Math.hypot(dx, dy, dz) || 1;
+        const nx = dx / d;
+        const ny = dy / d;
+        const nz = dz / d;
+
+        const dotUN = face.u[0] * nx + face.u[1] * ny + face.u[2] * nz;
+        const rtx = face.u[0] - dotUN * nx;
+        const rty = face.u[1] - dotUN * ny;
+        const rtz = face.u[2] - dotUN * nz;
+        const tLen = Math.hypot(rtx, rty, rtz) || 1;
+
+        vertices[vi++] = kx + nx * r;
+        vertices[vi++] = ky + ny * r;
+        vertices[vi++] = kz + nz * r;
+        vertices[vi++] = nx;
+        vertices[vi++] = ny;
+        vertices[vi++] = nz;
+        vertices[vi++] = rtx / tLen;
+        vertices[vi++] = rty / tLen;
+        vertices[vi++] = rtz / tLen;
+        vertices[vi++] = uf;
+        vertices[vi++] = vf;
+      }
+    }
+
+    for (let iv = 0; iv < faceSegs; iv++) {
+      for (let iu = 0; iu < faceSegs; iu++) {
+        const a = baseVert + iv * cols + iu;
+        const b = a + 1;
+        const c = a + cols;
+        const d = c + 1;
+        indices[ii++] = a;
+        indices[ii++] = b;
+        indices[ii++] = c;
+        indices[ii++] = b;
+        indices[ii++] = d;
+        indices[ii++] = c;
+      }
+    }
+  }
+
+  const wireIndices = buildGridWireIndices(CUBE_FACES.length, faceSegs, 3);
+  return { vertices, indices, wireIndices };
+}
+
+function hash3D(ix: number, iy: number, iz: number): number {
+  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 2147483647);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+// Smooth C2 3D value noise in [-1, 1] for deterministic organic rock/boulder sculpting
+function smoothNoise3D(x: number, y: number, z: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fy = y - iy;
+  const fz = z - iz;
+
+  const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+  const uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+  const uz = fz * fz * fz * (fz * (fz * 6 - 15) + 10);
+
+  const c000 = hash3D(ix, iy, iz);
+  const c100 = hash3D(ix + 1, iy, iz);
+  const c010 = hash3D(ix, iy + 1, iz);
+  const c110 = hash3D(ix + 1, iy + 1, iz);
+  const c001 = hash3D(ix, iy, iz + 1);
+  const c101 = hash3D(ix + 1, iy, iz + 1);
+  const c011 = hash3D(ix, iy + 1, iz + 1);
+  const c111 = hash3D(ix + 1, iy + 1, iz + 1);
+
+  const x00 = c000 + (c100 - c000) * ux;
+  const x10 = c010 + (c110 - c010) * ux;
+  const x01 = c001 + (c101 - c001) * ux;
+  const x11 = c011 + (c111 - c011) * ux;
+
+  const y0 = x00 + (x10 - x00) * uy;
+  const y1 = x01 + (x11 - x01) * uy;
+
+  return (y0 + (y1 - y0) * uz) * 2 - 1;
+}
+
+function evalBoulderPoint(ux: number, uy: number, uz: number, radius: number): [number, number, number] {
+  // Multi-octave asymmetrical boulder lobes, faceted rock planes & organic crags
+  const lobe1 = smoothNoise3D(ux * 1.45 + 3.1, uy * 1.45 - 1.8, uz * 1.45 + 2.7);
+  const lobe2 = smoothNoise3D(ux * 2.85 - 5.4, uy * 2.85 + 4.2, uz * 2.85 - 3.1);
+  const crag = smoothNoise3D(ux * 5.6 + 1.9, uy * 5.6 + 6.7, uz * 5.6 - 5.2);
+  const ridge = 1.0 - Math.abs(smoothNoise3D(ux * 2.15 + 7.8, uy * 2.15 - 2.6, uz * 2.15 + 0.9));
+
+  // Asymmetrical mass distribution (natural lopsided boulder silhouette, slightly seated base)
+  const asym =
+    0.11 * Math.sin(ux * 1.9 + 0.6) * Math.cos(uz * 1.5 - 0.5) +
+    0.08 * ux * (uy + 0.25) -
+    0.09 * Math.max(0, -uy - 0.18) * Math.max(0, -uy - 0.18);
+
+  const r =
+    radius *
+    (0.94 + lobe1 * 0.24 + lobe2 * 0.11 + crag * 0.042 + (ridge - 0.52) * 0.14 + asym);
+
+  let x = ux * r * 1.18;
+  let y = uy * r * 0.86;
+  let z = uz * r * 0.98;
+
+  // Subtle sculptural boulder lean
+  x += y * 0.11;
+  z -= x * 0.06;
+
+  // Natural large rock chip cleavage plane: slices off the protruding upper-front lobe
+  // into an almost-flat chipped stone facet with a crisp bevelled fracture rim
+  const cnLen = Math.hypot(0.18, 0.54, 0.822);
+  const cnx = 0.18 / cnLen;
+  const cny = 0.54 / cnLen;
+  const cnz = 0.822 / cnLen;
+  const proj = x * cnx + y * cny + z * cnz;
+
+  // Project onto cleavage plane tangent coordinates so micro-fracture relief stays strictly planar
+  const pxPlanar = x - cnx * proj;
+  const pyPlanar = y - cny * proj;
+  const pzPlanar = z - cnz * proj;
+  const fracture =
+    smoothNoise3D(pxPlanar * 3.8 + 4.2, pyPlanar * 3.8 - 2.1, pzPlanar * 3.8 + 1.5) * 0.018 +
+    smoothNoise3D(pxPlanar * 8.4 - 1.3, pyPlanar * 8.4 + 3.7, pzPlanar * 8.4 - 4.4) * 0.006;
+
+  const planeDist = 0.74 + fracture;
+  const bevelK = 0.085;
+  const h = Math.max(bevelK - Math.abs(proj - planeDist), 0) / bevelK;
+  const clipped = Math.min(proj, planeDist) - h * h * h * bevelK * (1 / 6);
+  const cut = proj - clipped;
+  if (cut > 0) {
+    x -= cnx * cut;
+    y -= cny * cut;
+    z -= cnz * cut;
+  }
+
+  return [x, y, z];
+}
+
+// Asymmetrical bumpy organic Boulder geometry with exact seamless finite-difference normals
+function buildRockGeometry(faceSegs: number, radius: number): MeshGeometryData {
+  const cols = faceSegs + 1;
+  const vertsPerFace = cols * cols;
+  const vertices = new Float32Array(CUBE_FACES.length * vertsPerFace * 11);
+  const indices = new Uint32Array(CUBE_FACES.length * faceSegs * faceSegs * 6);
+  const eps = 0.0045;
+
+  let vi = 0;
+  let ii = 0;
+
+  for (let f = 0; f < CUBE_FACES.length; f++) {
+    const face = CUBE_FACES[f];
+    const baseVert = f * vertsPerFace;
+
+    for (let iv = 0; iv <= faceSegs; iv++) {
+      const vf = iv / faceSegs;
+      const sv = vf * 2 - 1;
+      for (let iu = 0; iu <= faceSegs; iu++) {
+        const uf = iu / faceSegs;
+        const su = uf * 2 - 1;
+
+        const cx = face.n[0] + su * face.u[0] + sv * face.v[0];
+        const cy = face.n[1] + su * face.u[1] + sv * face.v[1];
+        const cz = face.n[2] + su * face.u[2] + sv * face.v[2];
+
+        const x2 = cx * cx;
+        const y2 = cy * cy;
+        const z2 = cz * cz;
+
+        const sx = cx * Math.sqrt(Math.max(0, 1 - y2 * 0.5 - z2 * 0.5 + (y2 * z2) / 3));
+        const sy = cy * Math.sqrt(Math.max(0, 1 - z2 * 0.5 - x2 * 0.5 + (z2 * x2) / 3));
+        const sz = cz * Math.sqrt(Math.max(0, 1 - x2 * 0.5 - y2 * 0.5 + (x2 * y2) / 3));
+        const sLen = Math.hypot(sx, sy, sz) || 1;
+        const ux = sx / sLen;
+        const uy = sy / sLen;
+        const uz = sz / sLen;
+
+        const [px, py, pz] = evalBoulderPoint(ux, uy, uz, radius);
+
+        // Construct tangent basis on unit sphere for continuous cross-seam normals
+        const refX = Math.abs(uy) < 0.9 ? 0 : 1;
+        const refY = Math.abs(uy) < 0.9 ? 1 : 0;
+        const refZ = 0;
+        let t1x = refY * uz - refZ * uy;
+        let t1y = refZ * ux - refX * uz;
+        let t1z = refX * uy - refY * ux;
+        const t1Len = Math.hypot(t1x, t1y, t1z) || 1;
+        t1x /= t1Len;
+        t1y /= t1Len;
+        t1z /= t1Len;
+
+        const t2x = uy * t1z - uz * t1y;
+        const t2y = uz * t1x - ux * t1z;
+        const t2z = ux * t1y - uy * t1x;
+
+        const stepDir = (ax: number, ay: number, az: number): [number, number, number] => {
+          const l = Math.hypot(ax, ay, az) || 1;
+          return evalBoulderPoint(ax / l, ay / l, az / l, radius);
+        };
+
+        const p1p = stepDir(ux + t1x * eps, uy + t1y * eps, uz + t1z * eps);
+        const p1m = stepDir(ux - t1x * eps, uy - t1y * eps, uz - t1z * eps);
+        const p2p = stepDir(ux + t2x * eps, uy + t2y * eps, uz + t2z * eps);
+        const p2m = stepDir(ux - t2x * eps, uy - t2y * eps, uz - t2z * eps);
+
+        const d1x = p1p[0] - p1m[0];
+        const d1y = p1p[1] - p1m[1];
+        const d1z = p1p[2] - p1m[2];
+        const d2x = p2p[0] - p2m[0];
+        const d2y = p2p[1] - p2m[1];
+        const d2z = p2p[2] - p2m[2];
+
+        let nx = d1y * d2z - d1z * d2y;
+        let ny = d1z * d2x - d1x * d2z;
+        let nz = d1x * d2y - d1y * d2x;
+        // Ensure outward normal orientation
+        if (nx * ux + ny * uy + nz * uz < 0) {
+          nx = -nx;
+          ny = -ny;
+          nz = -nz;
+        }
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen;
+        ny /= nLen;
+        nz /= nLen;
+
+        const dotUN = face.u[0] * nx + face.u[1] * ny + face.u[2] * nz;
+        const rtx = face.u[0] - dotUN * nx;
+        const rty = face.u[1] - dotUN * ny;
+        const rtz = face.u[2] - dotUN * nz;
+        const tLen = Math.hypot(rtx, rty, rtz) || 1;
+
+        vertices[vi++] = px;
+        vertices[vi++] = py;
+        vertices[vi++] = pz;
+        vertices[vi++] = nx;
+        vertices[vi++] = ny;
+        vertices[vi++] = nz;
+        vertices[vi++] = rtx / tLen;
+        vertices[vi++] = rty / tLen;
+        vertices[vi++] = rtz / tLen;
+        vertices[vi++] = uf;
+        vertices[vi++] = vf;
+      }
+    }
+
+    for (let iv = 0; iv < faceSegs; iv++) {
+      for (let iu = 0; iu < faceSegs; iu++) {
+        const a = baseVert + iv * cols + iu;
+        const b = a + 1;
+        const c = a + cols;
+        const d = c + 1;
+        indices[ii++] = a;
+        indices[ii++] = b;
+        indices[ii++] = c;
+        indices[ii++] = b;
+        indices[ii++] = d;
+        indices[ii++] = c;
+      }
+    }
+  }
+
+  const wireIndices = buildGridWireIndices(CUBE_FACES.length, faceSegs, 3);
+  return { vertices, indices, wireIndices };
 }
 
 function createMeshBuffers(
   gl: WebGL2RenderingContext,
-  data: { vertices: Float32Array; indices: Uint32Array }
+  data: MeshGeometryData
 ): MeshBuffers {
   const vao = gl.createVertexArray();
   const vbo = gl.createBuffer();
   const ibo = gl.createBuffer();
-  if (!vao || !vbo || !ibo) throw new Error('Failed to create 3D buffers');
+  const wireVao = gl.createVertexArray();
+  const wireIbo = gl.createBuffer();
+  if (!vao || !vbo || !ibo || !wireVao || !wireIbo) {
+    throw new Error('Failed to create 3D buffers');
+  }
+
+  const stride = 11 * 4;
 
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bufferData(gl.ARRAY_BUFFER, data.vertices, gl.STATIC_DRAW);
 
-  const stride = 11 * 4;
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
   gl.enableVertexAttribArray(1);
@@ -1016,7 +1545,28 @@ function createMeshBuffers(
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
   gl.bindVertexArray(null);
 
-  return { vao, vbo, ibo, indexCount: data.indices.length };
+  gl.bindVertexArray(wireVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, stride, 9 * 4);
+
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.wireIndices, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+
+  return {
+    vao,
+    vbo,
+    ibo,
+    indexCount: data.indices.length,
+    wireVao,
+    wireIbo,
+    wireIndexCount: data.wireIndices.length,
+  };
 }
 
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
@@ -1049,10 +1599,16 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
   return prog;
 }
 
-function mat4Perspective(fovyRad: number, aspect: number, near: number, far: number): Float32Array {
+function mat4Perspective(
+  fovyRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+  out = new Float32Array(16)
+): Float32Array {
   const f = 1 / Math.tan(fovyRad / 2);
   const nf = 1 / (near - far);
-  const out = new Float32Array(16);
+  out.fill(0);
   out[0] = f / aspect;
   out[5] = f;
   out[10] = (far + near) * nf;
@@ -1064,7 +1620,8 @@ function mat4Perspective(fovyRad: number, aspect: number, near: number, far: num
 function mat4LookAt(
   eye: [number, number, number],
   center: [number, number, number],
-  up: [number, number, number]
+  up: [number, number, number],
+  out = new Float32Array(16)
 ): Float32Array {
   let zx = eye[0] - center[0];
   let zy = eye[1] - center[1];
@@ -1086,7 +1643,6 @@ function mat4LookAt(
   const yy = zz * xx - zx * xz;
   const yz = zx * xy - zy * xx;
 
-  const out = new Float32Array(16);
   out[0] = xx;
   out[1] = yx;
   out[2] = zx;
@@ -1106,8 +1662,11 @@ function mat4LookAt(
   return out;
 }
 
-function mat4Mul(a: Float32Array, b: Float32Array): Float32Array {
-  const out = new Float32Array(16);
+function mat4Mul(
+  a: Float32Array,
+  b: Float32Array,
+  out = new Float32Array(16)
+): Float32Array {
   for (let col = 0; col < 4; col++) {
     const b0 = b[col * 4];
     const b1 = b[col * 4 + 1];
@@ -1142,6 +1701,9 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   const sunEdgeRef = useRef<HTMLDivElement | null>(null);
 
   const [meshType, setMeshType] = useState<PreviewMeshType>('terrain');
+  const [lightingEnv, setLightingEnv] = useState<LightingEnvType>('studio');
+  const [showWireframe, setShowWireframe] = useState<boolean>(false);
+  const [showHeatmap, setShowHeatmap] = useState<boolean>(false);
   const [repeat, setRepeat] = useState<1 | 2 | 3>(2);
   const [reliefAmount, setReliefAmount] = useState<number>(36);
   const [pomAmount, setPomAmount] = useState<number>(0);
@@ -1167,6 +1729,9 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
   const stateRef = useRef({
     meshType,
+    lightingEnv,
+    showWireframe,
+    showHeatmap,
     repeat,
     reliefAmount,
     pomAmount,
@@ -1180,6 +1745,9 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   });
   stateRef.current = {
     meshType,
+    lightingEnv,
+    showWireframe,
+    showHeatmap,
     repeat,
     reliefAmount,
     pomAmount,
@@ -1192,11 +1760,16 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     animFrameIndex,
   };
 
+  const [contextVersion, setContextVersion] = useState(0);
+  const samplerRef = useRef({ tile, pixelated });
+  samplerRef.current = { tile, pixelated };
+
   type PbrTexSet = Record<'albedo' | 'normal' | 'height' | 'roughness' | 'ao', WebGLTexture>;
 
   const glStateRef = useRef<{
     gl: WebGL2RenderingContext;
     prog: WebGLProgram;
+    wireProg: WebGLProgram;
     sunProg: WebGLProgram;
     emptyVao: WebGLVertexArrayObject;
     meshes: Record<PreviewMeshType, MeshBuffers>;
@@ -1204,6 +1777,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     animFrameTextures: PbrTexSet[];
     hasMaps: boolean;
     needsRedraw: boolean;
+    scheduleRender: () => void;
   } | null>(null);
 
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -1211,12 +1785,14 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   const pinchRef = useRef<{ dist: number; distance: number } | null>(null);
 
   const requestRedraw = () => {
-    if (glStateRef.current) {
-      glStateRef.current.needsRedraw = true;
+    const st = glStateRef.current;
+    if (st) {
+      st.needsRedraw = true;
+      st.scheduleRender();
     }
   };
 
-  // Initialize WebGL2 3D PBR renderer
+  // Initialize WebGL2 3D PBR renderer with on-demand RAF and context loss recovery
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -1236,11 +1812,13 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     if (!gl) return;
 
     let prog: WebGLProgram;
+    let wireProg: WebGLProgram;
     let sunProg: WebGLProgram;
     let emptyVao: WebGLVertexArrayObject | null;
     let meshes: Record<PreviewMeshType, MeshBuffers>;
     try {
       prog = compileProgram(gl, PBR_3D_VS, PBR_3D_FS);
+      wireProg = compileProgram(gl, WIRE_3D_VS, WIRE_3D_FS);
       sunProg = compileProgram(gl, SUN_IND_VS, SUN_IND_FS);
       emptyVao = gl.createVertexArray();
       if (!emptyVao) throw new Error('Failed to create sun indicator VAO');
@@ -1248,6 +1826,9 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
         terrain: createMeshBuffers(gl, buildGridGeometry(112, 2.75, true)),
         sphere: createMeshBuffers(gl, buildSphereGeometry(44, 1.05)),
         plane: createMeshBuffers(gl, buildGridGeometry(112, 2.55, false)),
+        cube: createMeshBuffers(gl, buildBevelBoxGeometry(36, 0.86, 0.86, 0.86, 0.13)),
+        slab: createMeshBuffers(gl, buildBevelBoxGeometry(36, 1.42, 0.92, 0.34, 0.075)),
+        rock: createMeshBuffers(gl, buildRockGeometry(48, 0.98)),
       };
     } catch (err) {
       console.error(err);
@@ -1280,9 +1861,23 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       ao: createTex(),
     };
 
+    let rafId = 0;
+    let disposed = false;
+    let lastTime = performance.now();
+    const projMat = new Float32Array(16);
+    const viewMat = new Float32Array(16);
+    const viewProjMat = new Float32Array(16);
+
+    const scheduleRender = () => {
+      if (disposed || rafId !== 0) return;
+      lastTime = performance.now();
+      rafId = requestAnimationFrame(renderLoop);
+    };
+
     glStateRef.current = {
       gl,
       prog,
+      wireProg,
       sunProg,
       emptyVao,
       meshes,
@@ -1290,32 +1885,28 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       animFrameTextures: [],
       hasMaps: false,
       needsRedraw: true,
+      scheduleRender,
     };
 
-    const resize = () => {
-      const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(128, Math.round(rect.width * dpr));
-      const h = Math.max(128, Math.round(rect.height * dpr));
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
       }
-      if (glStateRef.current) glStateRef.current.needsRedraw = true;
     };
-
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(container);
-
-    let rafId = 0;
-    let lastTime = performance.now();
+    const onContextRestored = () => {
+      setContextVersion((v) => v + 1);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const uViewProj = gl.getUniformLocation(prog, 'uViewProj');
     const uHeightMap = gl.getUniformLocation(prog, 'uHeightMap');
     const uRepeat = gl.getUniformLocation(prog, 'uRepeat');
     const uDispScale = gl.getUniformLocation(prog, 'uDispScale');
-    const uIsSphere = gl.getUniformLocation(prog, 'uIsSphere');
+    const uUseTriplanar = gl.getUniformLocation(prog, 'uUseTriplanar');
+    const uTriScale = gl.getUniformLocation(prog, 'uTriScale');
     const uAlbedoMap = gl.getUniformLocation(prog, 'uAlbedoMap');
     const uNormalMap = gl.getUniformLocation(prog, 'uNormalMap');
     const uRoughnessMap = gl.getUniformLocation(prog, 'uRoughnessMap');
@@ -1327,6 +1918,16 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uPomDepth = gl.getUniformLocation(prog, 'uPomDepth');
     const uVoxelGrid = gl.getUniformLocation(prog, 'uVoxelGrid');
     const uFrostSnow = gl.getUniformLocation(prog, 'uFrostSnow');
+    const uLightingEnv = gl.getUniformLocation(prog, 'uLightingEnv');
+    const uShowHeatmap = gl.getUniformLocation(prog, 'uShowHeatmap');
+
+    const uWireViewProj = gl.getUniformLocation(wireProg, 'uViewProj');
+    const uWireHeightMap = gl.getUniformLocation(wireProg, 'uHeightMap');
+    const uWireRepeat = gl.getUniformLocation(wireProg, 'uRepeat');
+    const uWireDispScale = gl.getUniformLocation(wireProg, 'uDispScale');
+    const uWireUseTriplanar = gl.getUniformLocation(wireProg, 'uUseTriplanar');
+    const uWireTriScale = gl.getUniformLocation(wireProg, 'uTriScale');
+    const uWireColor = gl.getUniformLocation(wireProg, 'uWireColor');
 
     const uSunViewProj = gl.getUniformLocation(sunProg, 'uViewProj');
     const uSunIndPos = gl.getUniformLocation(sunProg, 'uSunPos');
@@ -1335,12 +1936,27 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uSunIndSize = gl.getUniformLocation(sunProg, 'uSize');
     const uSunIndColor = gl.getUniformLocation(sunProg, 'uSunColor');
 
-    const renderLoop = (now: number) => {
-      rafId = requestAnimationFrame(renderLoop);
-      const st = glStateRef.current;
-      if (!st || !st.hasMaps) return;
+    const ENV_INDEX: Record<LightingEnvType, number> = {
+      studio: 0,
+      golden: 1,
+      overcast: 2,
+      night: 3,
+    };
 
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
+    const ENV_CLEAR: Record<LightingEnvType, [number, number, number]> = {
+      studio: [0.038, 0.052, 0.044],
+      golden: [0.072, 0.048, 0.038],
+      overcast: [0.052, 0.064, 0.072],
+      night: [0.020, 0.030, 0.058],
+    };
+
+    const renderLoop = (now: number) => {
+      rafId = 0;
+      if (disposed) return;
+      const st = glStateRef.current;
+      if (!st || !st.hasMaps || gl.isContextLost()) return;
+
+      const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
       lastTime = now;
 
       const cfg = stateRef.current;
@@ -1358,7 +1974,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       gl.disable(gl.CULL_FACE);
-      gl.clearColor(0.038, 0.052, 0.044, 1.0);
+      const [bgR, bgG, bgB] = ENV_CLEAR[cfg.lightingEnv];
+      gl.clearColor(bgR, bgG, bgB, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
       const cam = cameraRef.current;
@@ -1368,9 +1985,14 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
         Math.sin(cam.pitch) * cam.distance,
         Math.cos(cam.yaw) * cosPitch * cam.distance,
       ];
-      const proj = mat4Perspective((42 * Math.PI) / 180, w / Math.max(1, h), 0.1, 40.0);
-      const view = mat4LookAt(eye, [0, cfg.meshType === 'terrain' ? 0.05 : 0, 0], [0, 1, 0]);
-      const viewProj = mat4Mul(proj, view);
+      const proj = mat4Perspective((42 * Math.PI) / 180, w / Math.max(1, h), 0.1, 40.0, projMat);
+      const view = mat4LookAt(
+        eye,
+        [0, cfg.meshType === 'terrain' ? 0.05 : 0, 0],
+        [0, 1, 0],
+        viewMat
+      );
+      const viewProj = mat4Mul(proj, view, viewProjMat);
 
       const baseAz = (cfg.sunAngle * Math.PI) / 180 + (cfg.orbitSun ? cam.sunOrbitPhase : 0);
       const elev = Math.max(0.14, (cfg.sunElevation * Math.PI) / 180);
@@ -1388,7 +2010,20 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const pomNorm = Math.min(1, Math.max(0, cfg.pomAmount / 100));
       const effectiveDisp = reliefNorm * MAX_RELIEF_DISP;
       const normalStrength = 0.55 + reliefNorm * 1.15;
-      const isSphere = cfg.meshType === 'sphere';
+      const useTriplanar =
+        cfg.meshType === 'sphere' ||
+        cfg.meshType === 'cube' ||
+        cfg.meshType === 'slab' ||
+        cfg.meshType === 'rock';
+      const triBaseFactor =
+        cfg.meshType === 'cube'
+          ? 0.58
+          : cfg.meshType === 'slab'
+            ? 0.54
+            : cfg.meshType === 'rock'
+              ? 0.50
+              : 0.48;
+      const triScale = cfg.repeat * triBaseFactor;
       const mesh = st.meshes[cfg.meshType];
       // Scale POM depth naturally with UV tiling so real-world surface depth stays consistent at 1x/2x/3x
       const effectivePomDepth = pomNorm * MAX_POM_DEPTH * (cfg.repeat / 2.0);
@@ -1397,7 +2032,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
       gl.uniform1f(uRepeat, cfg.repeat);
       gl.uniform1f(uDispScale, effectiveDisp);
-      gl.uniform1f(uIsSphere, isSphere ? 1.0 : 0.0);
+      gl.uniform1f(uUseTriplanar, useTriplanar ? 1.0 : 0.0);
+      gl.uniform1f(uTriScale, triScale);
       gl.uniform3f(uCamPos, eye[0], eye[1], eye[2]);
       gl.uniform3f(uSunDir, sunX, sunY, sunZ);
       gl.uniform3f(uSunColor, sunR, sunG, sunB);
@@ -1405,6 +2041,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.uniform1f(uPomDepth, effectivePomDepth);
       gl.uniform1f(uVoxelGrid, cfg.voxelGrid);
       gl.uniform1f(uFrostSnow, cfg.frostSnow);
+      gl.uniform1i(uLightingEnv, ENV_INDEX[cfg.lightingEnv]);
+      gl.uniform1f(uShowHeatmap, cfg.showHeatmap ? 1.0 : 0.0);
 
       const useAnimTex = cfg.animActive && st.animFrameTextures.length > 0;
       const frameCount = st.animFrameTextures.length;
@@ -1433,14 +2071,43 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.bindTexture(gl.TEXTURE_2D, activeTextures.ao);
       gl.uniform1i(uAoMap, 4);
 
+      if (cfg.showWireframe) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+      }
+
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_INT, 0);
       gl.bindVertexArray(null);
 
+      if (cfg.showWireframe) {
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.useProgram(wireProg);
+        gl.uniformMatrix4fv(uWireViewProj, false, viewProj);
+        gl.uniform1i(uWireHeightMap, 2);
+        gl.uniform1f(uWireRepeat, cfg.repeat);
+        gl.uniform1f(uWireDispScale, effectiveDisp);
+        gl.uniform1f(uWireUseTriplanar, useTriplanar ? 1.0 : 0.0);
+        gl.uniform1f(uWireTriScale, triScale);
+        if (cfg.showHeatmap) {
+          gl.uniform4f(uWireColor, 0.05, 0.08, 0.12, 0.55);
+        } else {
+          gl.uniform4f(uWireColor, 0.58, 0.90, 0.54, 0.44);
+        }
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.bindVertexArray(mesh.wireVao);
+        gl.drawElements(gl.LINES, mesh.wireIndexCount, gl.UNSIGNED_INT, 0);
+        gl.bindVertexArray(null);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
+
       // Flat simple orbiting sun indicator (3D depth-tested billboard + edge fallback when off-screen)
       const edgeEl = sunEdgeRef.current;
       if (cfg.orbitSun) {
-        const sunOrbitRadius = isSphere ? 1.56 : 1.78;
+        const sunOrbitRadius = cfg.meshType === 'slab' ? 1.92 : useTriplanar ? 1.62 : 1.78;
         const sx = sunX * sunOrbitRadius;
         const sy = sunY * sunOrbitRadius;
         const sz = sunZ * sunOrbitRadius;
@@ -1489,46 +2156,76 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       } else if (edgeEl) {
         edgeEl.style.opacity = '0';
       }
+      if (cfg.orbitSun || st.needsRedraw) {
+        rafId = requestAnimationFrame(renderLoop);
+      }
     };
 
-    rafId = requestAnimationFrame(renderLoop);
+    const resize = () => {
+      const rect = container.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(128, Math.round(rect.width * dpr));
+      const h = Math.max(128, Math.round(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      if (glStateRef.current) {
+        glStateRef.current.needsRedraw = true;
+        glStateRef.current.scheduleRender();
+      }
+    };
+
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(container);
+    scheduleRender();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      disposed = true;
+      if (rafId !== 0) cancelAnimationFrame(rafId);
       ro.disconnect();
+      canvas.removeEventListener('webglcontextlost', onContextLost, false);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored, false);
       const st = glStateRef.current;
       if (st) {
-        for (const m of Object.values(st.meshes)) {
-          gl.deleteVertexArray(m.vao);
-          gl.deleteBuffer(m.vbo);
-          gl.deleteBuffer(m.ibo);
-        }
-        for (const t of Object.values(st.textures)) {
-          gl.deleteTexture(t);
-        }
-        for (const set of st.animFrameTextures) {
-          for (const t of Object.values(set)) {
+        if (!gl.isContextLost()) {
+          for (const m of Object.values(st.meshes)) {
+            gl.deleteVertexArray(m.vao);
+            gl.deleteVertexArray(m.wireVao);
+            gl.deleteBuffer(m.vbo);
+            gl.deleteBuffer(m.ibo);
+            gl.deleteBuffer(m.wireIbo);
+          }
+          for (const t of Object.values(st.textures)) {
             gl.deleteTexture(t);
           }
+          for (const set of st.animFrameTextures) {
+            for (const t of Object.values(set)) {
+              gl.deleteTexture(t);
+            }
+          }
+          gl.deleteVertexArray(st.emptyVao);
+          gl.deleteProgram(st.sunProg);
+          gl.deleteProgram(st.wireProg);
+          gl.deleteProgram(st.prog);
         }
-        gl.deleteVertexArray(st.emptyVao);
-        gl.deleteProgram(st.sunProg);
-        gl.deleteProgram(st.prog);
         glStateRef.current = null;
       }
     };
-  }, []);
+  }, [contextVersion]);
 
   // Upload updated static PBR texture maps whenever the generator updates
   useEffect(() => {
     const st = glStateRef.current;
-    if (!st || !maps) return;
+    if (!st || !maps || st.gl.isContextLost()) return;
     const { gl, textures } = st;
+    const { tile: curTile, pixelated: curPixelated } = samplerRef.current;
 
     const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
-    const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
+    const wrapMode = curTile ? gl.REPEAT : gl.MIRRORED_REPEAT;
     const minFilter = gl.LINEAR_MIPMAP_LINEAR;
-    const magFilter = gl.NEAREST;
+    const magFilter = curPixelated ? gl.NEAREST : gl.LINEAR;
 
     const prepareSource = (source: HTMLCanvasElement): HTMLCanvasElement => {
       if (source.width <= maxTex && source.height <= maxTex) return source;
@@ -1537,13 +2234,14 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       tmp.height = Math.min(source.height, maxTex);
       const ctx = tmp.getContext('2d', { alpha: false });
       if (ctx) {
-        ctx.imageSmoothingEnabled = !pixelated;
+        ctx.imageSmoothingEnabled = !curPixelated;
         ctx.drawImage(source, 0, 0, tmp.width, tmp.height);
       }
       return tmp;
     };
 
     const upload = (tex: WebGLTexture, source: HTMLCanvasElement) => {
+      if (source.width === 0 || source.height === 0) return;
       const safeSrc = prepareSource(source);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
@@ -1567,7 +2265,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
     st.hasMaps = true;
     st.needsRedraw = true;
-  }, [maps, tile, pixelated]);
+    st.scheduleRender();
+  }, [maps, contextVersion]);
 
   // Upload pre-baked 5-map PBR animation loop frames ONCE into WebGL2 textures for zero-stutter 60fps 3D playback
   useEffect(() => {
@@ -1587,13 +2286,15 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
     if (!animFrames || animFrames.length === 0 || gl.isContextLost()) {
       st.needsRedraw = true;
+      st.scheduleRender();
       return;
     }
 
+    const { tile: curTile, pixelated: curPixelated } = samplerRef.current;
     const maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
-    const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
+    const wrapMode = curTile ? gl.REPEAT : gl.MIRRORED_REPEAT;
     const minFilter = gl.LINEAR_MIPMAP_LINEAR;
-    const magFilter = gl.NEAREST;
+    const magFilter = curPixelated ? gl.NEAREST : gl.LINEAR;
 
     const createUploadedTex = (source: HTMLCanvasElement): WebGLTexture => {
       let safeSrc = source;
@@ -1603,7 +2304,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
         tmp.height = Math.min(source.height, maxTex);
         const ctx = tmp.getContext('2d', { alpha: false });
         if (ctx) {
-          ctx.imageSmoothingEnabled = !pixelated;
+          ctx.imageSmoothingEnabled = !curPixelated;
           ctx.drawImage(source, 0, 0, tmp.width, tmp.height);
         }
         safeSrc = tmp;
@@ -1647,6 +2348,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       st.animFrameTextures = uploaded;
       st.hasMaps = true;
       st.needsRedraw = true;
+      st.scheduleRender();
     } catch {
       for (const set of uploaded) {
         for (const t of Object.values(set)) {
@@ -1655,15 +2357,44 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       }
       st.animFrameTextures = [];
     }
-  }, [animFrames, tile, pixelated]);
+  }, [animFrames, contextVersion]);
+
+  // Fast sampler-only update when tile wrap or pixelated mode changes (zero texture re-upload!)
+  useEffect(() => {
+    const st = glStateRef.current;
+    if (!st || st.gl.isContextLost()) return;
+    const { gl } = st;
+    const wrapMode = tile ? gl.REPEAT : gl.MIRRORED_REPEAT;
+    const magFilter = pixelated ? gl.NEAREST : gl.LINEAR;
+
+    const applyParams = (set: PbrTexSet) => {
+      for (const t of Object.values(set)) {
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
+      }
+    };
+
+    applyParams(st.textures);
+    for (const set of st.animFrameTextures) {
+      applyParams(set);
+    }
+    st.needsRedraw = true;
+    st.scheduleRender();
+  }, [tile, pixelated, contextVersion]);
 
   useEffect(() => {
-    if (meshType !== 'sphere') {
+    const isFlatSheet = meshType === 'terrain' || meshType === 'plane';
+    if (isFlatSheet) {
       cameraRef.current.pitch = Math.min(1.48, Math.max(0.12, cameraRef.current.pitch));
     }
     requestRedraw();
   }, [
     meshType,
+    lightingEnv,
+    showWireframe,
+    showHeatmap,
     repeat,
     reliefAmount,
     pomAmount,
@@ -1694,7 +2425,11 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button, input, [data-hud-interactive]')) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/detached pointer capture errors
+    }
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size === 2) {
@@ -1731,9 +2466,10 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     } else if (pointersRef.current.size === 1 && dragRef.current) {
       const dx = e.clientX - dragRef.current.x;
       const dy = e.clientY - dragRef.current.y;
-      const isFreeSphere = stateRef.current.meshType === 'sphere';
-      const minPitch = isFreeSphere ? -1.52 : 0.12;
-      const maxPitch = isFreeSphere ? 1.52 : 1.48;
+      const m = stateRef.current.meshType;
+      const isFreeOrbit = m === 'sphere' || m === 'cube' || m === 'slab' || m === 'rock';
+      const minPitch = isFreeOrbit ? -1.52 : 0.12;
+      const maxPitch = isFreeOrbit ? 1.52 : 1.48;
       cameraRef.current.yaw = dragRef.current.yaw - dx * 0.008;
       cameraRef.current.pitch = Math.min(
         maxPitch,
@@ -1745,7 +2481,16 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size === 0) {
+    if (pointersRef.current.size === 1) {
+      const remaining = Array.from(pointersRef.current.values())[0];
+      dragRef.current = {
+        x: remaining.x,
+        y: remaining.y,
+        yaw: cameraRef.current.yaw,
+        pitch: cameraRef.current.pitch,
+      };
+      pinchRef.current = null;
+    } else if (pointersRef.current.size === 0) {
       dragRef.current = null;
       pinchRef.current = null;
     }
@@ -1753,9 +2498,17 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
   const resetCamera = () => {
     cameraRef.current.yaw = 0.58;
-    cameraRef.current.pitch = 0.62;
-    cameraRef.current.distance = 3.15;
+    cameraRef.current.pitch = meshType === 'slab' ? 0.24 : 0.58;
+    cameraRef.current.distance = meshType === 'slab' ? 3.55 : 3.15;
     requestRedraw();
+  };
+
+  const selectMesh = (next: PreviewMeshType) => {
+    setMeshType(next);
+    if (next === 'slab' && cameraRef.current.distance < 3.4) {
+      cameraRef.current.distance = 3.55;
+      cameraRef.current.pitch = Math.min(cameraRef.current.pitch, 0.34);
+    }
   };
 
   const btnBase =
@@ -1786,15 +2539,17 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       </div>
 
       {/* Bottom Interactive 3D Material Studio HUD (+ optional Animation Transport bar stacked cleanly above) */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-3.5 z-20 flex flex-col items-center gap-1.5 px-2 sm:bottom-3.5 sm:gap-2 sm:px-3">
+      <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex flex-col items-center gap-1.5 px-2 sm:bottom-3.5 sm:px-3">
         {hudOverlaySlot && (
           <div data-hud-interactive="true" className="pointer-events-auto flex max-w-full justify-center">
             {hudOverlaySlot}
           </div>
         )}
+
+        {/* Row 1: Geometry Meshes, Lighting Environments & Inspection Overlays */}
         <div
           data-hud-interactive="true"
-          className="no-scrollbar pointer-events-auto flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md sm:flex-wrap sm:justify-center"
+          className="no-scrollbar pointer-events-auto flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_10px_28px_rgba(0,0,0,0.6)] backdrop-blur-md sm:flex-wrap sm:justify-center"
         >
           {/* Mesh Switcher */}
           <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
@@ -1803,12 +2558,15 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
                 { id: 'terrain', label: 'Terrain', icon: Mountain },
                 { id: 'sphere', label: 'Sphere', icon: Globe },
                 { id: 'plane', label: 'Plane', icon: Square },
+                { id: 'cube', label: 'Cube', icon: Box },
+                { id: 'slab', label: 'Slab', icon: RectangleHorizontal },
+                { id: 'rock', label: 'Rock', icon: Hexagon },
               ] as const
             ).map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
                 type="button"
-                onClick={() => setMeshType(id)}
+                onClick={() => selectMesh(id)}
                 className={[
                   btnBase,
                   meshType === id
@@ -1822,8 +2580,78 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
             ))}
           </div>
 
-          <div className="mx-0.5 hidden h-4 w-px bg-[#223028] sm:block" />
+          <div className="mx-0.5 h-4 w-px shrink-0 bg-[#223028]" />
 
+          {/* Lighting Environment Switcher */}
+          <div
+            className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5"
+            title="Switch 3D lighting environment"
+          >
+            {(
+              [
+                { id: 'studio', label: 'Studio', icon: Sparkles },
+                { id: 'golden', label: 'Golden', icon: Sunrise },
+                { id: 'overcast', label: 'Overcast', icon: Cloud },
+                { id: 'night', label: 'Night', icon: Moon },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setLightingEnv(id)}
+                className={[
+                  btnBase,
+                  lightingEnv === id
+                    ? 'bg-[#66b858]/20 text-[#8fe082]'
+                    : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+                ].join(' ')}
+              >
+                <Icon className="h-3 w-3" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="mx-0.5 h-4 w-px shrink-0 bg-[#223028]" />
+
+          {/* Inspection Overlays */}
+          <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
+            <button
+              type="button"
+              onClick={() => setShowWireframe((v) => !v)}
+              className={[
+                btnBase,
+                showWireframe
+                  ? 'bg-[#66b858]/22 text-[#92e084]'
+                  : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+              ].join(' ')}
+              title="Toggle displaced mesh wireframe overlay"
+            >
+              <Grid3x3 className="h-3 w-3" />
+              <span>Wire</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowHeatmap((v) => !v)}
+              className={[
+                btnBase,
+                showHeatmap
+                  ? 'bg-[#d4a858]/22 text-[#f0cb7e]'
+                  : 'text-[#8a9b90] hover:bg-white/[0.04] hover:text-[#e3ebe5]',
+              ].join(' ')}
+              title="Toggle topographic elevation height heatmap overlay"
+            >
+              <Thermometer className="h-3 w-3" />
+              <span>Height</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Tiling, Relief, POM, Orbit Sun & Reset */}
+        <div
+          data-hud-interactive="true"
+          className="no-scrollbar pointer-events-auto flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-[9px] border border-[#223028] bg-[#0e1411]/90 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.65)] backdrop-blur-md sm:flex-wrap sm:justify-center"
+        >
           {/* Tile Repeat */}
           <div className="inline-flex items-center gap-0.5 rounded-[6px] bg-[#090d0b] p-0.5">
             {([1, 2, 3] as const).map((r) => (

@@ -7,9 +7,15 @@ import type {
   TileGridSize,
 } from './schema';
 import {
-  encodeStreamingRgbPng,
-  packSplitRgbaStripToSubFilteredRgb,
-} from '../utils/streamingPngEncoder';
+  DEFAULT_EXPORT_FORMAT_OPTIONS,
+  encodeStreamingRgbaToFormat,
+  resolveExportFormatForTarget,
+  transformRgbaBufferInPlace,
+  type ExportFormatOptions,
+} from '../utils/exportFormats';
+
+export type ExportMapKey = PbrMapChannel | 'packed';
+type InternalRenderChannel = PbrMapChannel | 'height16' | 'orm';
 
 /**
  * Detect memory-constrained / Apple mobile-class GPUs (iPadOS 13+ reports Macintosh UA with touch points).
@@ -55,6 +61,8 @@ export interface RenderViewOptions {
   tileGrid: TileGridSize;
   showSeams: boolean;
   mapChannel?: PbrMapChannel;
+  /** Internal export-only override ('height16' for 16-bit height, 'orm' for packed ORM/MaskMap) */
+  internalChannelOverride?: InternalRenderChannel;
   /** Optional secondary PBR channel rendered on the right half of the split-screen wipe */
   splitChannel?: PbrMapChannel | null;
   /** Normalized horizontal split wipe position in [0..1] */
@@ -120,11 +128,13 @@ function styleToInt(style: TextureStyle): number {
   return 0;
 }
 
-function mapChannelToInt(ch?: PbrMapChannel): number {
+function mapChannelToInt(ch?: InternalRenderChannel): number {
   if (ch === 'normal') return 1;
   if (ch === 'height') return 2;
   if (ch === 'roughness') return 3;
   if (ch === 'ao') return 4;
+  if (ch === 'height16') return 5;
+  if (ch === 'orm') return 6;
   return 0;
 }
 
@@ -3885,9 +3895,9 @@ void main() {
   DrySurface ds = evalDrySurface(uv, wrappedWorld);
   WeatherField wf = evalWeatherFull(wrappedWorld, ds);
 
-  // Sample 4 cardinal neighbor heights in a compact loop ONLY when Normal or AO channel is active
+  // Sample 4 cardinal neighbor heights in a compact loop ONLY when Normal, AO, or ORM channel is active
   vec4 cardH = vec4(0.0);
-  if (uMapChannel == 1 || uMapChannel == 4) {
+  if (uMapChannel == 1 || uMapChannel == 4 || uMapChannel == 6) {
     float uvScale = 1.0 / max(0.1, uUvRect.z);
     float baseRes = clamp(uWorkRes, 512.0, 2048.0);
     float stepUv = uMapChannel == 1
@@ -3914,8 +3924,19 @@ void main() {
     col = vec3(evalHeightFromWeather(ds, wf, true));
   } else if (uMapChannel == 3) {
     col = evalRoughnessMap(uv, wrappedWorld, wf);
-  } else {
+  } else if (uMapChannel == 4) {
     col = evalAoMap(uv, wrappedWorld, ds, wf, cardH);
+  } else if (uMapChannel == 5) {
+    // True 16-bit RG-packed height (R = high byte, G = low byte)
+    float h16 = floor(clamp(evalHeightFromWeather(ds, wf, true), 0.0, 1.0) * 65535.0 + 0.5);
+    float hi = floor(h16 / 256.0);
+    float lo = h16 - hi * 256.0;
+    col = vec3(hi / 255.0, lo / 255.0, 0.0);
+  } else {
+    // uMapChannel == 6: Packed ORM (R = AO, G = Roughness, B = Metallic 0.0)
+    float aoVal = evalAoMap(uv, wrappedWorld, ds, wf, cardH).r;
+    float roughVal = evalRoughnessMap(uv, wrappedWorld, wf).r;
+    col = vec3(aoVal, roughVal, 0.0);
   }
 
   col = applyTileSeamOverlay(clamp(col, 0.0, 1.0), vUv);
@@ -4506,11 +4527,12 @@ export class WebGLGrassEngine {
   private tiledAtlasReady = false;
   private tiledAtlasComplete = false;
   private tiledAtlasSize = 0;
-  private tiledAtlasChannel: PbrMapChannel = 'albedo';
+  private tiledAtlasChannel: InternalRenderChannel = 'albedo';
   private tiledAtlasSplitChannel: PbrMapChannel | null = null;
   private tiledAtlasSeed = -1;
   private tiledAtlasTile = false;
   private tiledAtlasStyle: TextureStyle = 'raw';
+  private tiledAtlasParamsSig = '';
   private tiledSinglePreviewRT: RenderTarget | null = null;
   private tiledSingleSplitRT: RenderTarget | null = null;
   private tiledShowingSinglePreview = false;
@@ -4625,11 +4647,24 @@ export class WebGLGrassEngine {
     return this.tiledAtlasActive;
   }
 
+  private buildTiledAtlasSig(
+    style: TextureStyle,
+    p: GrassParams,
+    resolution: number,
+    seed: number,
+    tile: boolean,
+    anim?: AnimationRenderState
+  ): string {
+    const animTag = anim?.active ? `1:${Math.round((anim.phase ?? 0) * 10000)}` : '0';
+    return `${style}|${resolution}|${seed}|${tile ? 1 : 0}|${animTag}|${JSON.stringify(p)}`;
+  }
+
   public hasTiledAtlasFor(
     resolution: number,
     channel: PbrMapChannel,
     splitChannel?: PbrMapChannel | null
   ): boolean {
+    if (this.bakedMode === 'tiled8k') return false;
     if (!this.tiledAtlasActive || !this.tiledAtlasComplete || !this.tiledAtlasQuads) return false;
     if (this.tiledAtlasSize !== resolution) return false;
     if (this.tiledAtlasChannel !== channel) return false;
@@ -5870,7 +5905,10 @@ export class WebGLGrassEngine {
     return { prog: this.grassProgArt, vertsPerInstance: 21 };
   }
 
-  private getCompositeProgram(channel: PbrMapChannel | undefined, style: TextureStyle): WebGLProgram {
+  private getCompositeProgram(
+    channel: InternalRenderChannel | undefined,
+    style: TextureStyle
+  ): WebGLProgram {
     if (mapChannelToInt(channel) !== 0) {
       if (!this.compositePbrProg) {
         this.compositePbrProg = createProgram(this.gl, FULLSCREEN_VS, COMPOSITE_PBR_FS);
@@ -6214,6 +6252,7 @@ export class WebGLGrassEngine {
     this.tiledAtlasReady = false;
     this.tiledAtlasComplete = false;
     this.tiledAtlasSize = 0;
+    this.tiledAtlasParamsSig = '';
   }
 
   private ensureTiledAtlasFbo(): WebGLFramebuffer | null {
@@ -6525,7 +6564,7 @@ export class WebGLGrassEngine {
   }
 
   private drawCompositeChannel(
-    channel: PbrMapChannel | undefined,
+    channel: InternalRenderChannel | undefined,
     targetSize: number,
     style: TextureStyle,
     p: GrassParams,
@@ -6539,8 +6578,9 @@ export class WebGLGrassEngine {
   ): void {
     if (!this.groundRT || !this.grassRT || !this.cloverRT) return;
     const gl = this.gl;
-    const channelId = mapChannelToInt(channel);
-    const prog = this.getCompositeProgram(channel, style);
+    const effChannel: InternalRenderChannel | undefined = view.internalChannelOverride ?? channel;
+    const channelId = mapChannelToInt(effChannel);
+    const prog = this.getCompositeProgram(effChannel, style);
 
     gl.useProgram(prog);
 
@@ -6643,7 +6683,7 @@ export class WebGLGrassEngine {
   private drawDownsampledChannel(
     targetFbo: WebGLFramebuffer | null,
     targetSize: number,
-    channel: PbrMapChannel | undefined,
+    channel: InternalRenderChannel | undefined,
     style: TextureStyle,
     p: GrassParams,
     outTileRes: number,
@@ -6675,7 +6715,6 @@ export class WebGLGrassEngine {
       {
         tileGrid: 1,
         showSeams: false,
-        mapChannel: channel,
         anim: view.anim,
       },
       uvRect,
@@ -6739,8 +6778,12 @@ export class WebGLGrassEngine {
     const dstH = targetFbo === null ? Math.max(1, gl.drawingBufferHeight) : targetSize;
     const dstCanvasSize = targetFbo === null ? Math.min(dstW, dstH) : targetSize;
 
+    const primaryChannel: InternalRenderChannel | undefined =
+      view.internalChannelOverride ?? view.mapChannel;
     const isFullTile = uvRect[2] > 0.999 && uvRect[3] > 0.999;
-    const needsDownsample = isFullTile && outTileRes < this.currentWorkRes;
+    // Never mipmap-average RG-packed 16-bit height bytes (carry boundaries would corrupt low byte)
+    const needsDownsample =
+      isFullTile && outTileRes < this.currentWorkRes && primaryChannel !== 'height16';
 
     if (needsDownsample) {
       if (view.splitChannel) {
@@ -6749,7 +6792,7 @@ export class WebGLGrassEngine {
           this.drawDownsampledChannel(
             targetFbo,
             targetSize,
-            view.mapChannel,
+            primaryChannel,
             style,
             p,
             outTileRes,
@@ -6783,7 +6826,7 @@ export class WebGLGrassEngine {
         this.drawDownsampledChannel(
           targetFbo,
           targetSize,
-          view.mapChannel,
+          primaryChannel,
           style,
           p,
           outTileRes,
@@ -6808,7 +6851,7 @@ export class WebGLGrassEngine {
       if (splitPx > 0) {
         gl.scissor(0, 0, splitPx, dstH);
         this.drawCompositeChannel(
-          view.mapChannel,
+          primaryChannel,
           dstCanvasSize,
           style,
           p,
@@ -6838,7 +6881,7 @@ export class WebGLGrassEngine {
       gl.disable(gl.SCISSOR_TEST);
     } else {
       this.drawCompositeChannel(
-        view.mapChannel,
+        primaryChannel,
         dstCanvasSize,
         style,
         p,
@@ -6855,7 +6898,7 @@ export class WebGLGrassEngine {
   private computeTiledChunkPadPx(
     style: TextureStyle,
     p: GrassParams,
-    channel: PbrMapChannel,
+    channel: InternalRenderChannel,
     splitChannel: PbrMapChannel | null
   ): number {
     if (style === 'painterly') return 96;
@@ -6863,6 +6906,7 @@ export class WebGLGrassEngine {
     if (
       channel === 'normal' ||
       channel === 'ao' ||
+      channel === 'orm' ||
       splitChannel === 'normal' ||
       splitChannel === 'ao'
     ) {
@@ -6897,7 +6941,8 @@ export class WebGLGrassEngine {
     const totalChunks = gridN * gridN; // 16 chunks of 2048×2048
     const innerRes = Math.round(resolution / gridN); // 2048 for 8K
     const quadRes = innerRes * 2; // 4096 for 8K
-    const primaryChannel: PbrMapChannel = view.mapChannel ?? 'albedo';
+    const primaryChannel: InternalRenderChannel =
+      view.internalChannelOverride ?? view.mapChannel ?? 'albedo';
     const splitChannel: PbrMapChannel | null = view.splitChannel ?? null;
 
     this.clearTiledSinglePreviews();
@@ -7145,7 +7190,7 @@ export class WebGLGrassEngine {
         p,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: primaryChannel, anim: view.anim },
+        { tileGrid: 1, showSeams: false, anim: view.anim },
         currentUvRect,
         sunLx,
         sunLy,
@@ -7234,6 +7279,14 @@ export class WebGLGrassEngine {
         this.tiledAtlasSeed = seed;
         this.tiledAtlasTile = tile;
         this.tiledAtlasStyle = style;
+        this.tiledAtlasParamsSig = this.buildTiledAtlasSig(
+          style,
+          p,
+          resolution,
+          seed,
+          tile,
+          view.anim
+        );
         // Immediately free ~35–57 MB of scratch chunk FBOs so steady-state VRAM stays minimal!
         this.releaseLayerTargets();
         if (!suppressCanvasComposite) {
@@ -8486,6 +8539,7 @@ export class WebGLGrassEngine {
         this.tiledAtlasReady = true;
         this.tiledAtlasComplete = true;
         this.tiledAtlasSize = exactRes;
+        this.tiledAtlasParamsSig = '';
         this.lastTiledView = {
           tileGrid: view.tileGrid,
           showSeams: view.showSeams,
@@ -9070,6 +9124,25 @@ export class WebGLGrassEngine {
       gl.uniform1i(this.getLoc(prog, `uSplit${i}`), 4 + i);
     }
 
+    const baked8kOvTex =
+      this.bakedMode === 'tiled8k' &&
+      this.bakedTiled8kOverviewIdx >= 0 &&
+      this.bakedTiled8kOverviewIdx < this.bakedTiled8kOverviewTexs.length
+        ? this.bakedTiled8kOverviewTexs[this.bakedTiled8kOverviewIdx]
+        : null;
+    const overviewTex = useSingle
+      ? null
+      : baked8kOvTex ?? (this.tiledOverviewReady ? this.tiledOverviewTex : null);
+    const overviewRes =
+      baked8kOvTex !== null ? this.bakedTiled8kOverviewRes || 1024 : this.tiledOverviewRes || 2048;
+
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, overviewTex ?? quads[0]);
+    gl.uniform1i(this.getLoc(prog, 'uOverviewTex'), 8);
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, overviewTex ?? quads[0]);
+    gl.uniform1i(this.getLoc(prog, 'uSplitOverviewTex'), 9);
+
     gl.uniform4f(this.getLoc(prog, 'uViewUvRect'), 0, 0, 1, 1);
     gl.uniform2f(this.getLoc(prog, 'uViewportPx'), size, size);
     gl.uniform1f(
@@ -9081,7 +9154,11 @@ export class WebGLGrassEngine {
       useSingle ? this.tiledSinglePreviewRT!.size : this.tiledAtlasQuadRes || 4096
     );
     gl.uniform1f(this.getLoc(prog, 'uSplitQuadRes'), this.tiledAtlasQuadRes || 4096);
+    gl.uniform1f(this.getLoc(prog, 'uOverviewRes'), overviewRes);
     gl.uniform1i(this.getLoc(prog, 'uSingleMode'), useSingle ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasOverview'), overviewTex ? 1 : 0);
+    gl.uniform1i(this.getLoc(prog, 'uHasSplitOverview'), 0);
+    gl.uniform1i(this.getLoc(prog, 'uForceOverview'), 0);
     gl.uniform1i(this.getLoc(prog, 'uTileGrid'), 1);
     gl.uniform1i(this.getLoc(prog, 'uShowSeams'), 0);
     gl.uniform1i(this.getLoc(prog, 'uHasSplit'), 0);
@@ -9396,12 +9473,153 @@ export class WebGLGrassEngine {
   }
 
   /**
-   * Stream a 2×2 quadrant GPU atlas (e.g. 4 × 4096×4096 = 8192×8192) directly into a
-   * lossless 24-bit RGB PNG Blob using 128-row readPixels strips (~7 MB total RAM, ZERO 8K 2D canvas!).
+   * Resolve the internal GPU render channel, pixel transform, grayscale/alpha flags,
+   * and 16-bit RG-height flag for a given export map key & format options.
    */
-  private async encodeTiledAtlasToPngBlob(
+  private resolveExportChannelSpec(
+    exportKey: ExportMapKey,
+    resolution: TextureResolution,
+    fmtOpts: ExportFormatOptions
+  ): {
+    internalChannel: InternalRenderChannel;
+    transformMode: 'none' | 'invert_g' | 'orm_to_unity_mask';
+    hasAlpha: boolean;
+    isGrayscale: boolean;
+    rg16HeightSource: boolean;
+  } {
+    if (exportKey === 'packed') {
+      const isUnityMask = fmtOpts.channelPack === 'unity_mask';
+      return {
+        internalChannel: 'orm',
+        transformMode: isUnityMask ? 'orm_to_unity_mask' : 'none',
+        hasAlpha: isUnityMask,
+        isGrayscale: false,
+        rg16HeightSource: false,
+      };
+    }
+    if (exportKey === 'normal') {
+      return {
+        internalChannel: 'normal',
+        transformMode: fmtOpts.normalConvention === 'directx' ? 'invert_g' : 'none',
+        hasAlpha: false,
+        isGrayscale: false,
+        rg16HeightSource: false,
+      };
+    }
+    if (exportKey === 'height') {
+      const useRg16 = fmtOpts.format === 'png16' && resolution >= 512;
+      return {
+        internalChannel: useRg16 ? 'height16' : 'height',
+        transformMode: 'none',
+        hasAlpha: false,
+        isGrayscale: true,
+        rg16HeightSource: useRg16,
+      };
+    }
+    if (exportKey === 'roughness' || exportKey === 'ao') {
+      return {
+        internalChannel: exportKey,
+        transformMode: 'none',
+        hasAlpha: false,
+        isGrayscale: true,
+        rg16HeightSource: false,
+      };
+    }
+    return {
+      internalChannel: 'albedo',
+      transformMode: 'none',
+      hasAlpha: false,
+      isGrayscale: false,
+      rg16HeightSource: false,
+    };
+  }
+
+  /**
+   * Read the currently rendered single-tile WebGL canvas (size × size) and encode into the
+   * requested format (PNG8, PNG16, WebP, JPEG, TGA), applying DirectX normal flip or
+   * Unity MaskMap channel remapping if needed.
+   */
+  private async encodeCanvasToFormattedBlob(
+    size: number,
+    exportKey: ExportMapKey,
+    resolution: TextureResolution,
+    fmtOpts: ExportFormatOptions,
+    onProgress?: (pct: number) => void,
+    isCancelled?: () => boolean
+  ): Promise<Blob | null> {
+    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return null;
+    const spec = this.resolveExportChannelSpec(exportKey, resolution, fmtOpts);
+    const effFormat = resolveExportFormatForTarget(fmtOpts.format, spec.hasAlpha);
+
+    // Hardware-accelerated fast path when no pixel remapping / 16-bit / TGA is required
+    if (
+      spec.transformMode === 'none' &&
+      !spec.rg16HeightSource &&
+      !spec.hasAlpha &&
+      (effFormat === 'png8' || effFormat === 'webp' || effFormat === 'jpeg')
+    ) {
+      const mime =
+        effFormat === 'webp'
+          ? 'image/webp'
+          : effFormat === 'jpeg'
+            ? 'image/jpeg'
+            : 'image/png';
+      const q = effFormat === 'png8' ? undefined : Math.max(0.5, Math.min(1, fmtOpts.quality));
+      return new Promise<Blob | null>((resolve) => {
+        if (this.canvas.toBlob) {
+          this.canvas.toBlob((b) => resolve(b), mime, q);
+        } else {
+          resolve(null);
+        }
+      });
+    }
+
+    const gl = this.gl;
+    const stripHeight = Math.min(128, size);
+    const rawStrip = new Uint8Array(size * stripHeight * 4);
+    const topDownStrip = new Uint8Array(size * stripHeight * 4);
+    const rowStride = size * 4;
+
+    return encodeStreamingRgbaToFormat({
+      width: size,
+      height: size,
+      format: effFormat,
+      quality: fmtOpts.quality,
+      hasAlpha: spec.hasAlpha,
+      isGrayscale: spec.isGrayscale,
+      rg16HeightSource: spec.rg16HeightSource,
+      stripHeight,
+      isCancelled: () => this.disposed || gl.isContextLost() || Boolean(isCancelled?.()),
+      onProgress: (frac) => onProgress?.(Math.round(frac * 100)),
+      produceTopDownRgbaStrip: (topY, rows) => {
+        const glY = size - (topY + rows);
+        const sliceLen = size * rows * 4;
+        const rawSlice = rows === stripHeight ? rawStrip : rawStrip.subarray(0, sliceLen);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(0, glY, size, rows, gl.RGBA, gl.UNSIGNED_BYTE, rawSlice);
+
+        const outSlice = rows === stripHeight ? topDownStrip : topDownStrip.subarray(0, sliceLen);
+        for (let y = 0; y < rows; y++) {
+          const srcOff = (rows - 1 - y) * rowStride;
+          const dstOff = y * rowStride;
+          outSlice.set(rawSlice.subarray(srcOff, srcOff + rowStride), dstOff);
+        }
+        transformRgbaBufferInPlace(outSlice, spec.transformMode);
+        return outSlice;
+      },
+    });
+  }
+
+  /**
+   * Stream a 2×2 quadrant GPU atlas (e.g. 4 × 4096×4096 = 8192×8192) directly into the
+   * requested export format (PNG8, PNG16, TGA, WebP, JPEG) using 128-row readPixels strips.
+   */
+  private async encodeTiledAtlasToFormattedBlob(
     quads: [WebGLTexture, WebGLTexture, WebGLTexture, WebGLTexture],
     quadSize: number,
+    exportKey: ExportMapKey,
+    resolution: TextureResolution,
+    fmtOpts: ExportFormatOptions,
     onProgress?: (pct: number) => void,
     isCancelled?: () => boolean
   ): Promise<Blob | null> {
@@ -9411,25 +9629,34 @@ export class WebGLGrassEngine {
 
     const gl = this.gl;
     const fullSize = quadSize * 2;
+    const spec = this.resolveExportChannelSpec(exportKey, resolution, fmtOpts);
+    const effFormat = resolveExportFormatForTarget(fmtOpts.format, spec.hasAlpha);
     const stripHeight = Math.min(128, quadSize);
     const leftBuf = new Uint8Array(quadSize * stripHeight * 4);
     const rightBuf = new Uint8Array(quadSize * stripHeight * 4);
-    const rowBytesOut = 1 + fullSize * 3;
-    const filteredStrip = new Uint8Array(rowBytesOut * stripHeight);
+    const combinedStrip = new Uint8Array(fullSize * stripHeight * 4);
+    const halfRowBytes = quadSize * 4;
+    const fullRowBytes = fullSize * 4;
 
     try {
-      const blob = await encodeStreamingRgbPng({
+      const blob = await encodeStreamingRgbaToFormat({
         width: fullSize,
         height: fullSize,
+        format: effFormat,
+        quality: fmtOpts.quality,
+        hasAlpha: spec.hasAlpha,
+        isGrayscale: spec.isGrayscale,
+        rg16HeightSource: spec.rg16HeightSource,
         stripHeight,
         isCancelled: () => this.disposed || gl.isContextLost() || Boolean(isCancelled?.()),
-        onProgress,
-        produceScanlineStrip: (yTop, rows) => {
+        onProgress: (frac) => onProgress?.(Math.round(frac * 100)),
+        produceTopDownRgbaStrip: (yTop, rows) => {
           const isTopHalf = yTop < quadSize;
           const localTop = isTopHalf ? yTop : yTop - quadSize;
           const glY = quadSize - (localTop + rows);
           const leftTex = isTopHalf ? quads[2] : quads[0];
           const rightTex = isTopHalf ? quads[3] : quads[1];
+          const halfSliceLen = quadSize * rows * 4;
 
           gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, leftTex, 0);
@@ -9440,7 +9667,7 @@ export class WebGLGrassEngine {
             rows,
             gl.RGBA,
             gl.UNSIGNED_BYTE,
-            rows === stripHeight ? leftBuf : leftBuf.subarray(0, quadSize * rows * 4)
+            rows === stripHeight ? leftBuf : leftBuf.subarray(0, halfSliceLen)
           );
 
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rightTex, 0);
@@ -9451,15 +9678,22 @@ export class WebGLGrassEngine {
             rows,
             gl.RGBA,
             gl.UNSIGNED_BYTE,
-            rows === stripHeight ? rightBuf : rightBuf.subarray(0, quadSize * rows * 4)
+            rows === stripHeight ? rightBuf : rightBuf.subarray(0, halfSliceLen)
           );
 
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
+          const outLen = fullSize * rows * 4;
           const outSlice =
-            rows === stripHeight ? filteredStrip : filteredStrip.subarray(0, rowBytesOut * rows);
-          packSplitRgbaStripToSubFilteredRgb(leftBuf, rightBuf, quadSize, rows, outSlice);
+            rows === stripHeight ? combinedStrip : combinedStrip.subarray(0, outLen);
+          for (let y = 0; y < rows; y++) {
+            const srcRow = (rows - 1 - y) * halfRowBytes;
+            const dstRow = y * fullRowBytes;
+            outSlice.set(leftBuf.subarray(srcRow, srcRow + halfRowBytes), dstRow);
+            outSlice.set(rightBuf.subarray(srcRow, srcRow + halfRowBytes), dstRow + halfRowBytes);
+          }
+          transformRgbaBufferInPlace(outSlice, spec.transformMode);
           return outSlice;
         },
       });
@@ -9470,9 +9704,9 @@ export class WebGLGrassEngine {
   }
 
   /**
-   * Export a clean single-tile PNG Blob asynchronously for the active PBR map channel.
-   * For 8K (8192×8192), streams directly from the 4×4096 GPU atlas into a lossless PNG
-   * with ~7 MB scratch memory and zero 8K 2D canvas allocation!
+   * Export a clean single-tile Blob asynchronously for the active PBR map channel (or packed ORM/MaskMap)
+   * in the chosen format (PNG8, PNG16, WebP, JPEG, TGA) and normal convention (OpenGL/DirectX).
+   * For 8K (8192×8192), streams directly from the 4×4096 GPU atlas with minimal scratch memory!
    */
   public async exportPNGBlob(
     style: TextureStyle,
@@ -9481,30 +9715,50 @@ export class WebGLGrassEngine {
     seed: number,
     tile: boolean,
     currentView: RenderViewOptions,
-    onExportProgress?: (pct: number) => void
+    onExportProgress?: (pct: number) => void,
+    isCancelled?: () => boolean,
+    formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS,
+    exportKeyOverride?: ExportMapKey
   ): Promise<Blob | null> {
-    if (this.disposed || this.gl.isContextLost()) return null;
-    const ch: PbrMapChannel = currentView.mapChannel ?? 'albedo';
+    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return null;
+    const exportKey: ExportMapKey = exportKeyOverride ?? currentView.mapChannel ?? 'albedo';
+    const spec = this.resolveExportChannelSpec(exportKey, resolution, formatOptions);
 
     if (resolution > this.maxTextureSize) {
-      // Instant zero-rerender streaming PNG export when our genuine 8K GPU atlas already holds this map!
+      const expectedSig = this.buildTiledAtlasSig(
+        style,
+        p,
+        resolution,
+        seed,
+        tile,
+        currentView.anim
+      );
+      // Instant zero-rerender streaming export when our genuine 8K GPU atlas already holds this exact internal channel!
       if (
+        this.bakedMode !== 'tiled8k' &&
         this.tiledAtlasComplete &&
         this.tiledAtlasQuads &&
         this.tiledAtlasSize === resolution &&
-        this.tiledAtlasChannel === ch &&
+        this.tiledAtlasChannel === spec.internalChannel &&
         this.tiledAtlasSeed === seed &&
         this.tiledAtlasTile === tile &&
         this.tiledAtlasStyle === style &&
+        this.tiledAtlasParamsSig === expectedSig &&
         !currentView.anim?.active
       ) {
         onExportProgress?.(5);
-        const blob = await this.encodeTiledAtlasToPngBlob(
+        const blob = await this.encodeTiledAtlasToFormattedBlob(
           this.tiledAtlasQuads,
           this.tiledAtlasQuadRes,
-          (pct) => onExportProgress?.(Math.min(99, Math.max(5, pct)))
+          exportKey,
+          resolution,
+          formatOptions,
+          (pct) => onExportProgress?.(Math.min(99, Math.max(5, pct))),
+          isCancelled
         );
-        onExportProgress?.(100);
+        if (!isCancelled?.()) {
+          onExportProgress?.(100);
+        }
         return blob;
       }
 
@@ -9514,12 +9768,14 @@ export class WebGLGrassEngine {
         resolution,
         seed,
         tile,
-        [ch],
+        [exportKey],
         currentView,
         onExportProgress,
-        true
+        true,
+        isCancelled,
+        formatOptions
       );
-      return maps[ch] ?? null;
+      return maps[exportKey] ?? null;
     }
 
     const singleSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
@@ -9530,10 +9786,18 @@ export class WebGLGrassEngine {
       resolution,
       seed,
       tile,
-      { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
+      {
+        tileGrid: 1,
+        showSeams: false,
+        mapChannel: exportKey === 'packed' ? 'ao' : exportKey,
+        internalChannelOverride: spec.internalChannel,
+        anim: currentView.anim,
+      },
       singleSize
     );
     this.gl.finish();
+
+    if (isCancelled?.()) return null;
 
     const actualBufDim = Math.min(this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
     if (actualBufDim < resolution) {
@@ -9543,34 +9807,39 @@ export class WebGLGrassEngine {
         resolution,
         seed,
         tile,
-        [ch],
+        [exportKey],
         currentView,
         onExportProgress,
-        true
+        true,
+        isCancelled,
+        formatOptions
       );
-      return maps[ch] ?? null;
+      return maps[exportKey] ?? null;
     }
 
-    onExportProgress?.(85);
-    const blob = await new Promise<Blob | null>((resolve) => {
-      if (this.canvas.toBlob) {
-        this.canvas.toBlob((b) => resolve(b), 'image/png');
-      } else {
-        resolve(null);
-      }
-    });
+    onExportProgress?.(75);
+    const blob = await this.encodeCanvasToFormattedBlob(
+      singleSize,
+      exportKey,
+      resolution,
+      formatOptions,
+      (encPct) => onExportProgress?.(Math.min(99, 75 + Math.round(encPct * 0.24))),
+      isCancelled
+    );
 
-    if (!this.disposed) {
+    if (!this.disposed && !this.gl.isContextLost()) {
       this.compositeToCanvas(style, p, resolution, seed, tile, currentView);
     }
-    onExportProgress?.(100);
-    return blob;
+    if (!isCancelled?.()) {
+      onExportProgress?.(100);
+    }
+    return isCancelled?.() ? null : blob;
   }
 
   /**
    * Render a fresh (style, resolution) variant ONCE and extract all requested PBR map
-   * channels (Albedo, Normal, Height, Roughness, AO) as single-tile PNG Blobs.
-   * Supports optional animation frame state and reusing cached terrain/ground FBOs across frames.
+   * channels (Albedo, Normal, Height, Roughness, AO, and optional Packed ORM/MaskMap)
+   * as single-tile Blobs in the chosen format & normal convention.
    */
   public async renderAndExportPbrMaps(
     style: TextureStyle,
@@ -9578,14 +9847,16 @@ export class WebGLGrassEngine {
     resolution: TextureResolution,
     seed: number,
     tile: boolean,
-    channels: PbrMapChannel[],
+    channels: ExportMapKey[],
     onExportProgress?: (pct: number) => void,
     isCancelled?: () => boolean,
     anim?: AnimationRenderState,
-    reuseTerrainGround = false
-  ): Promise<Partial<Record<PbrMapChannel, Blob>>> {
+    reuseTerrainGround = false,
+    reuseScope: LayerDirtyScope = 'grass',
+    formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS
+  ): Promise<Partial<Record<ExportMapKey, Blob>>> {
     if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
-    const uniqueChannels: PbrMapChannel[] =
+    const uniqueChannels: ExportMapKey[] =
       channels.length > 0 ? Array.from(new Set(channels)) : ['albedo'];
 
     if (resolution > this.maxTextureSize) {
@@ -9596,10 +9867,16 @@ export class WebGLGrassEngine {
         seed,
         tile,
         uniqueChannels,
-        { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
+        {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel: uniqueChannels[0] === 'packed' ? 'albedo' : uniqueChannels[0],
+          anim,
+        },
         onExportProgress,
         false,
-        isCancelled
+        isCancelled,
+        formatOptions
       );
     }
 
@@ -9615,41 +9892,56 @@ export class WebGLGrassEngine {
         }
       };
       const handle = this.renderDirty({
-        scope: reuseTerrainGround ? 'grass' : 'all',
+        scope: reuseTerrainGround ? reuseScope : 'all',
         style,
         params: p,
         resolution,
         workResolution: workResForExport,
         seed,
         tile,
-        view: { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
+        view: {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel: uniqueChannels[0] === 'packed' ? 'albedo' : uniqueChannels[0],
+          anim,
+        },
+        suppressCanvasComposite: true,
         onProgress: (prog) => {
           if (isCancelled?.()) {
             handle.cancel();
             done();
             return;
           }
-          onExportProgress?.(Math.min(78, Math.max(4, Math.round(prog.pct * 0.76))));
+          onExportProgress?.(Math.min(75, Math.max(4, Math.round(prog.pct * 0.74))));
         },
         onComplete: () => done(),
+        onCancel: () => done(),
       });
     });
 
     if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
 
     const singleSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
-    const out: Partial<Record<PbrMapChannel, Blob>> = {};
+    const out: Partial<Record<ExportMapKey, Blob>> = {};
 
     for (let i = 0; i < uniqueChannels.length; i++) {
       if (this.disposed || this.gl.isContextLost() || isCancelled?.()) break;
-      const ch = uniqueChannels[i];
+      const key = uniqueChannels[i];
+      const spec = this.resolveExportChannelSpec(key, resolution, formatOptions);
+
       this.compositeToCanvas(
         style,
         p,
         resolution,
         seed,
         tile,
-        { tileGrid: 1, showSeams: false, mapChannel: ch, anim },
+        {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel: key === 'packed' ? 'ao' : key,
+          internalChannelOverride: spec.internalChannel,
+          anim,
+        },
         singleSize
       );
       this.gl.finish();
@@ -9664,23 +9956,30 @@ export class WebGLGrassEngine {
             seed,
             tile,
             uniqueChannels,
-            { tileGrid: 1, showSeams: false, mapChannel: uniqueChannels[0], anim },
+            {
+              tileGrid: 1,
+              showSeams: false,
+              mapChannel: uniqueChannels[0] === 'packed' ? 'albedo' : uniqueChannels[0],
+              anim,
+            },
             onExportProgress,
             false,
-            isCancelled
+            isCancelled,
+            formatOptions
           );
         }
       }
 
-      const blob = await new Promise<Blob | null>((resolve) => {
-        if (this.canvas.toBlob) {
-          this.canvas.toBlob((b) => resolve(b), 'image/png');
-        } else {
-          resolve(null);
-        }
-      });
-      if (blob) out[ch] = blob;
-      onExportProgress?.(Math.min(99, 78 + Math.round(((i + 1) / uniqueChannels.length) * 21)));
+      const blob = await this.encodeCanvasToFormattedBlob(
+        singleSize,
+        key,
+        resolution,
+        formatOptions,
+        undefined,
+        isCancelled
+      );
+      if (blob) out[key] = blob;
+      onExportProgress?.(Math.min(99, 75 + Math.round(((i + 1) / uniqueChannels.length) * 24)));
     }
 
     onExportProgress?.(100);
@@ -9689,8 +9988,8 @@ export class WebGLGrassEngine {
 
   /**
    * Zero-2D-canvas 8K PBR exporter: renders one channel at a time via our seamless 4×4
-   * chunked GPU atlas (peak ~330 MB VRAM) and streams each 8192×8192 map directly to PNG
-   * using 128-row readPixels strips (~7 MB RAM). Safe on iPad Pro, iPhone, and Desktop!
+   * chunked GPU atlas (peak ~330 MB VRAM) and streams each 8192×8192 map directly to the
+   * requested format (PNG8, PNG16, TGA, WebP, JPEG) using 128-row readPixels strips!
    */
   private async exportTiledHighResPbrMaps(
     style: TextureStyle,
@@ -9698,39 +9997,54 @@ export class WebGLGrassEngine {
     resolution: TextureResolution,
     seed: number,
     tile: boolean,
-    channels: PbrMapChannel[],
+    channels: ExportMapKey[],
     currentView: RenderViewOptions,
     onExportProgress?: (pct: number) => void,
     restoreAfter = true,
-    isCancelled?: () => boolean
-  ): Promise<Partial<Record<PbrMapChannel, Blob>>> {
+    isCancelled?: () => boolean,
+    formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS
+  ): Promise<Partial<Record<ExportMapKey, Blob>>> {
     if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
-    const out: Partial<Record<PbrMapChannel, Blob>> = {};
+    const out: Partial<Record<ExportMapKey, Blob>> = {};
     const activeChannel: PbrMapChannel = currentView.mapChannel ?? 'albedo';
 
-    // Check if our currently cached 8K atlas already matches one of the requested channels
+    const expectedSig = this.buildTiledAtlasSig(
+      style,
+      p,
+      resolution,
+      seed,
+      tile,
+      currentView.anim
+    );
     const canReuseCached =
+      this.bakedMode !== 'tiled8k' &&
       this.tiledAtlasComplete &&
       this.tiledAtlasQuads !== null &&
       this.tiledAtlasSize === resolution &&
       this.tiledAtlasSeed === seed &&
       this.tiledAtlasTile === tile &&
       this.tiledAtlasStyle === style &&
+      this.tiledAtlasParamsSig === expectedSig &&
       !currentView.anim?.active;
 
-    const cachedCh = canReuseCached ? this.tiledAtlasChannel : null;
+    const cachedInternalCh = canReuseCached ? this.tiledAtlasChannel : null;
 
     // Order channels: cached channel FIRST (0 re-render!), activeChannel LAST (0 restore render!)
-    const orderedChannels: PbrMapChannel[] = [];
-    if (cachedCh && channels.includes(cachedCh)) {
-      orderedChannels.push(cachedCh);
+    const orderedChannels: ExportMapKey[] = [];
+    const matchesCached = (k: ExportMapKey) =>
+      cachedInternalCh !== null &&
+      this.resolveExportChannelSpec(k, resolution, formatOptions).internalChannel ===
+        cachedInternalCh;
+
+    for (const k of channels) {
+      if (matchesCached(k)) orderedChannels.push(k);
     }
-    for (const ch of channels) {
-      if (ch !== cachedCh && ch !== activeChannel) {
-        orderedChannels.push(ch);
+    for (const k of channels) {
+      if (!orderedChannels.includes(k) && k !== activeChannel) {
+        orderedChannels.push(k);
       }
     }
-    if (channels.includes(activeChannel) && activeChannel !== cachedCh) {
+    if (channels.includes(activeChannel) && !orderedChannels.includes(activeChannel)) {
       orderedChannels.push(activeChannel);
     }
 
@@ -9743,11 +10057,13 @@ export class WebGLGrassEngine {
 
     for (let idx = 0; idx < orderedChannels.length; idx++) {
       if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return out;
-      const ch = orderedChannels[idx];
+      const key = orderedChannels[idx];
+      const spec = this.resolveExportChannelSpec(key, resolution, formatOptions);
       const basePct = (idx / totalChannels) * 100;
       const spanPct = 100 / totalChannels;
 
-      const isAlreadyInAtlas = idx === 0 && ch === cachedCh && this.tiledAtlasQuads !== null;
+      const isAlreadyInAtlas =
+        idx === 0 && spec.internalChannel === cachedInternalCh && this.tiledAtlasQuads !== null;
 
       if (!isAlreadyInAtlas) {
         const rendered = await new Promise<boolean>((resolve) => {
@@ -9765,7 +10081,13 @@ export class WebGLGrassEngine {
             resolution,
             seed,
             tile,
-            view: { tileGrid: 1, showSeams: false, mapChannel: ch, anim: currentView.anim },
+            view: {
+              tileGrid: 1,
+              showSeams: false,
+              mapChannel: key === 'packed' ? 'ao' : key,
+              internalChannelOverride: spec.internalChannel,
+              anim: currentView.anim,
+            },
             suppressCanvasComposite: true,
             onProgress: (prog) => {
               if (isCancelled?.()) {
@@ -9782,7 +10104,13 @@ export class WebGLGrassEngine {
           });
         });
 
-        if (!rendered || !this.tiledAtlasQuads || this.disposed || this.gl.isContextLost() || isCancelled?.()) {
+        if (
+          !rendered ||
+          !this.tiledAtlasQuads ||
+          this.disposed ||
+          this.gl.isContextLost() ||
+          isCancelled?.()
+        ) {
           return out;
         }
       }
@@ -9790,9 +10118,12 @@ export class WebGLGrassEngine {
       const encStartPct = isAlreadyInAtlas ? basePct : basePct + spanPct * 0.72;
       const encSpanPct = isAlreadyInAtlas ? spanPct : spanPct * 0.28;
 
-      const blob = await this.encodeTiledAtlasToPngBlob(
+      const blob = await this.encodeTiledAtlasToFormattedBlob(
         this.tiledAtlasQuads!,
         this.tiledAtlasQuadRes,
+        key,
+        resolution,
+        formatOptions,
         (encPct) => {
           onExportProgress?.(
             Math.min(99, Math.max(1, Math.round(encStartPct + (encPct / 100) * encSpanPct)))
@@ -9800,7 +10131,7 @@ export class WebGLGrassEngine {
         },
         isCancelled
       );
-      if (blob) out[ch] = blob;
+      if (blob) out[key] = blob;
     }
 
     if (restoreAfter && !this.disposed && !this.gl.isContextLost() && !isCancelled?.()) {
@@ -9829,7 +10160,9 @@ export class WebGLGrassEngine {
       }
     }
 
-    onExportProgress?.(100);
+    if (!isCancelled?.()) {
+      onExportProgress?.(100);
+    }
     return out;
   }
 
@@ -9868,6 +10201,7 @@ export class WebGLGrassEngine {
       this.tiledAtlasActive = false;
       this.tiledAtlasReady = false;
       this.tiledAtlasComplete = false;
+      this.tiledAtlasParamsSig = '';
       this.terrainRT = null;
       this.weatherNoiseRT = null;
       this.hasWeatherNoise = false;

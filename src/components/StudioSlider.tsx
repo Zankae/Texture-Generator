@@ -78,7 +78,7 @@ function findScrollParent(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export const StudioSlider: React.FC<StudioSliderProps> = ({
+export const StudioSlider: React.FC<StudioSliderProps> = React.memo(({
   value,
   min,
   max,
@@ -117,6 +117,14 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
 
   // Prevent synthetic mouse/pointer events right after a touch sequence
   const lastTouchEndRef = useRef<number>(0);
+  const mouseDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      mouseDragCleanupRef.current?.();
+      mouseDragCleanupRef.current = null;
+    };
+  }, []);
 
   // Hold-to-repeat state for - / + buttons (auto-cancels on any touch scroll)
   const repeatRef = useRef<{
@@ -304,12 +312,13 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
     setIsSliding(true);
     emitFromClientX(e.clientX);
 
+    mouseDragCleanupRef.current?.();
+
     const onMove = (ev: PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       emitFromClientX(ev.clientX);
     };
-    const onUp = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return;
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -320,9 +329,17 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       } catch {
         // Ignore capture release errors
       }
+      if (mouseDragCleanupRef.current === cleanup) {
+        mouseDragCleanupRef.current = null;
+      }
       setIsSliding(false);
     };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+    };
 
+    mouseDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -496,4 +513,4 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       )}
     </div>
   );
-};
+});

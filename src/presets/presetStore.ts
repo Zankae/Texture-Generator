@@ -1,4 +1,13 @@
-import type { GrassParams, TextureResolution, TextureStyle } from '../engine/schema';
+import {
+  clampResolution,
+  DEFAULT_PARAMS,
+  DEFAULT_RESOLUTION,
+  isValidResolution,
+  migrateLegacyStyle,
+  type GrassParams,
+  type TextureResolution,
+  type TextureStyle,
+} from '../engine/schema';
 import type { TextureTabId } from '../tabs/registry';
 
 export interface UserPreset<TParams = GrassParams> {
@@ -12,6 +21,10 @@ export interface UserPreset<TParams = GrassParams> {
   tile: boolean;
   resolution: TextureResolution;
   style?: TextureStyle;
+  /** True for bundled read-only starter biome presets */
+  builtIn?: boolean;
+  /** Optional 3-stop swatch colors used for built-in preset previews */
+  swatchColors?: [string, string, string];
   /** @deprecated Legacy field kept optional only for migrating older saved presets */
   detailLevel?: string;
   createdAt: number;
@@ -32,7 +45,7 @@ export function loadUserPresets<T = GrassParams>(tabId: TextureTabId): UserPrese
     if (!raw) return [];
     const all = JSON.parse(raw) as UserPreset<T>[];
     if (!Array.isArray(all)) return [];
-    return sortUserPresets(all.filter((p) => p && p.tabId === tabId));
+    return sortUserPresets(all.filter((p) => p && p.tabId === tabId && !p.builtIn));
   } catch {
     return [];
   }
@@ -46,11 +59,111 @@ export function saveAllUserPresetsForTab<T = GrassParams>(
     const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
     const existing: UserPreset<unknown>[] = raw ? (JSON.parse(raw) as UserPreset<unknown>[]) : [];
     const others = Array.isArray(existing) ? existing.filter((p) => p && p.tabId !== tabId) : [];
-    const merged = [...others, ...tabPresets];
+    const cleanTabPresets = tabPresets.filter((p) => !p.builtIn);
+    const merged = [...others, ...cleanTabPresets];
     localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(merged));
   } catch {
     // Ignore storage quota errors
   }
+}
+
+export function exportPresetsToJson<T>(presets: UserPreset<T>[]): string {
+  const payload = {
+    format: 'texture-generator-presets',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    presets: presets
+      .filter((p) => !p.builtIn)
+      .map(({ builtIn: _b, swatchColors: _s, ...rest }) => rest),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+export function parseImportedPresetsJson(
+  jsonText: string,
+  tabId: TextureTabId,
+  existingIds: Set<string>
+): { imported: UserPreset<GrassParams>[]; skipped: number } {
+  const parsed = JSON.parse(jsonText) as unknown;
+  let rawList: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as { presets?: unknown }).presets)
+  ) {
+    rawList = (parsed as { presets: unknown[] }).presets;
+  } else {
+    throw new Error('Unrecognized preset file format.');
+  }
+
+  const imported: UserPreset<GrassParams>[] = [];
+  let skipped = 0;
+  const usedIds = new Set(existingIds);
+
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object') {
+      skipped++;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (!rec.params || typeof rec.params !== 'object' || Array.isArray(rec.params)) {
+      skipped++;
+      continue;
+    }
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const name = (rawName || `Imported Preset ${i + 1}`).slice(0, 36);
+
+    const mergedParams: GrassParams = { ...DEFAULT_PARAMS };
+    const srcParams = rec.params as Record<string, unknown>;
+    for (const key of Object.keys(DEFAULT_PARAMS) as (keyof GrassParams)[]) {
+      const val = srcParams[key];
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        mergedParams[key] = val;
+      }
+    }
+
+    const rawId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+    let id = rawId && !usedIds.has(rawId) && !rawId.startsWith('builtin_')
+      ? rawId
+      : `preset_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+    while (usedIds.has(id)) {
+      id = `preset_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+    usedIds.add(id);
+
+    const style = migrateLegacyStyle(rec.style, rec.detailLevel);
+    const resolution = isValidResolution(rec.resolution)
+      ? clampResolution(Number(rec.resolution))
+      : DEFAULT_RESOLUTION;
+    const rawSeed = typeof rec.seed === 'number' && Number.isFinite(rec.seed) ? Math.round(rec.seed) : 719341;
+    const seed = rawSeed > 0 ? Math.min(9999999, rawSeed) : 719341;
+    const thumb =
+      typeof rec.thumbnail === 'string' && rec.thumbnail.startsWith('data:image/')
+        ? rec.thumbnail
+        : '';
+
+    imported.push({
+      id,
+      tabId,
+      name,
+      favorite: Boolean(rec.favorite),
+      thumbnail: thumb,
+      params: mergedParams,
+      seed,
+      tile: Boolean(rec.tile),
+      resolution,
+      style,
+      createdAt:
+        typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt)
+          ? rec.createdAt
+          : Date.now() - i,
+    });
+  }
+
+  return { imported, skipped };
 }
 
 export function captureCanvasThumbnail(

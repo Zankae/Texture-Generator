@@ -1,6 +1,5 @@
 import {
   formatResolutionLabel,
-  type PbrMapChannel,
   type TextureResolution,
   type TextureStyle,
 } from '../engine/schema';
@@ -105,31 +104,35 @@ export function formatFrameIndex(frameIndexZeroBased: number, totalFrames: numbe
 export function formatSequenceFramePath(opts: {
   tierFolder: string;
   assetPrefix?: string;
-  channel: PbrMapChannel;
+  channel: string;
   includeChannelSubfolder: boolean;
   frameIndex: number;
   totalFrames: number;
+  ext?: string;
 }): string {
   const prefix = opts.assetPrefix ?? 'texture';
+  const ext = opts.ext ?? 'png';
   const f = formatFrameIndex(opts.frameIndex, opts.totalFrames);
   if (opts.includeChannelSubfolder) {
-    return `${opts.tierFolder}/${opts.channel}/${prefix}_${opts.channel}_frame_${f}.png`;
+    return `${opts.tierFolder}/${opts.channel}/${prefix}_${opts.channel}_frame_${f}.${ext}`;
   }
   const chTag = opts.channel === 'albedo' ? '' : `_${opts.channel}`;
-  return `${opts.tierFolder}/${prefix}${chTag}_frame_${f}.png`;
+  return `${opts.tierFolder}/${prefix}${chTag}_frame_${f}.${ext}`;
 }
 
 export function formatFlipbookPath(opts: {
   tierFolder: string;
   assetPrefix?: string;
-  channel: PbrMapChannel;
+  channel: string;
   includeChannelSuffix: boolean;
   cols: number;
   rows: number;
+  ext?: string;
 }): string {
   const prefix = opts.assetPrefix ?? 'texture';
+  const ext = opts.ext ?? 'png';
   const chTag = opts.includeChannelSuffix ? `_${opts.channel}` : '';
-  return `${opts.tierFolder}/${prefix}_flipbook_${opts.cols}x${opts.rows}${chTag}.png`;
+  return `${opts.tierFolder}/${prefix}_flipbook_${opts.cols}x${opts.rows}${chTag}.${ext}`;
 }
 
 /**
@@ -142,19 +145,21 @@ export class FlipbookSheetAssembler {
   public readonly layout: FlipbookLayout;
   private readonly pixelated: boolean;
 
-  constructor(targetRes: number, frameCount: number, pixelated: boolean) {
+  constructor(targetRes: number, frameCount: number, pixelated: boolean, hasAlpha = false) {
     this.layout = computeSafeFlipbookLayout(targetRes, frameCount);
     this.pixelated = pixelated;
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.layout.sheetWidth;
     this.canvas.height = this.layout.sheetHeight;
-    const ctx = this.canvas.getContext('2d', { alpha: false });
+    const ctx = this.canvas.getContext('2d', { alpha: hasAlpha });
     if (!ctx) {
       throw new Error('Could not initialize 2D canvas for flipbook sprite sheet.');
     }
     ctx.imageSmoothingEnabled = !pixelated;
-    ctx.fillStyle = '#0a1206';
-    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    if (!hasAlpha) {
+      ctx.fillStyle = '#0a1206';
+      ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    }
     this.ctx = ctx;
   }
 
