@@ -1786,7 +1786,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       </div>
 
       {/* Bottom Interactive 3D Material Studio HUD (+ optional Animation Transport bar stacked cleanly above) */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-2 z-20 flex flex-col items-center gap-1.5 px-2 sm:bottom-3 sm:gap-2 sm:px-3">
+      <div className="pointer-events-none absolute inset-x-0 bottom-3.5 z-20 flex flex-col items-center gap-1.5 px-2 sm:bottom-3.5 sm:gap-2 sm:px-3">
         {hudOverlaySlot && (
           <div data-hud-interactive="true" className="pointer-events-auto flex max-w-full justify-center">
             {hudOverlaySlot}

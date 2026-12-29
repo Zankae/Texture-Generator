@@ -100,10 +100,28 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   const [isDraggingSheet, setIsDraggingSheet] = useState<boolean>(false);
   const asideRef = useRef<HTMLElement | null>(null);
   const dragRef = useRef<{
+    pointerId: number;
     startY: number;
     startPct: number;
+    currentPct: number;
     parentHeight: number;
+    moved: boolean;
+    cleanup: () => void;
   } | null>(null);
+  const lastTapTimeRef = useRef<number>(0);
+
+  // Clean up any active window drag listeners if the sidebar closes or unmounts mid-drag
+  useEffect(() => {
+    if (!open && dragRef.current) {
+      dragRef.current.cleanup();
+      dragRef.current = null;
+      setIsDraggingSheet(false);
+    }
+    return () => {
+      dragRef.current?.cleanup();
+      dragRef.current = null;
+    };
+  }, [open]);
 
   // Auto-open the dedicated style controls panel when user switches into Painterly or Stylized
   useEffect(() => {
@@ -118,42 +136,114 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleCycleSheetHeight = () => {
+    setMobileHeightPct((cur) => (cur < 40 ? 44 : cur < 58 ? 64 : 30));
+  };
+
   const handleSheetPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    const parent = asideRef.current?.parentElement;
-    if (!parent) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (dragRef.current) return;
+    const aside = asideRef.current;
+    const parent = aside?.parentElement;
+    if (!aside || !parent) return;
     const parentHeight = parent.getBoundingClientRect().height;
     if (parentHeight <= 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable on this browser/input type
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || ev.pointerId !== d.pointerId) return;
+      if (Math.abs(ev.clientY - d.startY) > 4) {
+        d.moved = true;
+      }
+      const deltaPct = ((d.startY - ev.clientY) / d.parentHeight) * 100;
+      const nextPct = Math.max(12, Math.min(76, d.startPct + deltaPct));
+      d.currentPct = nextPct;
+      asideRef.current?.style.setProperty('--mobile-sheet-h', `${nextPct}%`);
+    };
+
+    const finishDrag = (ev: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || ev.pointerId !== d.pointerId) return;
+      d.cleanup();
+      dragRef.current = null;
+      setIsDraggingSheet(false);
+
+      if (!d.moved) {
+        asideRef.current?.style.setProperty('--mobile-sheet-h', `${d.startPct}%`);
+        const now = performance.now();
+        if (now - lastTapTimeRef.current < 320) {
+          lastTapTimeRef.current = 0;
+          handleCycleSheetHeight();
+        } else {
+          lastTapTimeRef.current = now;
+        }
+        return;
+      }
+
+      lastTapTimeRef.current = 0;
+      const finalPct = d.currentPct;
+      if (finalPct < 17) {
+        asideRef.current?.style.setProperty('--mobile-sheet-h', '44%');
+        setMobileHeightPct(44);
+        onClose();
+      } else {
+        const resolvedPct = finalPct < 24 ? 24 : finalPct;
+        asideRef.current?.style.setProperty('--mobile-sheet-h', `${resolvedPct}%`);
+        setMobileHeightPct(resolvedPct);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      try {
+        if (target.hasPointerCapture(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore capture release errors
+      }
+    };
+
     dragRef.current = {
+      pointerId,
       startY: e.clientY,
       startPct: mobileHeightPct,
+      currentPct: mobileHeightPct,
       parentHeight,
+      moved: false,
+      cleanup,
     };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
     setIsDraggingSheet(true);
   };
 
-  const handleSheetPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const d = dragRef.current;
-    if (!d) return;
-    const deltaPct = ((d.startY - e.clientY) / d.parentHeight) * 100;
-    const nextPct = Math.max(12, Math.min(76, d.startPct + deltaPct));
-    setMobileHeightPct(nextPct);
-  };
-
-  const handleSheetPointerUp = () => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    setIsDraggingSheet(false);
-    if (mobileHeightPct < 17) {
-      setMobileHeightPct(44);
-      onClose();
-    } else if (mobileHeightPct < 24) {
-      setMobileHeightPct(24);
+  const handleSheetKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setMobileHeightPct((cur) => Math.min(76, cur + 6));
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setMobileHeightPct((cur) => Math.max(24, cur - 6));
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleCycleSheetHeight();
     }
-  };
-
-  const handleCycleSheetHeight = () => {
-    setMobileHeightPct((cur) => (cur < 40 ? 44 : cur < 58 ? 64 : 30));
   };
 
   if (!open) return null;
@@ -161,40 +251,48 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   const visibleSections = SLIDER_SECTIONS.filter(
     (sec) => !sec.styles || sec.styles.includes(textureStyle)
   );
+  const activeHeightPct = dragRef.current ? dragRef.current.currentPct : mobileHeightPct;
 
   return (
     <aside
       ref={asideRef}
-      style={{ '--mobile-sheet-h': `${mobileHeightPct}%` } as React.CSSProperties}
+      style={{ '--mobile-sheet-h': `${activeHeightPct}%` } as React.CSSProperties}
       className={[
-        'flex shrink-0 flex-col bg-[#0d1110]',
-        'h-[var(--mobile-sheet-h)] w-full border-t border-[#1f2b24]',
-        'md:h-full md:w-[296px] md:border-t-0 md:border-r lg:w-[328px]',
+        'relative z-20 flex shrink-0 flex-col bg-[#0d1110]',
+        'h-[var(--mobile-sheet-h)] w-full border-t border-[#293a30] shadow-[0_-8px_24px_rgba(0,0,0,0.45)]',
+        'md:z-auto md:h-full md:w-[296px] md:border-t-0 md:border-r md:border-[#1f2b24] md:shadow-none lg:w-[328px]',
         isDraggingSheet ? 'select-none' : 'transition-[height] duration-150 ease-out md:transition-none',
       ].join(' ')}
       aria-label="Texture Parameters"
     >
-      {/* Mobile Drag-to-Resize Handle Bar (drag to balance viewport vs controls, double-tap to cycle size) */}
+      {/* Mobile Drag-to-Resize Handle Bar (generous touch target; drag to resize, double-tap to cycle size) */}
       <div
-        onPointerDown={handleSheetPointerDown}
-        onPointerMove={handleSheetPointerMove}
-        onPointerUp={handleSheetPointerUp}
-        onPointerCancel={handleSheetPointerUp}
-        onDoubleClick={handleCycleSheetHeight}
-        className="flex shrink-0 cursor-ns-resize touch-none items-center justify-center py-1.5 md:hidden"
-        title="Drag to resize controls panel (double-tap to toggle size)"
+        role="slider"
+        tabIndex={0}
+        aria-orientation="vertical"
         aria-label="Resize controls panel"
+        aria-valuemin={12}
+        aria-valuemax={76}
+        aria-valuenow={Math.round(activeHeightPct)}
+        onPointerDown={handleSheetPointerDown}
+        onTouchStart={(e) => e.stopPropagation()}
+        onKeyDown={handleSheetKeyDown}
+        className={[
+          'relative flex h-9 shrink-0 cursor-ns-resize touch-none select-none items-center justify-center border-b border-[#19231d] transition-colors md:hidden',
+          isDraggingSheet ? 'bg-[#151e1a]' : 'bg-[#101614] active:bg-[#151e1a]',
+        ].join(' ')}
+        title="Drag to resize controls panel (double-tap to toggle size)"
       >
         <div
           className={[
-            'h-1 w-10 rounded-full transition-colors',
-            isDraggingSheet ? 'bg-[#82d474]' : 'bg-[#2c3c32]',
+            'h-[5px] rounded-full transition-all duration-150',
+            isDraggingSheet ? 'w-16 bg-[#82d474]' : 'w-12 bg-[#4a6253]',
           ].join(' ')}
         />
       </div>
 
       {/* Compact Header: Single row on phone (< md), stacked 2-row on tablet/desktop (md+) */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-[#1f2b24] px-2 pt-0 pb-1.5 md:flex-col md:items-stretch md:gap-2 md:px-3 md:py-2">
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-[#1f2b24] px-2 py-1.5 md:flex-col md:items-stretch md:gap-2 md:px-3 md:py-2">
         <div className="min-w-0 flex-1 md:flex-none">
           <PresetDropdown
             presets={presets}
