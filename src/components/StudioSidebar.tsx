@@ -12,6 +12,7 @@ import {
 import {
   DEFAULT_PARAMS,
   formatResolutionLabel,
+  getSliderFineStep,
   SLIDER_SECTIONS,
   type GrassParams,
   type ParamKey,
@@ -25,6 +26,7 @@ import {
   formatFrameIndex,
 } from '../utils/animationExport';
 import { PresetDropdown } from './PresetDropdown';
+import { StudioSlider } from './StudioSlider';
 
 export interface SidebarAnimationControls {
   active: boolean;
@@ -410,7 +412,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
               </button>
 
               {isOpen && (
-                <div className="touch-slider-gutter border-t border-[#1f2b24] pl-4 pr-2.5 pt-1 pb-2.5 md:pl-6 md:pb-3 lg:px-2.5">
+                <div className="border-t border-[#1f2b24] px-2.5 pt-1 pb-2.5 md:pb-3">
                   {/* Inline Baked Animation Playback & Loop Controls */}
                   {isAnimSec && animationControls && (
                     <div className="mt-2 mb-3 border-b border-[#1f2b24] pb-3">
@@ -538,21 +540,24 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                               : 'Static Pose'}
                           </span>
                         </div>
-                        <input
-                          type="range"
-                          className="studio-range"
+                        <StudioSlider
                           disabled={animationControls.baking}
                           min={0}
                           max={Math.max(1, animationControls.frameCount - 1)}
                           step={1}
+                          fineStep={1}
                           value={curFrameIdx}
-                          onChange={(e) => {
-                            const f = parseInt(e.target.value, 10);
+                          ariaLabel="Animation loop frame"
+                          ariaValueText={
+                            animationControls.active || animationControls.bakedReady
+                              ? `${formatFrameIndex(curFrameIdx, animationControls.frameCount)} of ${animationControls.frameCount}`
+                              : 'Static Pose'
+                          }
+                          onChange={(f) => {
                             animationControls.onScrubPhase(
-                              f / Math.max(1, animationControls.frameCount)
+                              Math.round(f) / Math.max(1, animationControls.frameCount)
                             );
                           }}
-                          aria-label="Animation loop frame"
                         />
                       </div>
 
@@ -681,18 +686,16 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                             })}
                           </div>
                         ) : (
-                          <input
-                            type="range"
-                            className={
-                              isTimeOfDay
-                                ? 'studio-range studio-range-tod'
-                                : 'studio-range'
-                            }
+                          <StudioSlider
+                            variant={isTimeOfDay ? 'tod' : 'default'}
                             min={s.min}
                             max={s.max}
                             step={s.step}
+                            fineStep={getSliderFineStep(s)}
                             value={val}
-                            onChange={(e) => onChangeParam(s.key, parseFloat(e.target.value))}
+                            ariaLabel={s.label}
+                            ariaValueText={s.fmt(val)}
+                            onChange={(nextVal) => onChangeParam(s.key, nextVal)}
                           />
                         )}
                       </div>

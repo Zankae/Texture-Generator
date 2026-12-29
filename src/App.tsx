@@ -51,7 +51,7 @@ export default function App() {
                         <span className="sm:hidden">Texture Gen</span>
                         <span className="hidden sm:inline">Texture Generator</span>
                       </span>
-                      <span className="hidden rounded bg-[#19221e] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#8a9b90] sm:inline">
+                      <span className="shrink-0 rounded bg-[#19221e] px-1 py-0.5 font-mono text-[9.5px] font-medium text-[#8a9b90] sm:px-1.5 sm:text-[10px]">
                         {APP_VERSION}
                       </span>
                     </div>

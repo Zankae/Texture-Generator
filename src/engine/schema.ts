@@ -217,6 +217,8 @@ export interface SliderDef {
   min: number;
   max: number;
   step: number;
+  /** Smallest display-unit increment used by the - / + fine adjustment buttons (defaults to step) */
+  fineStep?: number;
   def: number;
   scope: LayerDirtyScope;
   fmt: (v: number) => string;
@@ -224,6 +226,10 @@ export interface SliderDef {
   options?: string[];
   /** If defined, slider is shown only in these texture styles */
   styles?: TextureStyle[];
+}
+
+export function getSliderFineStep(slider: SliderDef): number {
+  return slider.fineStep ?? slider.step;
 }
 
 export interface SliderSection {
@@ -421,6 +427,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
         min: 0.6,
         max: 4.5,
         step: 0.05,
+        fineStep: 0.01,
         def: 1.45,
         scope: 'grass',
         fmt: (v) => `${v.toFixed(2)}×`,
@@ -599,11 +606,11 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     title: 'Density & Turf',
     defaultOpen: true,
     sliders: [
-      { key: 'density', label: 'Density', min: 20, max: 500, step: 5, def: 120, scope: 'grass', fmt: (v) => `${v}%` },
+      { key: 'density', label: 'Density', min: 20, max: 500, step: 5, fineStep: 1, def: 120, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'depthSlices', label: 'Depth Layers', min: 4, max: 16, step: 1, def: 10, scope: 'grass', fmt: (v) => `${v}` },
-      { key: 'grassScale', label: 'Scale', min: 0.4, max: 2.2, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'grassScale', label: 'Scale', min: 0.4, max: 2.2, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'tuftClustering', label: 'Tuft Clustering', min: 0, max: 100, step: 1, def: 65, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'tuftSpread', label: 'Tuft Spread', min: 0.4, max: 2.2, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'tuftSpread', label: 'Tuft Spread', min: 0.4, max: 2.2, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'bareSoil', label: 'Bare Soil', min: 0, max: 60, step: 1, def: 0, scope: 'terrain', fmt: (v) => `${v}%` },
     ],
   },
@@ -612,9 +619,9 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     title: 'Blade Shape',
     defaultOpen: false,
     sliders: [
-      { key: 'bladeLength', label: 'Length', min: 0.3, max: 2.5, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'bladeLength', label: 'Length', min: 0.3, max: 2.5, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'lengthVar', label: 'Length Variation', min: 0, max: 100, step: 1, def: 45, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'bladeWidth', label: 'Width', min: 0.4, max: 2.4, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'bladeWidth', label: 'Width', min: 0.4, max: 2.4, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'tipTaper', label: 'Tip Taper', min: 0, max: 100, step: 1, def: 85, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'bladeCurvature', label: 'Curvature', min: 0, max: 100, step: 1, def: 35, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'bladeSBend', label: 'S-Bend', min: 0, max: 100, step: 1, def: 12, scope: 'grass', fmt: (v) => `${v}%` },
@@ -630,7 +637,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'windStrength', label: 'Wind Lean', min: 0, max: 100, step: 1, def: 0, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'windDir', label: 'Wind Angle', min: 0, max: 360, step: 1, def: 45, scope: 'grass', fmt: (v) => `${v}°` },
       { key: 'organicFlow', label: 'Swirl Flow', min: 0, max: 100, step: 1, def: 0, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'flowScale', label: 'Flow Scale', min: 0.5, max: 3.0, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'flowScale', label: 'Flow Scale', min: 0.5, max: 3.0, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'dirChaos', label: 'Chaos', min: 0, max: 100, step: 1, def: 70, scope: 'grass', fmt: (v) => `${v}%` },
     ],
   },
@@ -679,7 +686,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
         options: FLOWER_PALETTE_LABELS,
         fmt: (v) => FLOWER_PALETTE_LABELS[Math.round(v)] ?? 'Meadow Mix',
       },
-      { key: 'plantScale', label: 'Plant Scale', min: 0.5, max: 2.2, step: 0.05, def: 1.0, scope: 'clover', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'plantScale', label: 'Plant Scale', min: 0.5, max: 2.2, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'clover', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'plantClustering', label: 'Patch Clustering', min: 0, max: 100, step: 1, def: 55, scope: 'clover', fmt: (v) => `${v}%` },
       { key: 'plantShadow', label: 'Plant Shadows', min: 0, max: 100, step: 1, def: 100, scope: 'clover', fmt: (v) => `${v}%` },
     ],
@@ -689,11 +696,11 @@ export const SLIDER_SECTIONS: SliderSection[] = [
     title: 'Lighting & Shadows',
     defaultOpen: false,
     sliders: [
-      { key: 'timeOfDay', label: 'Time of Day', min: 0, max: 24, step: 0.25, def: 13.5, scope: 'all-lit', fmt: (v) => formatTimeOfDay(v) },
+      { key: 'timeOfDay', label: 'Time of Day', min: 0, max: 24, step: 0.25, fineStep: 1 / 60, def: 13.5, scope: 'all-lit', fmt: (v) => formatTimeOfDay(v) },
       { key: 'sunAngle', label: 'Sun Angle', min: 0, max: 360, step: 1, def: 315, scope: 'all-lit', fmt: (v) => `${v}°` },
       { key: 'sunElevation', label: 'Sun Elevation', min: 15, max: 85, step: 1, def: 55, scope: 'all-lit', fmt: (v) => `${v}°` },
       { key: 'shadowOpacity', label: 'Blade Shadows', min: 0, max: 100, step: 1, def: 58, scope: 'grass', fmt: (v) => `${v}%` },
-      { key: 'shadowLength', label: 'Shadow Length', min: 0.3, max: 2.5, step: 0.05, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'shadowLength', label: 'Shadow Length', min: 0.3, max: 2.5, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'grass', fmt: (v) => `${v.toFixed(2)}×` },
       { key: 'rootAO', label: 'Root AO', min: 0, max: 100, step: 1, def: 62, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'tipSpecular', label: 'Tip Sheen', min: 0, max: 100, step: 1, def: 8, scope: 'grass', fmt: (v) => `${v}%` },
       { key: 'macroShade', label: 'Cloud Shade', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
@@ -723,7 +730,7 @@ export const SLIDER_SECTIONS: SliderSection[] = [
       { key: 'animPlantSway', label: 'Plant Sway', min: 0, max: 100, step: 1, def: 36, scope: 'clover', fmt: (v) => `${v}%` },
       { key: 'animCloudDrift', label: 'Cloud Drift', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'animRippleLoop', label: 'Rain Ripple Motion', min: 0, max: 100, step: 1, def: 60, scope: 'composite', fmt: (v) => `${v}%` },
-      { key: 'animSpeed', label: 'Playback Speed', min: 0.25, max: 3.0, step: 0.05, def: 1.0, scope: 'composite', fmt: (v) => `${v.toFixed(2)}×` },
+      { key: 'animSpeed', label: 'Playback Speed', min: 0.25, max: 3.0, step: 0.05, fineStep: 0.01, def: 1.0, scope: 'composite', fmt: (v) => `${v.toFixed(2)}×` },
     ],
   },
 ];
