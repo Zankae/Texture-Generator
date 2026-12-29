@@ -81,6 +81,7 @@ interface DownloadMenuProps {
   activeStyle: TextureStyle;
   activeResolution: TextureResolution;
   activeMapChannel: PbrMapChannel;
+  enabledMaps?: Record<PbrMapChannel, boolean>;
   animFrameCount: number;
   animFps: number;
   animActive: boolean;
@@ -101,11 +102,20 @@ interface DownloadMenuProps {
   onCancelExport: () => void;
 }
 
+const ALL_ENABLED_MAPS: Record<PbrMapChannel, boolean> = {
+  albedo: true,
+  normal: true,
+  height: true,
+  roughness: true,
+  ao: true,
+};
+
 export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
   assetPrefix = 'texture',
   activeStyle,
   activeResolution,
   activeMapChannel,
+  enabledMaps = ALL_ENABLED_MAPS,
   animFrameCount,
   animFps,
   animActive,
@@ -191,7 +201,33 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
     });
   };
 
+  // Sync ZIP map selection when maps are toggled off/on via the viewport power buttons
+  useEffect(() => {
+    setSelectedMaps((prev) => {
+      let changed = false;
+      const next = new Set<PbrMapChannel>();
+      for (const ch of prev) {
+        if (enabledMaps[ch]) {
+          next.add(ch);
+        } else {
+          changed = true;
+        }
+      }
+      if (next.size === 0 && channelPack === 'none') {
+        const firstEnabled = PBR_MAP_CHANNELS.find((c) => enabledMaps[c.id])?.id;
+        if (firstEnabled) {
+          next.add(firstEnabled);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [enabledMaps, channelPack]);
+
+  const enabledMapIds = PBR_MAP_CHANNELS.map((c) => c.id).filter((id) => enabledMaps[id]);
+
   const toggleMapChannel = (ch: PbrMapChannel) => {
+    if (!enabledMaps[ch]) return;
     setSelectedMaps((prev) => {
       const next = new Set(prev);
       if (next.has(ch)) {
@@ -204,11 +240,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
   };
 
   const toggleAllPbrMaps = () => {
+    if (enabledMapIds.length === 0) return;
     setSelectedMaps((prev) => {
-      if (prev.size === PBR_MAP_CHANNELS.length) {
-        return new Set<PbrMapChannel>(['albedo']);
+      const allEnabledChecked = enabledMapIds.every((id) => prev.has(id));
+      if (allEnabledChecked) {
+        return new Set<PbrMapChannel>([enabledMapIds[0]]);
       }
-      return new Set<PbrMapChannel>(PBR_MAP_CHANNELS.map((c) => c.id));
+      return new Set<PbrMapChannel>(enabledMapIds);
     });
   };
 
@@ -233,7 +271,9 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
         ? mapCount
         : (zipFrames + 1) * mapCount;
   const totalFiles = selectedCount * perTierFiles;
-  const allPbrSelected = selectedMaps.size === PBR_MAP_CHANNELS.length;
+  const allPbrSelected =
+    enabledMapIds.length > 0 && enabledMapIds.every((id) => selectedMaps.has(id));
+  const activeMapDisabled = !enabledMaps[activeMapChannel];
   const activeStyleInfo = TEXTURE_STYLE_BY_KEY[activeStyle];
   const activeMapInfo = PBR_MAP_CHANNEL_BY_ID[activeMapChannel];
   const activeExt = getExportExtension(exportFormat, false).toUpperCase();
@@ -415,7 +455,9 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                         setChannelPack(pack.id);
                         if (pack.id === 'none') {
                           setSelectedMaps((prev) =>
-                            prev.size === 0 ? new Set<PbrMapChannel>(['albedo']) : prev
+                            prev.size === 0 && enabledMapIds.length > 0
+                              ? new Set<PbrMapChannel>([enabledMapIds[0]])
+                              : prev
                           );
                         }
                       }}
@@ -444,11 +486,18 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
           <div className="space-y-1.5 p-2">
             <button
               type="button"
+              disabled={activeMapDisabled}
               onClick={() => {
+                if (activeMapDisabled) return;
                 setOpen(false);
                 onDownloadActive(currentFormatOptions);
               }}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f]"
+              title={
+                activeMapDisabled
+                  ? `${activeMapInfo.label} map is disabled — enable it below the viewport tabs to export`
+                  : undefined
+              }
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-[#24332a] disabled:hover:bg-[#141c19]"
             >
               <div className="flex min-w-0 items-center gap-2.5">
                 <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#66b858]/16 text-[#82d474]">
@@ -470,8 +519,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                   </div>
                 </div>
               </div>
-              <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#82d474]">
-                {formatInfo.shortLabel}
+              <span
+                className={[
+                  'shrink-0 font-mono text-[10.5px] tabular-nums',
+                  activeMapDisabled ? 'text-[#e07a7a]' : 'text-[#82d474]',
+                ].join(' ')}
+              >
+                {activeMapDisabled ? 'Off' : formatInfo.shortLabel}
               </span>
             </button>
 
@@ -508,11 +562,18 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
 
             <button
               type="button"
+              disabled={activeMapDisabled}
               onClick={() => {
+                if (activeMapDisabled) return;
                 setOpen(false);
                 onDownloadFlipbook(zipFrames, zipFps, currentFormatOptions);
               }}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f]"
+              title={
+                activeMapDisabled
+                  ? `${activeMapInfo.label} map is disabled — enable it below the viewport tabs to export`
+                  : undefined
+              }
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#24332a] bg-[#141c19] px-3 py-2 text-left transition hover:border-[#66b858]/45 hover:bg-[#19241f] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-[#24332a] disabled:hover:bg-[#141c19]"
             >
               <div className="flex min-w-0 items-center gap-2.5">
                 <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#66b858]/16 text-[#82d474]">
@@ -534,8 +595,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                   </div>
                 </div>
               </div>
-              <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[#82d474]">
-                Sheet
+              <span
+                className={[
+                  'shrink-0 font-mono text-[10.5px] tabular-nums',
+                  activeMapDisabled ? 'text-[#e07a7a]' : 'text-[#82d474]',
+                ].join(' ')}
+              >
+                {activeMapDisabled ? 'Off' : 'Sheet'}
               </span>
             </button>
           </div>
@@ -683,35 +749,48 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                 </span>
                 <button
                   type="button"
+                  disabled={enabledMapIds.length === 0}
                   onClick={toggleAllPbrMaps}
                   className={[
-                    'cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition',
+                    'cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40',
                     allPbrSelected
                       ? 'bg-[#66b858]/20 text-[#93e285]'
                       : 'text-[#82d474] hover:bg-white/[0.05]',
                   ].join(' ')}
                 >
-                  {allPbrSelected ? 'Color Only' : 'Select All 5 PBR'}
+                  {allPbrSelected
+                    ? 'Single Map'
+                    : enabledMapIds.length === PBR_MAP_CHANNELS.length
+                      ? 'Select All 5 PBR'
+                      : `Select Enabled (${enabledMapIds.length})`}
                 </button>
               </div>
               <div className="flex flex-wrap gap-1">
                 {PBR_MAP_CHANNELS.map((ch) => {
-                  const isOn = selectedMaps.has(ch.id);
+                  const isMapEnabled = enabledMaps[ch.id];
+                  const isOn = isMapEnabled && selectedMaps.has(ch.id);
                   return (
                     <button
                       key={ch.id}
                       type="button"
+                      disabled={!isMapEnabled}
                       onClick={() => toggleMapChannel(ch.id)}
-                      title={ch.description}
+                      title={
+                        isMapEnabled
+                          ? ch.description
+                          : `${ch.label} map is disabled — turn it on below the viewport map tabs`
+                      }
                       className={[
-                        'inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-0.5 text-[11px] font-medium transition',
+                        'inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40',
                         isOn
                           ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
                           : 'border-[#202d25] bg-[#0d1110] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
                       ].join(' ')}
                     >
                       {isOn && <Check className="h-2.5 w-2.5 shrink-0" />}
-                      <span>{ch.shortLabel}</span>
+                      <span className={!isMapEnabled ? 'line-through decoration-[#ef4444]/80' : ''}>
+                        {ch.shortLabel}
+                      </span>
                     </button>
                   );
                 })}
@@ -786,11 +865,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
               <span>
                 {selectedCount === 0
                   ? 'Select at least 1 resolution'
-                  : includeAnimation
-                    ? `Download Animated ZIP (${totalFiles} ${activeExt}s · ${selectedCount} ${selectedCount === 1 ? 'Res' : 'Sizes'})`
-                    : mapCount > 1
-                      ? `Download ZIP (${totalFiles} ${activeExt}s · ${mapCount} Maps)`
-                      : `Download ZIP (${totalFiles} ${totalFiles === 1 ? 'image' : 'images'})`}
+                  : mapCount === 0
+                    ? 'Enable or select at least 1 map'
+                    : includeAnimation
+                      ? `Download Animated ZIP (${totalFiles} ${activeExt}s · ${selectedCount} ${selectedCount === 1 ? 'Res' : 'Sizes'})`
+                      : mapCount > 1
+                        ? `Download ZIP (${totalFiles} ${activeExt}s · ${mapCount} Maps)`
+                        : `Download ZIP (${totalFiles} ${totalFiles === 1 ? 'image' : 'images'})`}
               </span>
             </button>
           </div>

@@ -14,6 +14,7 @@ import {
   Paintbrush,
   Pause,
   Play,
+  Power,
   Redo2,
   RefreshCw,
   RotateCcw,
@@ -161,10 +162,19 @@ interface PinnedSnapshotA {
   pixelated: boolean;
 }
 
+const DEFAULT_ENABLED_MAPS: Record<PbrMapChannel, boolean> = {
+  albedo: true,
+  normal: true,
+  height: true,
+  roughness: true,
+  ao: true,
+};
+
 interface SavedGrassWorkspace {
   params: GrassParams;
   activePresetId: string | null;
   lockedParams?: ParamKey[];
+  enabledMaps?: Partial<Record<PbrMapChannel, boolean>>;
   style?: TextureStyle;
   /** @deprecated Legacy field migrated into `style` on load */
   detailLevel?: string;
@@ -267,10 +277,20 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
         )
       : [];
 
+    const rawEnabled: Record<PbrMapChannel, boolean> = { ...DEFAULT_ENABLED_MAPS };
+    if (parsed.enabledMaps && typeof parsed.enabledMaps === 'object') {
+      for (const ch of PBR_MAP_CHANNELS) {
+        if (typeof parsed.enabledMaps[ch.id] === 'boolean') {
+          rawEnabled[ch.id] = parsed.enabledMaps[ch.id] as boolean;
+        }
+      }
+    }
+
     return {
       params: mergedParams,
       activePresetId: parsed.activePresetId ?? null,
       lockedParams: rawLocked,
+      enabledMaps: rawEnabled,
       style,
       resolution: validRes,
       tile: Boolean(parsed.tile),
@@ -285,6 +305,7 @@ export interface GrassToolbarState {
   textureStyle: TextureStyle;
   resolution: TextureResolution;
   mapChannel: PbrMapChannel;
+  enabledMaps: Record<PbrMapChannel, boolean>;
   tile: boolean;
   tileGrid: TileGridSize;
   showSeams: boolean;
@@ -383,6 +404,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const [tileGrid, setTileGrid] = useState<TileGridSize>(1);
   const [showSeams, setShowSeams] = useState(true);
   const [mapChannel, setMapChannel] = useState<PbrMapChannel>('albedo');
+  const [enabledMaps, setEnabledMaps] = useState<Record<PbrMapChannel, boolean>>(() => ({
+    ...DEFAULT_ENABLED_MAPS,
+    ...(initialSaved.current?.enabledMaps ?? {}),
+  }));
   const [view3D, setView3D] = useState<boolean>(false);
   const [compareMode, setCompareMode] = useState<CompareMode>('off');
   const [compareChannel, setCompareChannel] = useState<PbrMapChannel>('normal');
@@ -500,6 +525,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     tileGrid,
     showSeams,
     mapChannel,
+    enabledMaps,
     view3D,
     compareMode,
     compareChannel,
@@ -531,6 +557,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     tileGrid,
     showSeams,
     mapChannel,
+    enabledMaps,
     view3D,
     compareMode,
     compareChannel,
@@ -607,6 +634,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           params: cur.params,
           activePresetId: cur.activePresetId,
           lockedParams: Array.from(cur.lockedParams),
+          enabledMaps: cur.enabledMaps,
           style: cur.textureStyle,
           resolution: cur.resolution,
           tile: cur.tile,
@@ -623,7 +651,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       window.clearTimeout(timerId);
       window.removeEventListener('pagehide', saveNow);
     };
-  }, [params, activePresetId, lockedParams, textureStyle, resolution, tile, seed]);
+  }, [params, activePresetId, lockedParams, enabledMaps, textureStyle, resolution, tile, seed]);
 
   // Release offscreen 3D PBR canvases & active listeners cleanly on unmount
   useEffect(() => {
@@ -1964,6 +1992,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     setTile(initTile);
     setTileGrid(1);
     setMapChannel('albedo');
+    const resetMaps = { ...DEFAULT_ENABLED_MAPS };
+    latestRef.current.enabledMaps = resetMaps;
+    setEnabledMaps(resetMaps);
     setView3D(false);
     setCompareMode('off');
     setAnimActive(false);
@@ -3351,6 +3382,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleToggleSidebar = useCallback(() => setSidebarOpen((v) => !v), []);
   const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleToggleMapEnabled = useCallback((ch: PbrMapChannel) => {
+    setEnabledMaps((prev) => {
+      const next = { ...prev, [ch]: !prev[ch] };
+      latestRef.current.enabledMaps = next;
+      return next;
+    });
+  }, []);
   const handleGenerate = useCallback(() => {
     invalidateBakedAnimation(true);
     const st = latestRef.current;
@@ -3434,6 +3472,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     textureStyle,
     resolution,
     mapChannel,
+    enabledMaps,
     tile,
     tileGrid,
     showSeams,
@@ -3536,6 +3575,113 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 />
               )}
 
+              {/* Disabled Map Diagonal Red Cross Overlay (2D single map & split-compare halves) */}
+              {!view3D && compareMode === 'off' && !enabledMaps[mapChannel] && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-12 overflow-hidden rounded bg-[#160606]/36"
+                  aria-label={`${PBR_MAP_CHANNEL_BY_ID[mapChannel].label} map disabled`}
+                >
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="h-full w-full drop-shadow-[0_0_8px_rgba(239,68,68,0.55)]"
+                  >
+                    <line
+                      x1="0"
+                      y1="0"
+                      x2="100"
+                      y2="100"
+                      stroke="#ef4444"
+                      strokeWidth="3.5"
+                      strokeOpacity="0.9"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1="100"
+                      y1="0"
+                      x2="0"
+                      y2="100"
+                      stroke="#ef4444"
+                      strokeWidth="3.5"
+                      strokeOpacity="0.9"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </svg>
+                </div>
+              )}
+
+              {!view3D && compareMode === 'pbr' && !enabledMaps[mapChannel] && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-12 overflow-hidden rounded bg-[#160606]/36"
+                  style={{ clipPath: `inset(0 ${(1 - splitPos) * 100}% 0 0)` }}
+                  aria-label={`${PBR_MAP_CHANNEL_BY_ID[mapChannel].label} map disabled`}
+                >
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="h-full w-full drop-shadow-[0_0_8px_rgba(239,68,68,0.55)]"
+                  >
+                    <line
+                      x1="0"
+                      y1="0"
+                      x2="100"
+                      y2="100"
+                      stroke="#ef4444"
+                      strokeWidth="3.5"
+                      strokeOpacity="0.9"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                    <line
+                      x1="100"
+                      y1="0"
+                      x2="0"
+                      y2="100"
+                      stroke="#ef4444"
+                      strokeWidth="3.5"
+                      strokeOpacity="0.9"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </svg>
+                </div>
+              )}
+
+              {!view3D &&
+                ((compareMode === 'pbr' && !enabledMaps[compareChannel]) ||
+                  (compareMode === 'snapshot' && !enabledMaps[mapChannel])) && (
+                  <div
+                    className="pointer-events-none absolute inset-0 z-12 overflow-hidden rounded bg-[#160606]/36"
+                    style={{ clipPath: `inset(0 0 0 ${splitPos * 100}%)` }}
+                    aria-label="Compared map disabled"
+                  >
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="h-full w-full drop-shadow-[0_0_8px_rgba(239,68,68,0.55)]"
+                    >
+                      <line
+                        x1="0"
+                        y1="0"
+                        x2="100"
+                        y2="100"
+                        stroke="#ef4444"
+                        strokeWidth="3.5"
+                        strokeOpacity="0.9"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <line
+                        x1="100"
+                        y1="0"
+                        x2="0"
+                        y2="100"
+                        stroke="#ef4444"
+                        strokeWidth="3.5"
+                        strokeOpacity="0.9"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    </svg>
+                  </div>
+                )}
+
               {/* Interactive Split-Screen Wipe Divider & Side Labels */}
               {!view3D && compareMode !== 'off' && (
                 <>
@@ -3628,108 +3774,149 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           topCenterSlot={
             <div
               className={[
-                'absolute left-1/2 z-20 flex max-w-[calc(100%-12px)] -translate-x-1/2 items-center sm:max-w-[calc(100%-16px)]',
+                'pointer-events-none absolute left-1/2 z-20 flex max-w-[calc(100%-12px)] -translate-x-1/2 items-start sm:max-w-[calc(100%-16px)]',
                 view3D ? 'top-1.5 md:top-2.5' : 'top-1.5 md:top-12 lg:top-2.5',
               ].join(' ')}
             >
               <div
-                className="no-scrollbar inline-flex items-center gap-0.5 overflow-x-auto rounded-[8px] border border-[#1f2b24] bg-[#101613]/92 p-0.5 shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-md"
+                className="no-scrollbar pointer-events-none inline-grid grid-cols-[repeat(6,max-content)] grid-rows-[auto_auto] items-center gap-x-0.5 overflow-x-auto pb-1"
                 role="group"
                 aria-label="PBR Texture Map & 3D Preview"
               >
-                {PBR_MAP_CHANNELS.map((ch) => {
+                {/* Continuous rounded top bar backdrop spanning Row 1 */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-auto col-start-1 col-end-7 row-start-1 self-stretch rounded-[8px] border border-[#1f2b24] bg-[#101613]/92 shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-md"
+                />
+
+                {PBR_MAP_CHANNELS.map((ch, idx) => {
                   const active = !view3D && mapChannel === ch.id;
+                  const isMapOn = enabledMaps[ch.id];
+                  const colStartClass =
+                    idx === 0
+                      ? 'col-start-1'
+                      : idx === 1
+                        ? 'col-start-2'
+                        : idx === 2
+                          ? 'col-start-3'
+                          : idx === 3
+                            ? 'col-start-4'
+                            : 'col-start-5';
                   return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => {
-                        setView3D(false);
-                        setMapChannel(ch.id);
-                      }}
-                      title={`${ch.label} Map — ${ch.description}`}
-                      className={[
-                        'cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-medium transition sm:px-2 sm:text-[11px]',
-                        active
-                          ? 'bg-[#66b858]/20 text-[#92e084]'
-                          : 'text-[#8a9b90] hover:bg-white/[0.05] hover:text-[#e3ebe5]',
-                      ].join(' ')}
-                    >
-                      {ch.shortLabel}
-                    </button>
+                    <React.Fragment key={ch.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setView3D(false);
+                          setMapChannel(ch.id);
+                        }}
+                        title={`${ch.label} Map${isMapOn ? '' : ' (Disabled)'} — ${ch.description}`}
+                        className={[
+                          colStartClass,
+                          'pointer-events-auto row-start-1 z-10 my-[2px] cursor-pointer whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-medium transition sm:px-2 sm:text-[11px]',
+                          idx === 0 ? 'ml-[2px]' : '',
+                          active
+                            ? 'bg-[#66b858]/20 text-[#92e084]'
+                            : 'text-[#8a9b90] hover:bg-white/[0.05] hover:text-[#e3ebe5]',
+                          !isMapOn ? 'opacity-60' : '',
+                        ].join(' ')}
+                      >
+                        {ch.shortLabel}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleMapEnabled(ch.id)}
+                        aria-pressed={isMapOn}
+                        aria-label={`${isMapOn ? 'Disable' : 'Enable'} ${ch.label} map`}
+                        title={`${ch.label} Map: ${isMapOn ? 'ON (click to disable)' : 'OFF (click to enable)'}`}
+                        className={[
+                          colStartClass,
+                          'pointer-events-auto row-start-2 mt-1.5 justify-self-center inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full border backdrop-blur-md transition active:translate-y-px sm:h-6 sm:w-6',
+                          isMapOn
+                            ? 'border-[#66b858]/55 bg-[#122014]/92 text-[#92e084] shadow-[0_0_10px_rgba(102,184,88,0.32)] hover:border-[#82d474]/75 hover:bg-[#192e1c]'
+                            : 'border-[#1f2b24] bg-[#0e1411]/92 text-[#475d50] shadow-[0_4px_10px_rgba(0,0,0,0.45)] hover:border-[#2d3e34] hover:text-[#7a9485]',
+                        ].join(' ')}
+                      >
+                        <Power className="h-2.5 w-2.5 sm:h-3 sm:w-3" />
+                      </button>
+                    </React.Fragment>
                   );
                 })}
-                <div className="mx-0.5 h-3.5 w-px shrink-0 bg-[#223028]" />
-                <button
-                  type="button"
-                  onClick={handleToggle3D}
-                  title="Interactive 3D PBR Material Preview (Tab) — Terrain, Sphere, Plane, Cube, Slab, Rock"
-                  className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
-                    view3D
-                      ? 'bg-[#66b858] text-[#081207]'
-                      : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
-                  ].join(' ')}
-                >
-                  <Box className="h-3 w-3" />
-                  <span>3D</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleCompare}
-                  title="Split-Screen Material Compare (Live PBR Channel Wipe or Pinned A/B Snapshot)"
-                  className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
-                    !view3D && compareMode !== 'off'
-                      ? 'bg-[#66b858] text-[#081207]'
-                      : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
-                  ].join(' ')}
-                >
-                  <Columns2 className="h-3 w-3" />
-                  <span className="hidden sm:inline">Compare</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleToggleAnimPlay}
-                  title={
-                    animBaking
-                      ? 'Cancel animation bake'
-                      : animPlaying
-                        ? view3D
-                          ? 'Pause baked 3D wind loop'
-                          : 'Pause baked wind loop'
-                        : activeBakedReady && !activeBakeStale
-                          ? view3D
-                            ? 'Play baked 3D wind loop'
-                            : 'Play baked wind loop'
-                          : view3D
-                            ? 'Bake & play seamless 3D PBR wind loop'
-                            : 'Bake & play seamless wind loop'
-                  }
-                  className={[
-                    'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
-                    animBaking
-                      ? 'bg-[#d8b765]/22 text-[#f0d484]'
-                      : animPlaying
+
+                <div className="pointer-events-auto col-start-6 row-start-1 z-10 my-[2px] mr-[2px] inline-flex items-center gap-0.5">
+                  <div className="mx-0.5 h-3.5 w-px shrink-0 bg-[#223028]" />
+                  <button
+                    type="button"
+                    onClick={handleToggle3D}
+                    title="Interactive 3D PBR Material Preview (Tab) — Terrain, Sphere, Plane, Cube, Slab, Rock"
+                    className={[
+                      'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
+                      view3D
                         ? 'bg-[#66b858] text-[#081207]'
-                        : animActive || activeBakedReady
-                          ? 'bg-[#66b858]/20 text-[#92e084]'
-                          : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
-                  ].join(' ')}
-                >
-                  {animBaking ? (
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                  ) : animPlaying ? (
-                    <Pause className="h-3 w-3 fill-current" />
-                  ) : (
-                    <Wind className="h-3 w-3" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {animBaking
-                      ? `${animBakeProgress?.frame ?? 1}/${animBakeProgress?.totalFrames ?? animFrameCount}`
-                      : 'Anim'}
-                  </span>
-                </button>
+                        : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                    ].join(' ')}
+                  >
+                    <Box className="h-3 w-3" />
+                    <span>3D</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleCompare}
+                    title="Split-Screen Material Compare (Live PBR Channel Wipe or Pinned A/B Snapshot)"
+                    className={[
+                      'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
+                      !view3D && compareMode !== 'off'
+                        ? 'bg-[#66b858] text-[#081207]'
+                        : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                    ].join(' ')}
+                  >
+                    <Columns2 className="h-3 w-3" />
+                    <span className="hidden sm:inline">Compare</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleAnimPlay}
+                    title={
+                      animBaking
+                        ? 'Cancel animation bake'
+                        : animPlaying
+                          ? view3D
+                            ? 'Pause baked 3D wind loop'
+                            : 'Pause baked wind loop'
+                          : activeBakedReady && !activeBakeStale
+                            ? view3D
+                              ? 'Play baked 3D wind loop'
+                              : 'Play baked wind loop'
+                            : view3D
+                              ? 'Bake & play seamless 3D PBR wind loop'
+                              : 'Bake & play seamless wind loop'
+                    }
+                    className={[
+                      'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
+                      animBaking
+                        ? 'bg-[#d8b765]/22 text-[#f0d484]'
+                        : animPlaying
+                          ? 'bg-[#66b858] text-[#081207]'
+                          : animActive || activeBakedReady
+                            ? 'bg-[#66b858]/20 text-[#92e084]'
+                            : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                    ].join(' ')}
+                  >
+                    {animBaking ? (
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                    ) : animPlaying ? (
+                      <Pause className="h-3 w-3 fill-current" />
+                    ) : (
+                      <Wind className="h-3 w-3" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {animBaking
+                        ? `${animBakeProgress?.frame ?? 1}/${animBakeProgress?.totalFrames ?? animFrameCount}`
+                        : 'Anim'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           }
@@ -3737,6 +3924,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             view3D ? (
               <Material3DPreview
                 maps={pbrSnapshots}
+                enabledMaps={enabledMaps}
                 tile={tile}
                 pixelated={isVoxel3DPixelated}
                 pixelGridRes={resolution}
@@ -3882,7 +4070,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
               {exportError && (
                 <div
                   role="alert"
-                  className="pointer-events-auto absolute top-14 left-1/2 z-30 flex max-w-[min(92vw,440px)] -translate-x-1/2 items-center gap-2 rounded-lg border border-[#e05d5d]/45 bg-[#1b1111]/95 px-3 py-2 text-[11.5px] text-[#f4b0b0] shadow-xl backdrop-blur-md"
+                  className="pointer-events-auto absolute top-20 left-1/2 z-30 flex max-w-[min(92vw,440px)] -translate-x-1/2 items-center gap-2 rounded-lg border border-[#e05d5d]/45 bg-[#1b1111]/95 px-3 py-2 text-[11.5px] text-[#f4b0b0] shadow-xl backdrop-blur-md md:top-28 lg:top-20"
                 >
                   <span className="leading-snug">{exportError}</span>
                   <button
@@ -4148,6 +4336,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           activeStyle={t.textureStyle}
           activeResolution={t.resolution}
           activeMapChannel={t.mapChannel}
+          enabledMaps={t.enabledMaps}
           animFrameCount={t.animFrameCount}
           animFps={t.animFps}
           animActive={t.animActive}

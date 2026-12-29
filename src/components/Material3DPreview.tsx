@@ -16,13 +16,23 @@ import {
   Sunrise,
   Thermometer,
 } from 'lucide-react';
+import type { PbrMapChannel } from '../engine/schema';
 import type { PbrSnapshotSet } from '../engine/webglGrassEngine';
 
 export type PreviewMeshType = 'terrain' | 'sphere' | 'plane' | 'cube' | 'slab' | 'rock';
 export type LightingEnvType = 'studio' | 'golden' | 'overcast' | 'night';
 
+const ALL_MAPS_ENABLED: Record<PbrMapChannel, boolean> = {
+  albedo: true,
+  normal: true,
+  height: true,
+  roughness: true,
+  ao: true,
+};
+
 interface Material3DPreviewProps {
   maps: PbrSnapshotSet | null;
+  enabledMaps?: Record<PbrMapChannel, boolean>;
   tile: boolean;
   pixelated: boolean;
   pixelGridRes?: number;
@@ -121,6 +131,10 @@ uniform float uVoxelGrid;
 uniform float uFrostSnow;
 uniform int uLightingEnv;
 uniform float uShowHeatmap;
+uniform float uEnableAlbedo;
+uniform float uEnableNormal;
+uniform float uEnableRoughness;
+uniform float uEnableAo;
 
 out vec4 fragColor;
 
@@ -546,33 +560,44 @@ SurfaceSample evalPlanarSurface(
   }
 
   bool useVoxelLod = (uVoxelGrid > 1.0 && uPomDepth > 0.0005);
-  vec3 albedoSrgb = useVoxelLod
-    ? textureLod(uAlbedoMap, uv, 0.0).rgb
-    : textureGrad(uAlbedoMap, uv, ddx, ddy).rgb;
-  vec3 albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
+  vec3 albedo = vec3(0.32);
+  if (uEnableAlbedo > 0.5) {
+    vec3 albedoSrgb = useVoxelLod
+      ? textureLod(uAlbedoMap, uv, 0.0).rgb
+      : textureGrad(uAlbedoMap, uv, ddx, ddy).rgb;
+    albedo = pow(max(albedoSrgb, vec3(0.0)), vec3(2.2));
+  }
   float surfHeight = useVoxelLod
     ? textureLod(uHeightMap, uv, 0.0).r
     : textureGrad(uHeightMap, uv, ddx, ddy).r;
-  float roughness = clamp(
-    useVoxelLod
-      ? textureLod(uRoughnessMap, uv, 0.0).r
-      : textureGrad(uRoughnessMap, uv, ddx, ddy).r,
-    0.03,
-    0.98
-  );
-  float ao = clamp(
-    useVoxelLod
-      ? textureLod(uAoMap, uv, 0.0).r
-      : textureGrad(uAoMap, uv, ddx, ddy).r,
-    0.15,
-    1.0
-  ) * wallAo;
+  float roughness = 0.72;
+  if (uEnableRoughness > 0.5) {
+    roughness = clamp(
+      useVoxelLod
+        ? textureLod(uRoughnessMap, uv, 0.0).r
+        : textureGrad(uRoughnessMap, uv, ddx, ddy).r,
+      0.03,
+      0.98
+    );
+  }
+  float ao = wallAo;
+  if (uEnableAo > 0.5) {
+    ao = clamp(
+      useVoxelLod
+        ? textureLod(uAoMap, uv, 0.0).r
+        : textureGrad(uAoMap, uv, ddx, ddy).r,
+      0.15,
+      1.0
+    ) * wallAo;
+  }
 
-  float waterSmooth = 1.0 - smoothstep(0.045, 0.13, roughness);
+  float waterSmooth = uEnableRoughness > 0.5 ? (1.0 - smoothstep(0.045, 0.13, roughness)) : 0.0;
   vec3 normalW;
   if (voxelWall) {
     vec3 wallN = T * voxelNormalTS.x + B * voxelNormalTS.y + Ngeom * 0.16;
     normalW = normalize(wallN);
+  } else if (uEnableNormal < 0.5) {
+    normalW = Ngeom;
   } else {
     vec3 mapN = (useVoxelLod
       ? textureLod(uNormalMap, uv, 0.0).rgb
@@ -585,7 +610,7 @@ SurfaceSample evalPlanarSurface(
   }
 
   vec3 snowGlint = vec3(0.0);
-  if (uFrostSnow > 0.005) {
+  if (uEnableAlbedo > 0.5 && uFrostSnow > 0.005) {
     float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
     float maxC = max(albedo.r, max(albedo.g, albedo.b));
     float minC = min(albedo.r, min(albedo.g, albedo.b));
@@ -1685,6 +1710,7 @@ const MAX_POM_DEPTH = 0.22;
 
 export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
   maps,
+  enabledMaps = ALL_MAPS_ENABLED,
   tile,
   pixelated,
   pixelGridRes,
@@ -1742,6 +1768,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     voxelGrid: resolvedVoxelGrid,
     animActive,
     animFrameIndex,
+    enabledMaps,
   });
   stateRef.current = {
     meshType,
@@ -1758,6 +1785,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     voxelGrid: resolvedVoxelGrid,
     animActive,
     animFrameIndex,
+    enabledMaps,
   };
 
   const [contextVersion, setContextVersion] = useState(0);
@@ -1920,6 +1948,10 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     const uFrostSnow = gl.getUniformLocation(prog, 'uFrostSnow');
     const uLightingEnv = gl.getUniformLocation(prog, 'uLightingEnv');
     const uShowHeatmap = gl.getUniformLocation(prog, 'uShowHeatmap');
+    const uEnableAlbedo = gl.getUniformLocation(prog, 'uEnableAlbedo');
+    const uEnableNormal = gl.getUniformLocation(prog, 'uEnableNormal');
+    const uEnableRoughness = gl.getUniformLocation(prog, 'uEnableRoughness');
+    const uEnableAo = gl.getUniformLocation(prog, 'uEnableAo');
 
     const uWireViewProj = gl.getUniformLocation(wireProg, 'uViewProj');
     const uWireHeightMap = gl.getUniformLocation(wireProg, 'uHeightMap');
@@ -2008,7 +2040,8 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
 
       const reliefNorm = Math.min(1, Math.max(0, cfg.reliefAmount / 100));
       const pomNorm = Math.min(1, Math.max(0, cfg.pomAmount / 100));
-      const effectiveDisp = reliefNorm * MAX_RELIEF_DISP;
+      const heightOn = cfg.enabledMaps.height;
+      const effectiveDisp = heightOn ? reliefNorm * MAX_RELIEF_DISP : 0.0;
       const normalStrength = 0.55 + reliefNorm * 1.15;
       const useTriplanar =
         cfg.meshType === 'sphere' ||
@@ -2026,7 +2059,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       const triScale = cfg.repeat * triBaseFactor;
       const mesh = st.meshes[cfg.meshType];
       // Scale POM depth naturally with UV tiling so real-world surface depth stays consistent at 1x/2x/3x
-      const effectivePomDepth = pomNorm * MAX_POM_DEPTH * (cfg.repeat / 2.0);
+      const effectivePomDepth = heightOn ? pomNorm * MAX_POM_DEPTH * (cfg.repeat / 2.0) : 0.0;
 
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
@@ -2043,6 +2076,10 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
       gl.uniform1f(uFrostSnow, cfg.frostSnow);
       gl.uniform1i(uLightingEnv, ENV_INDEX[cfg.lightingEnv]);
       gl.uniform1f(uShowHeatmap, cfg.showHeatmap ? 1.0 : 0.0);
+      gl.uniform1f(uEnableAlbedo, cfg.enabledMaps.albedo ? 1.0 : 0.0);
+      gl.uniform1f(uEnableNormal, cfg.enabledMaps.normal ? 1.0 : 0.0);
+      gl.uniform1f(uEnableRoughness, cfg.enabledMaps.roughness ? 1.0 : 0.0);
+      gl.uniform1f(uEnableAo, cfg.enabledMaps.ao ? 1.0 : 0.0);
 
       const useAnimTex = cfg.animActive && st.animFrameTextures.length > 0;
       const frameCount = st.animFrameTextures.length;
@@ -2405,6 +2442,7 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     resolvedVoxelGrid,
     animActive,
     animFrameIndex,
+    enabledMaps,
   ]);
 
   // Wheel zoom

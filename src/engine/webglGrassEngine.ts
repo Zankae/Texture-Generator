@@ -471,9 +471,9 @@ void main() {
 
   float h = clamp(
     0.5
-      + c.x * uLargeRelief * 0.34
-      + c.y * uSmallRelief * 0.20
-      + c.z * uMicro * 0.08,
+      + c.x * uLargeRelief * 0.44
+      + c.y * uSmallRelief * 0.27
+      + c.z * uMicro * 0.13,
     0.0,
     1.0
   );
@@ -492,9 +492,9 @@ void main() {
   vec3 dx = (lR - lL) * 256.0;
   vec3 dy = (lU - lD) * 256.0;
 
-  float wLarge = (uLargeRelief * 0.28) / (0.65 + largeFreq * 0.35);
-  float wSmall = (uSmallRelief * 0.24) / (0.55 + smallFreq * 0.38);
-  float wMicro = (uMicro * 0.14) / (0.55 + 22.0 * 0.38);
+  float wLarge = (uLargeRelief * 0.34) / (0.65 + largeFreq * 0.35);
+  float wSmall = (uSmallRelief * 0.30) / (0.55 + smallFreq * 0.38);
+  float wMicro = (uMicro * 0.20) / (0.55 + 22.0 * 0.38);
 
   float dhdx = dx.x * wLarge + dx.y * wSmall + dx.z * wMicro;
   float dhdy = dy.x * wLarge + dy.y * wSmall + dy.z * wMicro;
@@ -2740,9 +2740,9 @@ DrySurface evalDrySurface(vec2 sUv, vec2 wrappedWorld) {
 
   ds.terrR = terr.r;
   float gndLum = dot(gnd, vec3(0.299, 0.587, 0.114));
-  ds.gndMicro = gndLum * 0.10;
-  float terrWeight = clamp(0.25 + uReliefAmt * 0.75, 0.25, 1.0);
-  ds.dryGroundH = mix(0.22, terr.r * 0.52 + 0.08, terrWeight);
+  ds.gndMicro = gndLum * 0.12;
+  float terrWeight = clamp(0.32 + uReliefAmt * 0.68, 0.32, 1.0);
+  ds.dryGroundH = mix(0.20, terr.r * 0.64 + 0.03, terrWeight);
 
   float grassLum = grass.a > 0.01 ? dot(grass.rgb / grass.a, vec3(0.299, 0.587, 0.114)) : 0.0;
   float plantLum = plant.a > 0.01 ? dot(plant.rgb / plant.a, vec3(0.299, 0.587, 0.114)) : 0.0;
@@ -2752,13 +2752,13 @@ DrySurface evalDrySurface(vec2 sUv, vec2 wrappedWorld) {
   float cH = 0.0;
   if (grass.a > 0.01) {
     float isBlade = smoothstep(0.04, 0.14, grassLum);
-    float bladeH = (0.14 + smoothstep(0.06, 0.62, grassLum) * 0.42) * isBlade;
+    float bladeH = (0.12 + smoothstep(0.06, 0.62, grassLum) * 0.36) * isBlade;
     cH = mix(cH, bladeH, clamp(grass.a * isBlade, 0.0, 1.0));
   }
 
   if (plant.a > 0.01) {
     float isPlant = smoothstep(0.05, 0.16, plantLum);
-    float plantH = max(cH, 0.30 + smoothstep(0.10, 0.78, plantLum) * 0.32);
+    float plantH = max(cH, 0.26 + smoothstep(0.10, 0.78, plantLum) * 0.28);
     cH = mix(cH, plantH, clamp(plant.a * isPlant, 0.0, 1.0));
   }
 
@@ -2806,8 +2806,8 @@ WeatherField evalWeatherHeightOnly(vec2 wrappedWorld, DrySurface ds) {
     float waterLevel = mix(0.18, 0.82, pow(uRainPuddles, 0.82));
     float basinDepth = waterLevel - basinH;
 
-    float waterPlaneH = clamp(0.10 + waterLevel * 0.52, 0.14, 0.62);
-    float basinGroundH = 0.10 + basinH * 0.52;
+    float waterPlaneH = clamp(0.08 + waterLevel * 0.56, 0.12, 0.64);
+    float basinGroundH = 0.06 + basinH * 0.58;
     float shoreConform = smoothstep(-0.16, 0.0, basinDepth);
     float groundMacro = mix(ds.dryGroundH, basinGroundH, shoreConform);
 
@@ -4911,7 +4911,8 @@ export class WebGLGrassEngine {
   private getCombinedRelief(p: GrassParams): number {
     const lg = p.largeTerrainRelief / 100;
     const sm = p.terrainRelief / 100;
-    return Math.min(1, Math.max(lg, sm) + Math.min(lg, sm) * 0.35);
+    const mc = (p.terrainMicroBump / 100) * 0.65;
+    return Math.min(1, Math.max(lg, sm, mc) + Math.min(lg, sm) * 0.35 + mc * 0.2);
   }
 
   private computeSlices(
