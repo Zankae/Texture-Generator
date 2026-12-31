@@ -2,7 +2,6 @@
 
 GPU-accelerated procedural PBR texture generator Progressive Web App built for **PC Desktop**, **Tablet**, and **Phone**. Designed around an extensible multi-material workspace tab architecture (currently featuring the **Grass** procedural generator, with shared 2D/3D inspection, PBR, animation, preset, and export pipelines ready for additional texture types).
 
-- **Original prototype HTML:** `original/texture-generator.html`
 - **Live PWA:** `https://zankae.github.io/Texture-Generator/`
 
 ## Features
