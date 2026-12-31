@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Blend,
   Box,
   Camera,
   ChevronDown,
@@ -27,10 +28,9 @@ import {
   X,
 } from 'lucide-react';
 import { DownloadMenu, type BatchExportTarget } from '../components/DownloadMenu';
-import { Material3DPreview } from '../components/Material3DPreview';
-import { ShortcutsModal } from '../components/ShortcutsModal';
 import { StudioSidebar } from '../components/StudioSidebar';
 import { ZoomableCanvasViewport } from '../components/ZoomableCanvasViewport';
+import { useMaterialLibrary } from '../context/MaterialLibraryContext';
 import {
   clampResolution,
   DEFAULT_PARAMS,
@@ -93,6 +93,16 @@ import {
 import { randomizeGrassParams } from '../utils/randomizer';
 import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
 import { APP_VERSION } from '../version';
+
+const Material3DPreview = lazy(() =>
+  import('../components/Material3DPreview').then((m) => ({ default: m.Material3DPreview }))
+);
+const MaterialBlendPreview = lazy(() =>
+  import('../components/MaterialBlendPreview').then((m) => ({ default: m.MaterialBlendPreview }))
+);
+const ShortcutsModal = lazy(() =>
+  import('../components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
 
 // Storage key retained as v5 for backwards compatibility with existing user workspaces
 const STORAGE_KEY = 'texture-generator-grass-v5';
@@ -302,6 +312,8 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
 }
 
 export interface GrassToolbarState {
+  assetPrefix?: string;
+  initTooltip?: string;
   textureStyle: TextureStyle;
   resolution: TextureResolution;
   mapChannel: PbrMapChannel;
@@ -377,6 +389,7 @@ function disposePbrSnapshotList(list: PbrSnapshotSet[] | null | undefined): void
 }
 
 export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderToolbar }) => {
+  const { publishMaterialSnapshot } = useMaterialLibrary();
   const initialSaved = useRef<SavedGrassWorkspace | null>(loadSavedGrass());
 
   const [params, setParams] = useState<GrassParams>(
@@ -409,6 +422,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     ...(initialSaved.current?.enabledMaps ?? {}),
   }));
   const [view3D, setView3D] = useState<boolean>(false);
+  const [viewBlend, setViewBlend] = useState<boolean>(false);
   const [compareMode, setCompareMode] = useState<CompareMode>('off');
   const [compareChannel, setCompareChannel] = useState<PbrMapChannel>('normal');
   const [splitPos, setSplitPos] = useState<number>(0.5);
@@ -527,6 +541,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     mapChannel,
     enabledMaps,
     view3D,
+    viewBlend,
     compareMode,
     compareChannel,
     splitPos,
@@ -559,6 +574,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     mapChannel,
     enabledMaps,
     view3D,
+    viewBlend,
     compareMode,
     compareChannel,
     splitPos,
@@ -697,11 +713,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     pendingScopeRef.current = null;
   }, []);
 
-  const refresh3DSnapshots = useCallback((immediate = false) => {
+  const refresh3DSnapshots = useCallback((immediate = false, forceForLibrary = false) => {
     const captureNow = () => {
       const engine = engineRef.current;
       const st = latestRef.current;
-      if (!engine || !st.view3D || st.animBaking || engine.getCurrentWorkResolution() === 0) return;
+      if (
+        !engine ||
+        (!st.view3D && !st.viewBlend && !forceForLibrary) ||
+        st.animBaking ||
+        engine.getCurrentWorkResolution() === 0
+      ) {
+        return;
+      }
+      const snapSize = st.view3D ? st.resolution : Math.min(512, Math.max(256, st.resolution));
       const snaps = engine.capturePbrMapsFor3D(
         st.textureStyle,
         st.params,
@@ -714,9 +738,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           mapChannel: st.mapChannel,
           anim: { active: st.animActive, phase: animPhaseRef.current },
         },
-        st.resolution
+        snapSize
       );
-      if (snaps) replacePbrSnapshots(snaps);
+      if (snaps) {
+        replacePbrSnapshots(snaps);
+        publishMaterialSnapshot({
+          id: 'grass',
+          maps: snaps,
+          style: st.textureStyle,
+          resolution: st.resolution,
+          tile: st.tile,
+          seed: st.seed,
+        });
+      }
     };
 
     if (snapshot3DTimerRef.current !== null) {
@@ -731,7 +765,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         captureNow();
       }, 65);
     }
-  }, [replacePbrSnapshots]);
+  }, [publishMaterialSnapshot, replacePbrSnapshots]);
 
   const executeRender = useCallback(
     (opts: {
@@ -794,8 +828,10 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           } else {
             setProgressVisible(false);
           }
-          if (latestRef.current.view3D) {
+          if (latestRef.current.view3D || latestRef.current.viewBlend) {
             refresh3DSnapshots(false);
+          } else if (opts.scope === 'all') {
+            refresh3DSnapshots(false, true);
           }
           opts.onDone?.();
         },
@@ -1678,6 +1714,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleToggleCompare = useCallback(() => {
     setView3D(false);
+    setViewBlend(false);
+    latestRef.current.viewBlend = false;
     setCompareMode((cur) => {
       if (cur !== 'off') return 'off';
       if (compareChannel === mapChannel) {
@@ -1686,6 +1724,19 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       return 'pbr';
     });
   }, [compareChannel, mapChannel]);
+
+  const handleToggleBlend = useCallback(() => {
+    setView3D(false);
+    latestRef.current.view3D = false;
+    setCompareMode('off');
+    setAnimPlaying(false);
+    latestRef.current.animPlaying = false;
+    setViewBlend((v) => {
+      const next = !v;
+      latestRef.current.viewBlend = next;
+      return next;
+    });
+  }, []);
 
   const handleSelectCompareMode = useCallback(
     (nextMode: CompareMode) => {
@@ -1749,12 +1800,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     window.addEventListener('pointercancel', onUp);
   }, []);
 
-  // Capture fresh 5-map PBR set immediately when entering 3D preview mode
+  // Capture fresh 5-map PBR set immediately when entering 3D or Blend preview mode
   useEffect(() => {
-    if (view3D) {
+    if (view3D || viewBlend) {
       refresh3DSnapshots(true);
     }
-  }, [view3D, refresh3DSnapshots]);
+  }, [view3D, viewBlend, refresh3DSnapshots]);
 
   const applyHistoryEntry = useCallback(
     (entry: WorkspaceHistoryEntry) => {
@@ -3042,6 +3093,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     const wasPlaying = st.animPlaying;
     if (st.animBaking) handleCancelBake();
     setCompareMode('off');
+    setViewBlend(false);
+    latestRef.current.viewBlend = false;
     setView3D(entering3D);
     latestRef.current.view3D = entering3D;
 
@@ -3118,6 +3171,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       if (key === 'Escape') {
         if (latestRef.current.shortcutsOpen) {
           setShortcutsOpen(false);
+        } else if (latestRef.current.viewBlend) {
+          setViewBlend(false);
+          latestRef.current.viewBlend = false;
         } else if (latestRef.current.compareMode !== 'off') {
           setCompareMode('off');
         }
@@ -3146,6 +3202,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           e.preventDefault();
           setView3D(false);
           latestRef.current.view3D = false;
+          setViewBlend(false);
+          latestRef.current.viewBlend = false;
           setMapChannel(ch.id);
           if (
             latestRef.current.compareMode === 'pbr' &&
@@ -3180,6 +3238,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       if (lower === 'c') {
         e.preventDefault();
         handleToggleCompare();
+      } else if (lower === 'm') {
+        e.preventDefault();
+        handleToggleBlend();
       } else if (lower === 't') {
         e.preventDefault();
         handleToggleTile();
@@ -3207,6 +3268,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     handleToggleAnimPlay,
     handleStepAnimFrame,
     handleToggleCompare,
+    handleToggleBlend,
     handleToggleTile,
     handleCycleTileGrid,
     handleRandomizeParams,
@@ -3514,7 +3576,11 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   return (
     <>
       {renderToolbar(toolbarState)}
-      <ShortcutsModal open={shortcutsOpen} onClose={handleCloseShortcuts} />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal open={shortcutsOpen} onClose={handleCloseShortcuts} />
+        </Suspense>
+      )}
 
       <div className="relative flex min-h-0 flex-1 flex-col-reverse overflow-hidden md:flex-row">
         <StudioSidebar
@@ -3548,9 +3614,9 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
         <ZoomableCanvasViewport
           textureResolution={resolution}
-          hideZoomHud={view3D}
+          hideZoomHud={view3D || viewBlend}
           hasBottomHud={
-            !view3D && (compareMode !== 'off' || animActive || animBaking || animBakedReady)
+            !view3D && !viewBlend && (compareMode !== 'off' || animActive || animBaking || animBakedReady)
           }
           hardwareCameraMode={resolution > 4096}
           onCameraChange={handleViewportCameraChange}
@@ -3790,7 +3856,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                 />
 
                 {PBR_MAP_CHANNELS.map((ch, idx) => {
-                  const active = !view3D && mapChannel === ch.id;
+                  const active = !view3D && !viewBlend && mapChannel === ch.id;
                   const isMapOn = enabledMaps[ch.id];
                   const colStartClass =
                     idx === 0
@@ -3808,6 +3874,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                         type="button"
                         onClick={() => {
                           setView3D(false);
+                          setViewBlend(false);
+                          latestRef.current.viewBlend = false;
                           setMapChannel(ch.id);
                         }}
                         title={`${ch.label} Map${isMapOn ? '' : ' (Disabled)'} — ${ch.description}`}
@@ -3866,7 +3934,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                     title="Split-Screen Material Compare (Live PBR Channel Wipe or Pinned A/B Snapshot)"
                     className={[
                       'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
-                      !view3D && compareMode !== 'off'
+                      !view3D && !viewBlend && compareMode !== 'off'
                         ? 'bg-[#66b858] text-[#081207]'
                         : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
                     ].join(' ')}
@@ -3876,7 +3944,27 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
                   </button>
                   <button
                     type="button"
-                    onClick={handleToggleAnimPlay}
+                    onClick={handleToggleBlend}
+                    title="2-Material Height Blend Preview (M) — Test seamless Grass & Dirt blending"
+                    className={[
+                      'inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 py-1 text-[10.5px] font-semibold transition sm:px-2 sm:text-[11px]',
+                      viewBlend
+                        ? 'bg-[#66b858] text-[#081207]'
+                        : 'text-[#a8c5b1] hover:bg-white/[0.06] hover:text-[#e3ebe5]',
+                    ].join(' ')}
+                  >
+                    <Blend className="h-3 w-3" />
+                    <span className="hidden sm:inline">Blend</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (viewBlend) {
+                        setViewBlend(false);
+                        latestRef.current.viewBlend = false;
+                      }
+                      handleToggleAnimPlay();
+                    }}
                     title={
                       animBaking
                         ? 'Cancel animation bake'
@@ -3921,31 +4009,59 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             </div>
           }
           overlaySlot={
-            view3D ? (
-              <Material3DPreview
-                maps={pbrSnapshots}
-                enabledMaps={enabledMaps}
-                tile={tile}
-                pixelated={isVoxel3DPixelated}
-                pixelGridRes={resolution}
-                sunAngle={params.sunAngle}
-                sunElevation={params.sunElevation}
-                frostSnow={params.frostSnow / 100}
-                animFrames={animBaked3DReady && !animBaked3DStale ? pbrAnimFrames : null}
-                animFrameIndex={active3DAnimFrameIdx}
-                animActive={Boolean(
-                  animActive && animBaked3DReady && !animBaked3DStale && pbrAnimFrames
-                )}
-                hudOverlaySlot={
-                  animActive || animBaking || animBaked3DReady ? animTransportBar : null
+            viewBlend ? (
+              <Suspense
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center bg-[#090c0b] text-xs text-[#8a9b90]">
+                    Loading Blend Preview...
+                  </div>
                 }
-              />
+              >
+                <MaterialBlendPreview
+                  activeTabId="grass"
+                  activeTabMaps={pbrSnapshots}
+                  activeTabTile={tile}
+                  sunAngle={params.sunAngle}
+                  sunElevation={params.sunElevation}
+                  onExitBlend={() => {
+                    setViewBlend(false);
+                    latestRef.current.viewBlend = false;
+                  }}
+                />
+              </Suspense>
+            ) : view3D ? (
+              <Suspense
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center bg-[#090c0b] text-xs text-[#8a9b90]">
+                    Loading 3D Preview...
+                  </div>
+                }
+              >
+                <Material3DPreview
+                  maps={pbrSnapshots}
+                  enabledMaps={enabledMaps}
+                  tile={tile}
+                  pixelated={isVoxel3DPixelated}
+                  pixelGridRes={resolution}
+                  sunAngle={params.sunAngle}
+                  sunElevation={params.sunElevation}
+                  frostSnow={params.frostSnow / 100}
+                  animFrames={animBaked3DReady && !animBaked3DStale ? pbrAnimFrames : null}
+                  animFrameIndex={active3DAnimFrameIdx}
+                  animActive={Boolean(
+                    animActive && animBaked3DReady && !animBaked3DStale && pbrAnimFrames
+                  )}
+                  hudOverlaySlot={
+                    animActive || animBaking || animBaked3DReady ? animTransportBar : null
+                  }
+                />
+              </Suspense>
             ) : null
           }
           bottomSlot={
             <>
               {/* Floating Bottom Control Stack (Compare + Animation Transport, zero overlap) */}
-              {!view3D && (compareMode !== 'off' || animActive || animBaking || animBakedReady) && (
+              {!view3D && !viewBlend && (compareMode !== 'off' || animActive || animBaking || animBakedReady) && (
                 <div className="pointer-events-none absolute bottom-3 left-1/2 z-25 flex max-w-[calc(100%-16px)] -translate-x-1/2 flex-col items-center gap-1.5">
                   {compareMode !== 'off' && (
                     <div
@@ -4092,8 +4208,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             width={1024}
             height={1024}
             className={[
-              'block h-full w-full bg-[#0a1206]',
-              resolution > 4096 ? '' : 'rounded',
+              'block h-full w-full',
+              resolution > 4096 ? 'bg-transparent' : 'rounded bg-[#0a1206]',
               isCrispPixels && resolution <= 4096 ? '[image-rendering:pixelated]' : '',
             ].join(' ')}
           />
@@ -4306,7 +4422,10 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           onClick={t.onInit}
           disabled={t.isExporting}
           className={`${btnBase} hidden font-mono text-[11px] font-semibold tracking-wider text-[#b7cabd] hover:border-[#66b858]/45 hover:text-[#92e084] disabled:cursor-not-allowed disabled:opacity-45 sm:inline-flex`}
-          title="Initialize clean starting point: 4K Raw grass, 12:00 noon, no flowers/weeds/water/clouds/bare soil/animation"
+          title={
+            t.initTooltip ??
+            'Initialize clean starting point: 4K Raw grass, 12:00 noon, no flowers/weeds/water/clouds/bare soil/animation'
+          }
         >
           INIT
         </button>
@@ -4332,7 +4451,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
         )}
 
         <DownloadMenu
-          assetPrefix="grass"
+          assetPrefix={t.assetPrefix ?? 'grass'}
           activeStyle={t.textureStyle}
           activeResolution={t.resolution}
           activeMapChannel={t.mapChannel}

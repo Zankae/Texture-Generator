@@ -2,15 +2,27 @@ import {
   SLIDER_SECTIONS,
   type GrassParams,
   type ParamKey,
-  type SliderDef,
   type TextureStyle,
 } from '../engine/schema';
+
+export interface RandomizableSliderDef<TKey extends string = string> {
+  key: TKey;
+  min: number;
+  max: number;
+  step: number;
+  styles?: TextureStyle[];
+}
+
+export interface RandomizableSection<TKey extends string = string> {
+  styles?: TextureStyle[];
+  sliders: RandomizableSliderDef<TKey>[];
+}
 
 /**
  * Picks a uniformly distributed step value across the entire inclusive [min, max] span
  * of a slider, giving every discrete step — including both endpoints — equal probability.
  */
-function pickUniformSliderValue(def: SliderDef): number {
+function pickUniformSliderValue<TKey extends string>(def: RandomizableSliderDef<TKey>): number {
   const span = def.max - def.min;
   if (span <= 0 || def.step <= 0) return def.min;
 
@@ -23,18 +35,17 @@ function pickUniformSliderValue(def: SliderDef): number {
 }
 
 /**
- * Uniform full-range parameter randomizer.
- * Randomizes every unlocked parameter applicable to the active style equally across its
- * full [min, max] span. Locked parameters always keep their exact current values.
+ * Generic uniform full-range parameter randomizer for any material schema (Grass, Dirt, etc.).
  */
-export function randomizeGrassParams(
-  current: GrassParams,
+export function randomizeParams<TKey extends string>(
+  current: Record<TKey, number>,
+  sections: RandomizableSection<TKey>[],
   style: TextureStyle,
-  lockedParams: ReadonlySet<ParamKey>
-): GrassParams {
-  const next: GrassParams = { ...current };
+  lockedParams: ReadonlySet<TKey>
+): Record<TKey, number> {
+  const next = { ...current };
 
-  for (const section of SLIDER_SECTIONS) {
+  for (const section of sections) {
     if (section.styles && !section.styles.includes(style)) continue;
 
     for (const slider of section.sliders) {
@@ -46,4 +57,15 @@ export function randomizeGrassParams(
   }
 
   return next;
+}
+
+/**
+ * Grass convenience wrapper preserving existing imports.
+ */
+export function randomizeGrassParams(
+  current: GrassParams,
+  style: TextureStyle,
+  lockedParams: ReadonlySet<ParamKey>
+): GrassParams {
+  return randomizeParams(current, SLIDER_SECTIONS, style, lockedParams) as GrassParams;
 }

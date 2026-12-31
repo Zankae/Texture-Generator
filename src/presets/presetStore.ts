@@ -79,11 +79,12 @@ export function exportPresetsToJson<T>(presets: UserPreset<T>[]): string {
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
-export function parseImportedPresetsJson(
+export function parseImportedPresetsJson<TParams extends Record<string, number> = GrassParams>(
   jsonText: string,
   tabId: TextureTabId,
-  existingIds: Set<string>
-): { imported: UserPreset<GrassParams>[]; skipped: number } {
+  existingIds: Set<string>,
+  defaultParams: TParams = DEFAULT_PARAMS as unknown as TParams
+): { imported: UserPreset<TParams>[]; skipped: number } {
   const parsed = JSON.parse(jsonText) as unknown;
   let rawList: unknown[] = [];
   if (Array.isArray(parsed)) {
@@ -98,7 +99,7 @@ export function parseImportedPresetsJson(
     throw new Error('Unrecognized preset file format.');
   }
 
-  const imported: UserPreset<GrassParams>[] = [];
+  const imported: UserPreset<TParams>[] = [];
   let skipped = 0;
   const usedIds = new Set(existingIds);
 
@@ -116,9 +117,9 @@ export function parseImportedPresetsJson(
     const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
     const name = (rawName || `Imported Preset ${i + 1}`).slice(0, 36);
 
-    const mergedParams: GrassParams = { ...DEFAULT_PARAMS };
+    const mergedParams = { ...defaultParams } as Record<string, number>;
     const srcParams = rec.params as Record<string, unknown>;
-    for (const key of Object.keys(DEFAULT_PARAMS) as (keyof GrassParams)[]) {
+    for (const key of Object.keys(defaultParams)) {
       const val = srcParams[key];
       if (typeof val === 'number' && Number.isFinite(val)) {
         mergedParams[key] = val;
@@ -151,7 +152,7 @@ export function parseImportedPresetsJson(
       name,
       favorite: Boolean(rec.favorite),
       thumbnail: thumb,
-      params: mergedParams,
+      params: mergedParams as TParams,
       seed,
       tile: Boolean(rec.tile),
       resolution,

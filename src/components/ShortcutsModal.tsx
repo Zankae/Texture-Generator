@@ -19,6 +19,7 @@ const SHORTCUT_GROUPS: { title: string; items: ShortcutRow[] }[] = [
       { keys: ['1', '–', '5'], label: 'Switch PBR map (Color, Normal, Height, Rough, AO)' },
       { keys: ['Tab'], label: 'Toggle 3D Material Preview' },
       { keys: ['C'], label: 'Toggle Split-Screen Compare' },
+      { keys: ['M'], label: 'Toggle 2-Material Blend Preview' },
       { keys: ['T'], label: 'Toggle Seamless Tileable' },
       { keys: ['G'], label: 'Cycle Tile Preview Grid (1×1–4×4)' },
       { keys: ['B'], label: 'Toggle Controls Sidebar' },

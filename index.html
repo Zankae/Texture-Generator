@@ -28,6 +28,89 @@
   </head>
   <body class="bg-[#090c0b] text-[#e3ebe5] antialiased">
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        var bootErrors = [];
+        function recordError(msg) {
+          if (!msg || window.__TEXTURE_GEN_BOOTED__) return;
+          if (bootErrors.length < 4) bootErrors.push(String(msg));
+        }
+        window.addEventListener('error', function (e) {
+          if (e && e.message) recordError(e.message);
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e && e.reason;
+          recordError(r && r.message ? r.message : r);
+        });
+        function showBootFallback(reason) {
+          if (window.__TEXTURE_GEN_BOOTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childNodes.length > 0) return;
+          document.documentElement.style.background = '#090c0b';
+          document.body.style.background = '#090c0b';
+          document.body.style.color = '#e3ebe5';
+          document.body.style.margin = '0';
+          document.body.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+          var detail = bootErrors.length ? bootErrors.join(' | ') : reason || 'App modules did not finish loading (preview rate limit or stale browser cache).';
+          var wrap = document.createElement('div');
+          wrap.style.cssText = 'display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;';
+          var card = document.createElement('div');
+          card.style.cssText = 'max-width:440px;width:100%;border:1px solid #2d3e34;background:#0d1110;border-radius:12px;padding:20px;text-align:center;';
+          var title = document.createElement('h1');
+          title.textContent = 'Preview failed to finish loading';
+          title.style.cssText = 'margin:0;font-size:15px;font-weight:600;color:#f08a8a;';
+          var desc = document.createElement('p');
+          desc.textContent = detail;
+          desc.style.cssText = 'margin:10px 0 16px;font-size:12px;line-height:1.5;color:#8a9b90;word-break:break-word;font-family:monospace;';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Clear Cache & Retry';
+          btn.style.cssText = 'border:1px solid #82d474;background:#66b858;color:#081207;border-radius:7px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;';
+          btn.onclick = function () {
+            btn.disabled = true;
+            btn.textContent = 'Clearing...';
+            var done = function () {
+              window.location.replace(window.location.pathname + '?retry=' + Date.now());
+            };
+            var tasks = [];
+            try {
+              if ('serviceWorker' in navigator && navigator.serviceWorker) {
+                tasks.push(
+                  navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  })
+                );
+              }
+            } catch (_) {}
+            try {
+              if ('caches' in window && window.caches) {
+                tasks.push(
+                  window.caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return window.caches.delete(k); }));
+                  })
+                );
+              }
+            } catch (_) {}
+            Promise.all(tasks).then(done, done);
+          };
+          card.appendChild(title);
+          card.appendChild(desc);
+          card.appendChild(btn);
+          wrap.appendChild(card);
+          root.appendChild(wrap);
+        }
+        window.__SHOW_BOOT_FALLBACK__ = showBootFallback;
+        window.setTimeout(function () {
+          if (!window.__TEXTURE_GEN_BOOTED__) {
+            showBootFallback('Timed out waiting for app modules to load. Wait ~15 seconds if rate-limited, then click Clear Cache & Retry.');
+          }
+        }, 25000);
+      })();
+    </script>
+    <script
+      type="module"
+      src="/src/main.tsx"
+      onerror="window.__SHOW_BOOT_FALLBACK__ && window.__SHOW_BOOT_FALLBACK__('Failed to load /src/main.tsx (HTTP error or rate limit).')"
+    ></script>
   </body>
 </html>

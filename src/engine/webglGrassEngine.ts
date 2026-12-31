@@ -4251,11 +4251,12 @@ vec3 sampleFiltered(vec2 tileUv, float uvPerPx, bool useSplit) {
 void main() {
   vec2 stageUv = uViewUvRect.xy + vUv * uViewUvRect.zw;
 
-  // Outside the texture stage: render exact viewport radial studio backdrop
+  // Outside the texture stage: render exact CSS farthest-corner radial studio backdrop (#111814 -> #080b0a)
   if (stageUv.x < 0.0 || stageUv.x > 1.0 || stageUv.y < 0.0 || stageUv.y > 1.0) {
-    vec2 centered = (vUv - vec2(0.5)) * vec2(uViewportPx.x / max(1.0, uViewportPx.y), 1.0);
-    float d = clamp(length(centered) * 1.15, 0.0, 1.0);
-    vec3 bg = mix(vec3(0.0667, 0.0941, 0.0784), vec3(0.0314, 0.0431, 0.0392), d);
+    vec2 deltaPx = (vUv - vec2(0.5)) * uViewportPx;
+    float maxR = max(1.0, length(uViewportPx * 0.5));
+    float d = clamp(length(deltaPx) / maxR, 0.0, 1.0);
+    vec3 bg = mix(vec3(0.06667, 0.09412, 0.07843), vec3(0.03137, 0.04314, 0.03922), d);
     outColor = vec4(bg, 1.0);
     return;
   }

@@ -1,8 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
-import App from './App.tsx';
 import './index.css';
+import App from './App.tsx';
 
 // Prevent browser/Safari pinch-zooming the app shell (image viewport handles its own zoom)
 document.addEventListener('gesturestart', (e) => e.preventDefault());
@@ -20,55 +20,71 @@ window.addEventListener(
 
 if (import.meta.env.DEV) {
   // Purge any stale dev service worker / caches from prior sessions so dev preview never reloads into a blank frame
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker
-      .getRegistrations()
-      .then((regs) => {
-        for (const reg of regs) {
-          void reg.unregister();
-        }
-      })
-      .catch(() => {
-        // Ignore SW cleanup errors in restricted iframes
-      });
-  }
-  if ('caches' in window) {
-    caches
-      .keys()
-      .then((keys) => {
-        for (const key of keys) {
-          if (key.includes('workbox')) {
-            void caches.delete(key);
+  try {
+    if ('serviceWorker' in navigator && navigator.serviceWorker) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          for (const reg of regs) {
+            void reg.unregister();
           }
-        }
-      })
-      .catch(() => {
-        // Ignore cache cleanup errors
-      });
+        })
+        .catch(() => {
+          // Ignore SW cleanup errors in restricted iframes
+        });
+    }
+  } catch {
+    // Ignore synchronous SecurityError in restricted iframes
+  }
+  try {
+    if ('caches' in window && window.caches) {
+      window.caches
+        .keys()
+        .then((keys) => {
+          for (const key of keys) {
+            if (key.includes('workbox')) {
+              void window.caches.delete(key);
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore cache cleanup errors
+        });
+    }
+  } catch {
+    // Ignore synchronous SecurityError in restricted iframes
   }
 } else {
-  // Production PWA: silent auto-update on reload / tab focus without showing any update prompt
-  let hasReloadedForSW = false;
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hasReloadedForSW) return;
-      hasReloadedForSW = true;
-      window.location.reload();
+  // Production PWA: silent auto-update on reload / tab focus (skip inside embedded preview iframes)
+  let isTopLevel = true;
+  try {
+    isTopLevel = window.self === window.top;
+  } catch {
+    isTopLevel = false;
+  }
+  if (isTopLevel) {
+    let hasReloadedForSW = false;
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (hasReloadedForSW) return;
+        hasReloadedForSW = true;
+        window.location.reload();
+      });
+    }
+
+    registerSW({
+      immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        if (!registration) return;
+        registration.update();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            registration.update();
+          }
+        });
+      },
     });
   }
-
-  registerSW({
-    immediate: true,
-    onRegisteredSW(_swUrl, registration) {
-      if (!registration) return;
-      registration.update();
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          registration.update();
-        }
-      });
-    },
-  });
 }
 
 interface ErrorBoundaryState {
@@ -110,6 +126,8 @@ class AppErrorBoundary extends React.Component<
     return this.props.children;
   }
 }
+
+(window as { __TEXTURE_GEN_BOOTED__?: boolean }).__TEXTURE_GEN_BOOTED__ = true;
 
 createRoot(document.getElementById('root')!).render(
   <AppErrorBoundary>

@@ -14,9 +14,7 @@ import {
 import {
   DEFAULT_PARAMS,
   formatResolutionLabel,
-  getSliderFineStep,
   SLIDER_SECTIONS,
-  type GrassParams,
   type ParamKey,
   type TextureResolution,
   type TextureStyle,
@@ -54,40 +52,65 @@ export interface SidebarAnimationControls {
 
 const SIDEBAR_FRAME_OPTIONS = [8, 12, 16, 24, 32] as const;
 
-interface StudioSidebarProps {
+export interface GenericSliderDef<TKey extends string = string> {
+  key: TKey;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  fineStep?: number;
+  def: number;
+  fmt: (v: number) => string;
+  options?: string[];
+  styles?: TextureStyle[];
+}
+
+export interface GenericSliderSection<TKey extends string = string> {
+  id: string;
+  title: string;
+  defaultOpen: boolean;
+  styles?: TextureStyle[];
+  sliders: GenericSliderDef<TKey>[];
+}
+
+interface StudioSidebarProps<TKey extends string = ParamKey> {
   open: boolean;
   onClose: () => void;
   textureStyle: TextureStyle;
-  params: GrassParams;
-  presets: UserPreset<GrassParams>[];
-  builtInPresets: UserPreset<GrassParams>[];
+  params: Record<TKey, number>;
+  sections?: GenericSliderSection<TKey>[];
+  defaultParams?: Record<TKey, number>;
+  presets: UserPreset<Record<TKey, number>>[];
+  builtInPresets: UserPreset<Record<TKey, number>>[];
   activePresetId: string | null;
-  lockedParams: ReadonlySet<ParamKey>;
+  lockedParams: ReadonlySet<TKey>;
   liveUpdate: boolean;
   animationControls?: SidebarAnimationControls;
   onToggleLiveUpdate: (checked: boolean) => void;
-  onToggleLockParam: (key: ParamKey) => void;
+  onToggleLockParam: (key: TKey) => void;
   onUnlockAllParams: () => void;
-  onSelectPreset: (preset: UserPreset<GrassParams>) => void;
+  onSelectPreset: (preset: UserPreset<Record<TKey, number>>) => void;
   onToggleFavoritePreset: (id: string) => void;
   onDeletePreset: (id: string) => void;
   onRenamePreset: (id: string, nextName: string) => void;
   onOverwritePreset: (id: string, thumbnail: string) => void;
-  onDuplicatePreset: (preset: UserPreset<GrassParams>) => void;
+  onDuplicatePreset: (preset: UserPreset<Record<TKey, number>>) => void;
   onExportPresetsJson: () => void;
   onImportPresetsJson: (jsonText: string) => { importedCount: number; error?: string };
   onRequestThumbnail: () => string;
   onSavePreset: (name: string, favorite: boolean, thumbnail: string) => void;
-  onChangeParam: (key: ParamKey, value: number) => void;
-  onResetParam: (key: ParamKey) => void;
+  onChangeParam: (key: TKey, value: number) => void;
+  onResetParam: (key: TKey) => void;
   onResetAll: () => void;
 }
 
-export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
+function StudioSidebarInner<TKey extends string = ParamKey>({
   open,
   onClose,
   textureStyle,
   params,
+  sections,
+  defaultParams,
   presets,
   builtInPresets,
   activePresetId,
@@ -110,22 +133,25 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
   onChangeParam,
   onResetParam,
   onResetAll,
-}) => {
+}: StudioSidebarProps<TKey>) {
+  const activeSections = (sections ?? (SLIDER_SECTIONS as unknown as GenericSliderSection<TKey>[])) as GenericSliderSection<TKey>[];
+  const activeDefaults = (defaultParams ?? (DEFAULT_PARAMS as unknown as Record<TKey, number>)) as Record<TKey, number>;
+
   const onChangeParamRef = useRef(onChangeParam);
   onChangeParamRef.current = onChangeParam;
 
   const sliderChangeHandlers = useMemo(() => {
-    const map = {} as Record<ParamKey, (nextVal: number) => void>;
-    for (const sec of SLIDER_SECTIONS) {
+    const map = {} as Record<TKey, (nextVal: number) => void>;
+    for (const sec of activeSections) {
       for (const s of sec.sliders) {
         const key = s.key;
         map[key] = (nextVal: number) => onChangeParamRef.current(key, nextVal);
       }
     }
     return map;
-  }, []);
+  }, [activeSections]);
   const [openSections, setOpenSections] = useState<Record<string, boolean>>(() =>
-    SLIDER_SECTIONS.reduce<Record<string, boolean>>((acc, s) => {
+    activeSections.reduce<Record<string, boolean>>((acc, s) => {
       acc[s.id] = s.defaultOpen;
       return acc;
     }, {})
@@ -283,7 +309,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
 
   if (!open) return null;
 
-  const visibleSections = SLIDER_SECTIONS.filter(
+  const visibleSections = activeSections.filter(
     (sec) => !sec.styles || sec.styles.includes(textureStyle)
   );
   const activeHeightPct = dragRef.current ? dragRef.current.currentPct : mobileHeightPct;
@@ -676,7 +702,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
 
                   {visibleSliders.map((s) => {
                     const val = params[s.key];
-                    const isModified = Math.abs(val - DEFAULT_PARAMS[s.key]) > 0.0001;
+                    const isModified = Math.abs(val - activeDefaults[s.key]) > 0.0001;
                     const isTimeOfDay = s.key === 'timeOfDay';
                     const isLocked = lockedParams.has(s.key);
                     return (
@@ -773,7 +799,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
                             min={s.min}
                             max={s.max}
                             step={s.step}
-                            fineStep={getSliderFineStep(s)}
+                            fineStep={s.fineStep ?? s.step}
                             value={val}
                             ariaLabel={s.label}
                             ariaValueText={s.fmt(val)}
@@ -791,4 +817,8 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = React.memo(({
       </div>
     </aside>
   );
-});
+}
+
+export const StudioSidebar = React.memo(StudioSidebarInner) as <TKey extends string = ParamKey>(
+  props: StudioSidebarProps<TKey>
+) => React.ReactElement | null;
