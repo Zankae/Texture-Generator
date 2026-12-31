@@ -345,7 +345,8 @@ export const StudioSlider: React.FC<StudioSliderProps> = React.memo(({
     window.addEventListener('pointercancel', onUp);
   };
 
-  const applyFineDelta = (dir: -1 | 1) => {
+  /** Returns false when the value is already at its limit */
+  const applyFineDelta = (dir: -1 | 1): boolean => {
     const {
       value: cur,
       min: lo,
@@ -354,11 +355,11 @@ export const StudioSlider: React.FC<StudioSliderProps> = React.memo(({
       disabled: isDis,
       onChange: cb,
     } = propsRef.current;
-    if (isDis) return;
+    if (isDis) return false;
     const next = stepFineValue(cur, dir, lo, hi, fs);
-    if (Math.abs(next - cur) > 1e-6) {
-      cb(next);
-    }
+    if (Math.abs(next - cur) <= 1e-6) return false;
+    cb(next);
+    return true;
   };
 
   const handleStepButtonPointerDown = (
@@ -377,7 +378,11 @@ export const StudioSlider: React.FC<StudioSliderProps> = React.memo(({
       repeatRef.current.didRepeat = true;
       applyFineDelta(dir);
       repeatRef.current.intervalId = window.setInterval(() => {
-        applyFineDelta(dir);
+        // The button disables itself at min/max and then never reports pointerup
+        if (!applyFineDelta(dir)) {
+          stopHoldRepeat();
+          repeatRef.current.didRepeat = false;
+        }
       }, 85);
     }, 420);
   };

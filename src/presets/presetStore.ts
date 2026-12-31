@@ -32,6 +32,9 @@ export interface UserPreset<TParams = GrassParams> {
 
 const PRESETS_STORAGE_KEY = 'texture-generator-user-presets-v1';
 
+export const PRESET_STORAGE_FULL_MESSAGE =
+  'Browser storage is full, so this preset change was not saved. Export your presets to JSON, then delete some.';
+
 export function sortUserPresets<T>(list: UserPreset<T>[]): UserPreset<T>[] {
   return [...list].sort((a, b) => {
     if (a.favorite !== b.favorite) return a.favorite ? -1 : 1;
@@ -51,19 +54,24 @@ export function loadUserPresets<T = GrassParams>(tabId: TextureTabId): UserPrese
   }
 }
 
+/** Returns false when the browser refused the write (usually the storage quota). */
 export function saveAllUserPresetsForTab<T = GrassParams>(
   tabId: TextureTabId,
   tabPresets: UserPreset<T>[]
-): void {
+): boolean {
+  let others: UserPreset<unknown>[] = [];
   try {
-    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
-    const existing: UserPreset<unknown>[] = raw ? (JSON.parse(raw) as UserPreset<unknown>[]) : [];
-    const others = Array.isArray(existing) ? existing.filter((p) => p && p.tabId !== tabId) : [];
-    const cleanTabPresets = tabPresets.filter((p) => !p.builtIn);
-    const merged = [...others, ...cleanTabPresets];
-    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(merged));
+    const existing: unknown = JSON.parse(localStorage.getItem(PRESETS_STORAGE_KEY) ?? '[]');
+    if (Array.isArray(existing)) others = existing.filter((p) => p && p.tabId !== tabId);
   } catch {
-    // Ignore storage quota errors
+    // Unreadable data: replace it instead of blocking every future save
+  }
+  try {
+    const merged = [...others, ...tabPresets.filter((p) => !p.builtIn)];
+    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(merged));
+    return true;
+  } catch {
+    return false;
   }
 }
 

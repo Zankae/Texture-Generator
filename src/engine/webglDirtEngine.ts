@@ -22,6 +22,7 @@
 
 import {
   DEFAULT_DIRT_PARAMS,
+  DIRT_SLIDER_SECTIONS,
   type DirtDirtyScope,
   type DirtParamKey,
   type DirtParams,
@@ -49,6 +50,8 @@ import {
   transformRgbaBufferInPlace,
   type ExportFormatOptions,
 } from '../utils/exportFormats';
+import { nextFrame, scheduleFrame } from '../utils/frameScheduler';
+import { computeChunkHaloPx } from './chunkHalo';
 
 type InternalRenderChannel = PbrMapChannel | 'orm' | 'height16';
 
@@ -74,7 +77,6 @@ export interface DirtBakeAnimationOptions {
   frameCount: number;
   seed: number;
   tile: boolean;
-  tickScope: 'composite' | 'debris';
   view: RenderViewOptions;
   onProgress?: (p: { frame: number; totalFrames: number; pct: number }) => void;
   isCancelled?: () => boolean;
@@ -87,7 +89,6 @@ export interface DirtBakePbrAnimationOptions {
   frameCount: number;
   seed: number;
   tile: boolean;
-  tickScope: 'composite' | 'debris';
   restoreView: RenderViewOptions;
   onProgress?: (p: { frame: number; totalFrames: number; pct: number }) => void;
   isCancelled?: () => boolean;
@@ -401,7 +402,10 @@ void main() {
 
   // 1. Macro rolling earth swells
   float macroP = max(1.0, floor(2.0 / max(0.35, uLargeScale) + 0.5));
-  float macroH = fbm2D(uv, macroP, 4, 0.52, uTile, uSeed + 101u);
+  // A seamless tile cannot hold swells larger than itself (period 1, reached at 1.4x). Above that,
+  // fade the finer octaves so the ground keeps getting broader and smoother.
+  float macroGain = 0.52 - 0.40 * clamp((uLargeScale - 1.4) / 1.6, 0.0, 1.0);
+  float macroH = fbm2D(uv, macroP, 4, macroGain, uTile, uSeed + 101u);
 
   // 2. Medium terrain undulation (hummocks & shallow dips)
   float medP = max(2.0, floor(4.0 / max(0.35, uTerrainScale) + 0.5));
@@ -1668,8 +1672,6 @@ uniform float uTexRes;
 
 // 0=albedo, 1=normal, 2=height, 3=roughness, 4=ao, 5=orm, 6=height16
 uniform int uChannelMode;
-uniform int uSplitChannelMode; // -1 = disabled
-uniform float uSplitPos;
 uniform int uStyleMode; // 0=raw, 1=painterly, 2=stylized
 
 // Color, terrain & lighting
@@ -2850,9 +2852,6 @@ float evalAoScalar(DrySurface ds, WeatherField wf, vec4 cardH) {
 
 void main() {
   int activeMode = uChannelMode;
-  if (uSplitChannelMode >= 0 && vUv.x > uSplitPos) {
-    activeMode = uSplitChannelMode;
-  }
 
   float az = radians(uSunAngle);
   vec2 sunDirXY = vec2(cos(az), sin(az));
@@ -2987,7 +2986,12 @@ void main() {
       col = col + (col - coarse) * restoreAmt;
     }
   } else {
-    col = texture(uTex, tileUv).rgb;
+    // Explicit gradients: fract() jumps at tile borders would otherwise pick a tiny mip there
+    vec2 gridUv = vUv * g;
+    col = textureGrad(uTex, tileUv, dFdx(gridUv), dFdy(gridUv)).rgb;
+    if (uIsNormalMap == 1) {
+      col = normalize(col * 2.0 - 1.0 + vec3(0.0, 0.0, 1e-4)) * 0.5 + 0.5;
+    }
   }
 
   if (uShowSeams == 1 && g > 1.0) {
@@ -3174,6 +3178,50 @@ function styleToMode(st: TextureStyle): number {
   return 0;
 }
 
+/** Reusable readback scratch so streaming exports don't allocate per strip */
+class StripBuffers {
+  private raw = new Uint8Array(0);
+  private flipped = new Uint8Array(0);
+
+  ensure(length: number): { raw: Uint8Array; flipped: Uint8Array } {
+    if (this.raw.length !== length) {
+      this.raw = new Uint8Array(length);
+      this.flipped = new Uint8Array(length);
+    }
+    return { raw: this.raw, flipped: this.flipped };
+  }
+}
+
+/** Everything needed to draw the cached full-tile layers */
+interface LayerRequest {
+  style: TextureStyle;
+  params: DirtParams;
+  seed: number;
+  tile: boolean;
+  workRes: number;
+  anim?: AnimationRenderState;
+  /** Force a rebuild even when the cached layers already match */
+  force?: boolean;
+}
+
+const LAYER_PARAM_SCOPES: [DirtParamKey, DirtDirtyScope][] = DIRT_SLIDER_SECTIONS.flatMap(
+  (section) =>
+    section.sliders
+      .filter((slider) => slider.scope !== 'composite')
+      .map((slider): [DirtParamKey, DirtDirtyScope] => [slider.key, slider.scope])
+);
+
+const PBR_CHANNELS: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
+
+const FULL_RECT: [number, number, number, number] = [0, 0, 1, 1];
+
+/** Loop pose baked into the debris layer ('static' when nothing in it moves) */
+function debrisPoseKey(p: DirtParams, anim?: AnimationRenderState): string {
+  const moves =
+    p.animDebrisSway > 0 && (p.twigsRoots > 0 || p.leafLitter > 0 || p.sparseGrass > 0);
+  return anim?.active && moves ? String(Math.round(anim.phase * 100000)) : 'static';
+}
+
 // ---------------------------------------------------------------------------
 // WebGLDirtEngine
 // ---------------------------------------------------------------------------
@@ -3210,34 +3258,52 @@ export class WebGLDirtEngine {
   private fboStones: DualFboTarget | null = null;
   private fboDebris: DualFboTarget | null = null;
   private fboComposite: FboTarget | null = null;
+  private fboSnapshot: FboTarget | null = null;
 
   // 8K (8192×8192) 2×2 GPU Quadrant Atlas (4 × 4096px textures + 2048px mipmapped overview)
   private atlasQuads: (FboTarget | null)[] = [null, null, null, null];
   private atlasOverview: FboTarget | null = null;
+  // 2048px overview of the split-compare channel (right side of the wipe while in 8K mode)
+  private atlasSplitOverview: FboTarget | null = null;
+  private atlasSplitKey = '';
   private atlasActive = false;
   private atlasReady = false;
   private atlasQuadsReady = false;
   private atlasQuadSize = 4096;
+  /** Settings the finished 8K quads were rendered with ('' while incomplete) */
+  private atlasKey = '';
 
-  private bakedTex: WebGLTexture | null = null;
-  private bakedTexSize = 0;
+  // GPU-resident mipmapped loop frames (no CPU readback or per-frame re-upload)
+  private bakedFrames: WebGLTexture[] = [];
+  private bakedFrameSize = 0;
+  private bakedIsNormalMap = false;
+  /** Index of the baked frame on screen, or -1 while the live render is visible */
+  private bakedOnScreenIdx = -1;
+  private bakedView: { tileGrid: TileGridSize; showSeams: boolean } = {
+    tileGrid: 1,
+    showSeams: false,
+  };
 
-  // Cached pipeline state
-  private hasValidTerrain = false;
-  private hasValidGround = false;
-  private hasValidStones = false;
-  private hasValidDebris = false;
-  private fullDomainPipelineKey = '';
+  // Settings the cached full-tile layers were rendered with
+  private layersValid = false;
+  private layerParams: DirtParams = { ...DEFAULT_DIRT_PARAMS };
+  private layerStyle: TextureStyle = 'raw';
+  private layerSeed = -1;
+  private layerTile = true;
+  private layerDebrisPose = 'static';
+
+  private uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
+
+  // Last displayed render
   private lastParams: DirtParams = { ...DEFAULT_DIRT_PARAMS };
   private lastSeed = 318421;
   private lastTile = true;
   private lastStyle: TextureStyle = 'raw';
   private lastOutputRes: TextureResolution = 2048;
   private lastView: RenderViewOptions = { tileGrid: 1, showSeams: false, mapChannel: 'albedo' };
-  private lastTileRect: [number, number, number, number] = [0, 0, 1, 1];
   private viewportCamera: ViewportCameraState | null = null;
 
-  private activeRenderToken = 0;
+  private cancelActiveRender: (() => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -3308,6 +3374,20 @@ export class WebGLDirtEngine {
       throw new Error(`Dirt program link failed: ${log}`);
     }
     return prog;
+  }
+
+  private loc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let map = this.uniformCache.get(prog);
+    if (!map) {
+      map = new Map();
+      this.uniformCache.set(prog, map);
+    }
+    let location = map.get(name);
+    if (location === undefined) {
+      location = this.gl.getUniformLocation(prog, name);
+      map.set(name, location);
+    }
+    return location;
   }
 
   private createTexture(
@@ -3411,8 +3491,8 @@ export class WebGLDirtEngine {
     gl.disable(gl.BLEND);
     gl.useProgram(this.progWeatherNoise);
     gl.bindVertexArray(this.emptyVao);
-    gl.uniform1ui(gl.getUniformLocation(this.progWeatherNoise, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progWeatherNoise, 'uTile'), tile ? 1 : 0);
+    gl.uniform1ui(this.loc(this.progWeatherNoise, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progWeatherNoise, 'uTile'), tile ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.weatherNoiseSeed = seed;
     this.weatherNoiseTile = tile;
@@ -3429,12 +3509,7 @@ export class WebGLDirtEngine {
     this.fboStones = this.ensureDualFbo(this.fboStones, workRes, wrap);
     this.fboDebris = this.ensureDualFbo(this.fboDebris, workRes, wrap);
     this.fboComposite = this.ensureSingleFbo(this.fboComposite, workRes, wrap, false);
-    if (sizeChanged) {
-      this.hasValidTerrain = false;
-      this.hasValidGround = false;
-      this.hasValidStones = false;
-      this.hasValidDebris = false;
-    }
+    if (sizeChanged || isSubTile) this.layersValid = false;
   }
 
   private ensureAtlasTargets(quadSize: number): void {
@@ -3461,25 +3536,101 @@ export class WebGLDirtEngine {
       gl.deleteFramebuffer(this.atlasOverview.fbo);
       this.atlasOverview = null;
     }
+    if (this.atlasSplitOverview) {
+      gl.deleteTexture(this.atlasSplitOverview.tex);
+      gl.deleteFramebuffer(this.atlasSplitOverview.fbo);
+      this.atlasSplitOverview = null;
+    }
+    this.atlasSplitKey = '';
+    this.atlasKey = '';
     this.atlasActive = false;
     this.atlasReady = false;
     this.atlasQuadsReady = false;
   }
 
-  private buildPipelineKey(
+  private buildAtlasKey(
     style: TextureStyle,
     params: DirtParams,
     seed: number,
     tile: boolean,
+    channel: InternalRenderChannel,
     anim?: AnimationRenderState
   ): string {
-    return JSON.stringify({
-      style,
-      seed,
-      tile,
-      animActive: Boolean(anim?.active),
-      animPhase: anim?.active ? Math.round((anim.phase ?? 0) * 1000) : 0,
-      params,
+    const pose = anim?.active ? Math.round(anim.phase * 100000) : 'static';
+    return `${style}|${seed}|${tile}|${channel}|${pose}|${JSON.stringify(params)}`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Cached Full-Tile Layers
+  // -------------------------------------------------------------------------
+
+  /**
+   * Bring terrain, soil, stones & debris up to date for a full tile, redrawing only the layers whose
+   * inputs really changed. Preview, 3D capture, loop baking and export all go through here, so none
+   * of them can composite on top of layers that another one left behind.
+   */
+  private ensureLayers(req: LayerRequest): number {
+    const { style, params, seed, tile, workRes, anim } = req;
+    this.ensurePipelineTargets(workRes, tile, false);
+
+    const rebuildAll =
+      req.force ||
+      !this.layersValid ||
+      this.layerStyle !== style ||
+      this.layerSeed !== seed ||
+      this.layerTile !== tile;
+    const dirty = new Set<DirtDirtyScope>();
+    if (!rebuildAll) {
+      for (const [key, scope] of LAYER_PARAM_SCOPES) {
+        if (this.layerParams[key] !== params[key]) dirty.add(scope);
+      }
+    }
+    const pose = debrisPoseKey(params, anim);
+    const needTerrain = rebuildAll || dirty.has('terrain');
+    const needGround = needTerrain || dirty.has('all-lit') || dirty.has('ground');
+    // Stones and debris sample the soil color/moisture beneath them and share one contact-AO buffer
+    const needObjects =
+      needGround ||
+      dirty.has('stones') ||
+      dirty.has('debris') ||
+      this.layerDebrisPose !== pose;
+
+    let elements = 0;
+    if (needTerrain) {
+      this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, FULL_RECT);
+      this.drawTerrainInto(this.fboTerrain!, params, style, seed, tile, FULL_RECT);
+    }
+    if (needGround) this.drawSoilBasePass(params, style, seed, tile, FULL_RECT);
+    if (needObjects) {
+      this.clearContactAO();
+      elements += this.drawStonesPass(params, style, seed, tile, FULL_RECT);
+      elements += this.drawDebrisPass(
+        params,
+        seed,
+        tile,
+        FULL_RECT,
+        Boolean(anim?.active),
+        anim?.phase ?? 0
+      );
+    }
+
+    this.layersValid = true;
+    this.layerParams = { ...params };
+    this.layerStyle = style;
+    this.layerSeed = seed;
+    this.layerTile = tile;
+    this.layerDebrisPose = pose;
+    return elements;
+  }
+
+  private ensureLayersForDisplay(view: RenderViewOptions): void {
+    this.ensureLayers({
+      style: this.lastStyle,
+      params: this.lastParams,
+      seed: this.lastSeed,
+      tile: this.lastTile,
+      workRes: this.resolveInternalWorkRes(this.lastOutputRes),
+      anim: view.anim,
     });
   }
 
@@ -3502,48 +3653,31 @@ export class WebGLDirtEngine {
     gl.useProgram(this.progTerrain);
     gl.bindVertexArray(this.emptyVao);
 
-    gl.uniform1ui(gl.getUniformLocation(this.progTerrain, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progTerrain, 'uTile'), tile ? 1 : 0);
-    gl.uniform4f(gl.getUniformLocation(this.progTerrain, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
+    gl.uniform1ui(this.loc(this.progTerrain, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progTerrain, 'uTile'), tile ? 1 : 0);
+    gl.uniform4f(this.loc(this.progTerrain, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
 
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uLargeRelief'), params.largeTerrainRelief / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uLargeScale'), params.largeTerrainScale);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uTerrainRelief'), params.terrainRelief / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uTerrainScale'), params.terrainScale);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uTerrainMicroBump'), params.terrainMicroBump / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uClodDensity'), params.clodDensity / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uClodScale'), params.clodScale);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uClodRelief'), params.clodRelief / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uCrackAmount'), params.crackAmount / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uCrackScale'), params.crackScale);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uCrackDepth'), params.crackDepth / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uErosionRills'), params.erosionRills / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uTrailRuts'), params.trailRuts / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uCompaction'), params.compaction / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uMoisturePatches'), params.moisturePatches / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uSoilMoisture'), params.soilMoisture / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uSoilStrata'), params.soilStrata / 100);
-    gl.uniform1i(gl.getUniformLocation(this.progTerrain, 'uStyleMode'), styleToMode(style));
-    gl.uniform1f(gl.getUniformLocation(this.progTerrain, 'uStylizedChunkiness'), params.stylizedChunkiness / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uLargeRelief'), params.largeTerrainRelief / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uLargeScale'), params.largeTerrainScale);
+    gl.uniform1f(this.loc(this.progTerrain, 'uTerrainRelief'), params.terrainRelief / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uTerrainScale'), params.terrainScale);
+    gl.uniform1f(this.loc(this.progTerrain, 'uTerrainMicroBump'), params.terrainMicroBump / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uClodDensity'), params.clodDensity / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uClodScale'), params.clodScale);
+    gl.uniform1f(this.loc(this.progTerrain, 'uClodRelief'), params.clodRelief / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uCrackAmount'), params.crackAmount / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uCrackScale'), params.crackScale);
+    gl.uniform1f(this.loc(this.progTerrain, 'uCrackDepth'), params.crackDepth / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uErosionRills'), params.erosionRills / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uTrailRuts'), params.trailRuts / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uCompaction'), params.compaction / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uMoisturePatches'), params.moisturePatches / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uSoilMoisture'), params.soilMoisture / 100);
+    gl.uniform1f(this.loc(this.progTerrain, 'uSoilStrata'), params.soilStrata / 100);
+    gl.uniform1i(this.loc(this.progTerrain, 'uStyleMode'), styleToMode(style));
+    gl.uniform1f(this.loc(this.progTerrain, 'uStylizedChunkiness'), params.stylizedChunkiness / 100);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-  }
-
-  private drawTerrainPass(
-    params: DirtParams,
-    style: TextureStyle,
-    seed: number,
-    tile: boolean,
-    tileRect: [number, number, number, number],
-    updateFullDomain = true
-  ): void {
-    if (updateFullDomain && this.fboTerrainFull) {
-      this.drawTerrainInto(this.fboTerrainFull, params, style, seed, tile, [0, 0, 1, 1]);
-    }
-    if (this.fboTerrain) {
-      this.drawTerrainInto(this.fboTerrain, params, style, seed, tile, tileRect);
-    }
-    this.hasValidTerrain = true;
   }
 
   private drawSoilBasePass(
@@ -3564,33 +3698,32 @@ export class WebGLDirtEngine {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fboTerrain!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progSoilBase, 'uTerrainTex'), 0);
-    gl.uniform1ui(gl.getUniformLocation(this.progSoilBase, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progSoilBase, 'uTile'), tile ? 1 : 0);
-    gl.uniform4f(gl.getUniformLocation(this.progSoilBase, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uTexelSize'), 1.0 / fbo.size);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uTexRes'), fbo.size / Math.max(0.05, tileRect[2]));
+    gl.uniform1i(this.loc(this.progSoilBase, 'uTerrainTex'), 0);
+    gl.uniform1ui(this.loc(this.progSoilBase, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progSoilBase, 'uTile'), tile ? 1 : 0);
+    gl.uniform4f(this.loc(this.progSoilBase, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uTexelSize'), 1.0 / fbo.size);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uTexRes'), fbo.size / Math.max(0.05, tileRect[2]));
 
-    gl.uniform1i(gl.getUniformLocation(this.progSoilBase, 'uSoilType'), Math.round(params.soilType));
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSoilBrightness'), params.soilBrightness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSoilWarmth'), params.soilWarmth / 50);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSoilGrit'), params.soilGrit / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSoilMoisture'), params.soilMoisture / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSoilStrata'), params.soilStrata / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uMineralSparkle'), params.mineralSparkle / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uHumusMix'), params.humusMix / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uOchreMix'), params.ochreMix / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uColorVar'), params.colorVar / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSparseMoss'), params.sparseMoss / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uTerrainShadow'), params.terrainShadow / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uRootAO'), params.rootAO / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uCompaction'), params.compaction / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSunAngle'), params.sunAngle);
-    gl.uniform1f(gl.getUniformLocation(this.progSoilBase, 'uSunElevation'), params.sunElevation);
-    gl.uniform1i(gl.getUniformLocation(this.progSoilBase, 'uStyleMode'), styleToMode(style));
+    gl.uniform1i(this.loc(this.progSoilBase, 'uSoilType'), Math.round(params.soilType));
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSoilBrightness'), params.soilBrightness / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSoilWarmth'), params.soilWarmth / 50);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSoilGrit'), params.soilGrit / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSoilMoisture'), params.soilMoisture / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSoilStrata'), params.soilStrata / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uMineralSparkle'), params.mineralSparkle / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uHumusMix'), params.humusMix / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uOchreMix'), params.ochreMix / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uColorVar'), params.colorVar / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSparseMoss'), params.sparseMoss / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uTerrainShadow'), params.terrainShadow / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uRootAO'), params.rootAO / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uCompaction'), params.compaction / 100);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSunAngle'), params.sunAngle);
+    gl.uniform1f(this.loc(this.progSoilBase, 'uSunElevation'), params.sunElevation);
+    gl.uniform1i(this.loc(this.progSoilBase, 'uStyleMode'), styleToMode(style));
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    this.hasValidGround = true;
   }
 
   private clearContactAO(): void {
@@ -3626,7 +3759,6 @@ export class WebGLDirtEngine {
     const rockCount = Math.round((params.rockDensity / 100) * 140 * maxScale);
     const total = pebbleCount + rockCount;
     if (total <= 0) {
-      this.hasValidStones = true;
       return 0;
     }
 
@@ -3635,35 +3767,35 @@ export class WebGLDirtEngine {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fboTerrainFull!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uTerrainFullTex'), 0);
+    gl.uniform1i(this.loc(this.progStones, 'uTerrainFullTex'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.fboGround!.tex0);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uGroundTex'), 1);
+    gl.uniform1i(this.loc(this.progStones, 'uGroundTex'), 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.fboGround!.tex1);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uGroundHeightTex'), 2);
+    gl.uniform1i(this.loc(this.progStones, 'uGroundHeightTex'), 2);
 
-    gl.uniform1ui(gl.getUniformLocation(this.progStones, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uTile'), tile ? 1 : 0);
-    gl.uniform4f(gl.getUniformLocation(this.progStones, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uTotalInstances'), total);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uRockStartIdx'), pebbleCount);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uPebbleScale'), params.pebbleScale);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uRockScale'), params.rockScale);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uStoneEmbed'), params.stoneEmbed / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uDepthSlices'), params.depthSlices);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uStylizedChunkiness'), params.stylizedChunkiness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uStoneAngularity'), params.stoneAngularity / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uStoneColorVar'), params.stoneColorVar / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uSunAngle'), params.sunAngle);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uSunElevation'), params.sunElevation);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uShadowOpacity'), params.shadowOpacity / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uShadowLength'), params.shadowLength);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uWetness'), params.wetness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progStones, 'uSoilMoisture'), params.soilMoisture / 100);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uStyleMode'), styleToMode(style));
+    gl.uniform1ui(this.loc(this.progStones, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progStones, 'uTile'), tile ? 1 : 0);
+    gl.uniform4f(this.loc(this.progStones, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
+    gl.uniform1i(this.loc(this.progStones, 'uTotalInstances'), total);
+    gl.uniform1i(this.loc(this.progStones, 'uRockStartIdx'), pebbleCount);
+    gl.uniform1f(this.loc(this.progStones, 'uPebbleScale'), params.pebbleScale);
+    gl.uniform1f(this.loc(this.progStones, 'uRockScale'), params.rockScale);
+    gl.uniform1f(this.loc(this.progStones, 'uStoneEmbed'), params.stoneEmbed / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uDepthSlices'), params.depthSlices);
+    gl.uniform1f(this.loc(this.progStones, 'uStylizedChunkiness'), params.stylizedChunkiness / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uStoneAngularity'), params.stoneAngularity / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uStoneColorVar'), params.stoneColorVar / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uSunAngle'), params.sunAngle);
+    gl.uniform1f(this.loc(this.progStones, 'uSunElevation'), params.sunElevation);
+    gl.uniform1f(this.loc(this.progStones, 'uShadowOpacity'), params.shadowOpacity / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uShadowLength'), params.shadowLength);
+    gl.uniform1f(this.loc(this.progStones, 'uWetness'), params.wetness / 100);
+    gl.uniform1f(this.loc(this.progStones, 'uSoilMoisture'), params.soilMoisture / 100);
+    gl.uniform1i(this.loc(this.progStones, 'uStyleMode'), styleToMode(style));
 
     const wrapCopies = tile ? 9 : 1;
     const drawCount = total * wrapCopies;
@@ -3674,7 +3806,7 @@ export class WebGLDirtEngine {
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.MAX);
     gl.blendFunc(gl.ONE, gl.ONE);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uPassMode'), 0);
+    gl.uniform1i(this.loc(this.progStones, 'uPassMode'), 0);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawCount);
 
     // Pass 1: Embedded stone bodies into fboStones (standard premultiplied-over accumulation)
@@ -3683,11 +3815,10 @@ export class WebGLDirtEngine {
     gl.viewport(0, 0, fbo.size, fbo.size);
     gl.blendEquation(gl.FUNC_ADD);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.uniform1i(gl.getUniformLocation(this.progStones, 'uPassMode'), 1);
+    gl.uniform1i(this.loc(this.progStones, 'uPassMode'), 1);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawCount);
 
     gl.disable(gl.BLEND);
-    this.hasValidStones = true;
     return total;
   }
 
@@ -3715,7 +3846,6 @@ export class WebGLDirtEngine {
     const sproutCount = Math.round((params.sparseGrass / 100) * 210 * maxScale);
     const total = twigCount + leafCount + sproutCount;
     if (total <= 0) {
-      this.hasValidDebris = true;
       return 0;
     }
 
@@ -3724,33 +3854,33 @@ export class WebGLDirtEngine {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fboTerrainFull!.tex);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uTerrainFullTex'), 0);
+    gl.uniform1i(this.loc(this.progDebris, 'uTerrainFullTex'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.fboGround!.tex0);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uGroundTex'), 1);
+    gl.uniform1i(this.loc(this.progDebris, 'uGroundTex'), 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.fboGround!.tex1);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uGroundHeightTex'), 2);
+    gl.uniform1i(this.loc(this.progDebris, 'uGroundHeightTex'), 2);
 
-    gl.uniform1ui(gl.getUniformLocation(this.progDebris, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uTile'), tile ? 1 : 0);
-    gl.uniform4f(gl.getUniformLocation(this.progDebris, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uTotalInstances'), total);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uLeafStartIdx'), twigCount);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uSproutStartIdx'), twigCount + leafCount);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uDebrisScale'), params.debrisScale);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uDebrisClustering'), params.debrisClustering / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uDebrisShadow'), params.debrisShadow / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uSunAngle'), params.sunAngle);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uSunElevation'), params.sunElevation);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uShadowLength'), params.shadowLength);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uWetness'), params.wetness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uSoilMoisture'), params.soilMoisture / 100);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uAnimActive'), animActive ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uAnimPhase'), animPhase);
-    gl.uniform1f(gl.getUniformLocation(this.progDebris, 'uAnimDebrisSway'), params.animDebrisSway / 100);
+    gl.uniform1ui(this.loc(this.progDebris, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progDebris, 'uTile'), tile ? 1 : 0);
+    gl.uniform4f(this.loc(this.progDebris, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
+    gl.uniform1i(this.loc(this.progDebris, 'uTotalInstances'), total);
+    gl.uniform1i(this.loc(this.progDebris, 'uLeafStartIdx'), twigCount);
+    gl.uniform1i(this.loc(this.progDebris, 'uSproutStartIdx'), twigCount + leafCount);
+    gl.uniform1f(this.loc(this.progDebris, 'uDebrisScale'), params.debrisScale);
+    gl.uniform1f(this.loc(this.progDebris, 'uDebrisClustering'), params.debrisClustering / 100);
+    gl.uniform1f(this.loc(this.progDebris, 'uDebrisShadow'), params.debrisShadow / 100);
+    gl.uniform1f(this.loc(this.progDebris, 'uSunAngle'), params.sunAngle);
+    gl.uniform1f(this.loc(this.progDebris, 'uSunElevation'), params.sunElevation);
+    gl.uniform1f(this.loc(this.progDebris, 'uShadowLength'), params.shadowLength);
+    gl.uniform1f(this.loc(this.progDebris, 'uWetness'), params.wetness / 100);
+    gl.uniform1f(this.loc(this.progDebris, 'uSoilMoisture'), params.soilMoisture / 100);
+    gl.uniform1i(this.loc(this.progDebris, 'uAnimActive'), animActive ? 1 : 0);
+    gl.uniform1f(this.loc(this.progDebris, 'uAnimPhase'), animPhase);
+    gl.uniform1f(this.loc(this.progDebris, 'uAnimDebrisSway'), params.animDebrisSway / 100);
 
     const wrapCopies = tile ? 9 : 1;
     const drawCount = total * wrapCopies;
@@ -3761,7 +3891,7 @@ export class WebGLDirtEngine {
     gl.enable(gl.BLEND);
     gl.blendEquation(gl.MAX);
     gl.blendFunc(gl.ONE, gl.ONE);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uPassMode'), 0);
+    gl.uniform1i(this.loc(this.progDebris, 'uPassMode'), 0);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawCount);
 
     // Pass 1: Embedded twigs, leaves & sprouts into fboDebris
@@ -3770,11 +3900,10 @@ export class WebGLDirtEngine {
     gl.viewport(0, 0, fbo.size, fbo.size);
     gl.blendEquation(gl.FUNC_ADD);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.uniform1i(gl.getUniformLocation(this.progDebris, 'uPassMode'), 1);
+    gl.uniform1i(this.loc(this.progDebris, 'uPassMode'), 1);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, drawCount);
 
     gl.disable(gl.BLEND);
-    this.hasValidDebris = true;
     return total;
   }
 
@@ -3800,7 +3929,7 @@ export class WebGLDirtEngine {
     const bindTex = (unit: number, name: string, tex: WebGLTexture) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.uniform1i(gl.getUniformLocation(this.progComposite, name), unit);
+      gl.uniform1i(this.loc(this.progComposite, name), unit);
     };
 
     bindTex(0, 'uGroundTex', this.fboGround!.tex0);
@@ -3813,69 +3942,64 @@ export class WebGLDirtEngine {
     bindTex(7, 'uWeatherNoiseTex', this.fboWeatherNoise!.tex);
     bindTex(8, 'uTerrainFullTex', this.fboTerrainFull!.tex);
 
-    gl.uniform1ui(gl.getUniformLocation(this.progComposite, 'uSeed'), seed >>> 0);
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uTile'), tile ? 1 : 0);
-    gl.uniform4f(gl.getUniformLocation(this.progComposite, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uTexelSize'), 1.0 / fbo.size);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uTexRes'), fbo.size / Math.max(0.05, tileRect[2]));
+    gl.uniform1ui(this.loc(this.progComposite, 'uSeed'), seed >>> 0);
+    gl.uniform1i(this.loc(this.progComposite, 'uTile'), tile ? 1 : 0);
+    gl.uniform4f(this.loc(this.progComposite, 'uTileRect'), tileRect[0], tileRect[1], tileRect[2], tileRect[3]);
+    gl.uniform1f(this.loc(this.progComposite, 'uTexelSize'), 1.0 / fbo.size);
+    gl.uniform1f(this.loc(this.progComposite, 'uTexRes'), fbo.size / Math.max(0.05, tileRect[2]));
 
     const ch: InternalRenderChannel | PbrMapChannel =
       view.internalChannelOverride ?? view.mapChannel ?? 'albedo';
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uChannelMode'), channelToMode(ch));
-    gl.uniform1i(
-      gl.getUniformLocation(this.progComposite, 'uSplitChannelMode'),
-      view.splitChannel ? channelToMode(view.splitChannel) : -1
-    );
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uSplitPos'), view.splitPos ?? 0.5);
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uStyleMode'), styleToMode(style));
+    gl.uniform1i(this.loc(this.progComposite, 'uChannelMode'), channelToMode(ch));
+    gl.uniform1i(this.loc(this.progComposite, 'uStyleMode'), styleToMode(style));
 
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uHueShift'), params.hueShift);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uSaturation'), params.saturation / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uBrightness'), params.brightness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uCreviceContrast'), params.creviceContrast / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uTipClamp'), params.tipClamp / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uTipSpecular'), params.tipSpecular / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uSunAngle'), params.sunAngle);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uSunElevation'), params.sunElevation);
+    gl.uniform1f(this.loc(this.progComposite, 'uHueShift'), params.hueShift);
+    gl.uniform1f(this.loc(this.progComposite, 'uSaturation'), params.saturation / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uBrightness'), params.brightness / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uCreviceContrast'), params.creviceContrast / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uTipClamp'), params.tipClamp / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uTipSpecular'), params.tipSpecular / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uSunAngle'), params.sunAngle);
+    gl.uniform1f(this.loc(this.progComposite, 'uSunElevation'), params.sunElevation);
     gl.uniform1f(
-      gl.getUniformLocation(this.progComposite, 'uReliefAmt'),
+      this.loc(this.progComposite, 'uReliefAmt'),
       Math.min(1.0, (params.largeTerrainRelief * 0.55 + params.terrainRelief * 0.65) / 100)
     );
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uMacroShade'), params.macroShade / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uRootAO'), params.rootAO / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uSoilMoisture'), params.soilMoisture / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uMacroShade'), params.macroShade / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uRootAO'), params.rootAO / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uSoilMoisture'), params.soilMoisture / 100);
 
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uWetness'), params.wetness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uRainPuddles'), params.rainPuddles / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uPuddleRipples'), params.puddleRipples / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uDewDrops'), params.dewDrops / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uFrostSnow'), params.frostSnow / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uWetness'), params.wetness / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uRainPuddles'), params.rainPuddles / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uPuddleRipples'), params.puddleRipples / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uDewDrops'), params.dewDrops / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uFrostSnow'), params.frostSnow / 100);
 
     const anim: AnimationRenderState | undefined = view.anim;
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uAnimActive'), anim?.active ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uAnimPhase'), anim?.phase ?? 0);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uAnimDustDrift'), params.animDustDrift / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uAnimDustDir'), params.animDustDir);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uAnimCloudDrift'), params.animCloudDrift / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uAnimRippleLoop'), params.animRippleLoop / 100);
+    gl.uniform1i(this.loc(this.progComposite, 'uAnimActive'), anim?.active ? 1 : 0);
+    gl.uniform1f(this.loc(this.progComposite, 'uAnimPhase'), anim?.phase ?? 0);
+    gl.uniform1f(this.loc(this.progComposite, 'uAnimDustDrift'), params.animDustDrift / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uAnimDustDir'), params.animDustDir);
+    gl.uniform1f(this.loc(this.progComposite, 'uAnimCloudDrift'), params.animCloudDrift / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uAnimRippleLoop'), params.animRippleLoop / 100);
 
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uOilBrushType'), Math.round(params.oilBrushType));
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uOilPaintStyle'), Math.round(params.oilPaintStyle));
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilBrushScale'), params.oilBrushScale);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilBlend'), params.oilBlend / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilWetness'), params.oilWetness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilSmudge'), params.oilSmudge / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilImpasto'), params.oilImpasto / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilToneSteps'), params.oilToneSteps / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uOilColorJitter'), params.oilColorJitter / 100);
+    gl.uniform1i(this.loc(this.progComposite, 'uOilBrushType'), Math.round(params.oilBrushType));
+    gl.uniform1i(this.loc(this.progComposite, 'uOilPaintStyle'), Math.round(params.oilPaintStyle));
+    gl.uniform1f(this.loc(this.progComposite, 'uOilBrushScale'), params.oilBrushScale);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilBlend'), params.oilBlend / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilWetness'), params.oilWetness / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilSmudge'), params.oilSmudge / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilImpasto'), params.oilImpasto / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilToneSteps'), params.oilToneSteps / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uOilColorJitter'), params.oilColorJitter / 100);
 
-    gl.uniform1i(gl.getUniformLocation(this.progComposite, 'uStylizedLook'), Math.round(params.stylizedLook));
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedBands'), params.stylizedBands);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedBandSoftness'), params.stylizedBandSoftness / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedOutline'), params.stylizedOutline / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedHueShift'), params.stylizedHueShift / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedSimplify'), params.stylizedSimplify / 100);
-    gl.uniform1f(gl.getUniformLocation(this.progComposite, 'uStylizedRimPop'), params.stylizedRimPop / 100);
+    gl.uniform1i(this.loc(this.progComposite, 'uStylizedLook'), Math.round(params.stylizedLook));
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedBands'), params.stylizedBands);
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedBandSoftness'), params.stylizedBandSoftness / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedOutline'), params.stylizedOutline / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedHueShift'), params.stylizedHueShift / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedSimplify'), params.stylizedSimplify / 100);
+    gl.uniform1f(this.loc(this.progComposite, 'uStylizedRimPop'), params.stylizedRimPop / 100);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -3902,9 +4026,9 @@ export class WebGLDirtEngine {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, srcTex);
-    gl.uniform1i(gl.getUniformLocation(this.progCropBlit, 'uSrcTex'), 0);
+    gl.uniform1i(this.loc(this.progCropBlit, 'uSrcTex'), 0);
     gl.uniform4f(
-      gl.getUniformLocation(this.progCropBlit, 'uSrcUvRect'),
+      this.loc(this.progCropBlit, 'uSrcUvRect'),
       srcUvRect[0],
       srcUvRect[1],
       srcUvRect[2],
@@ -3913,91 +4037,142 @@ export class WebGLDirtEngine {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /**
-   * Renders a full 8K (8192×8192) (or 4×4096px) texture via 16 seamless padded chunks
-   * (each with 24px halo border so finite-difference normals, painterly brushstrokes,
-   * stylized outlines & stones/twigs have ZERO chunk seams).
-   */
-  private async renderPadded8kAtlas(
-    params: DirtParams,
+  /** Composite one channel of the current full-tile layers into a mipmapped overview target. */
+  private compositeIntoOverview(
+    target: FboTarget,
     style: TextureStyle,
+    params: DirtParams,
     seed: number,
     tile: boolean,
-    view: RenderViewOptions,
-    onChunkProgress?: (pct: number) => void,
-    isCancelled?: () => boolean
-  ): Promise<boolean> {
+    channel: PbrMapChannel,
+    anim?: AnimationRenderState
+  ): void {
+    const gl = this.gl;
+    this.ensureLayers({ style, params, seed, tile, workRes: target.size, anim });
+    this.drawCompositePass(params, style, seed, tile, FULL_RECT, {
+      tileGrid: 1,
+      showSeams: false,
+      mapChannel: channel,
+      anim,
+    });
+    this.blitCroppedChunkInto(
+      this.fboComposite!.tex,
+      FULL_RECT,
+      target.fbo,
+      0,
+      0,
+      target.size,
+      target.size
+    );
+    gl.bindTexture(gl.TEXTURE_2D, target.tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  /** Keep the split-compare overview (right half of the 8K wipe) in sync with the live settings */
+  private ensureSplitOverview(view: RenderViewOptions): void {
+    if (!view.splitChannel || !this.atlasOverview) return;
+    const key = this.buildAtlasKey(
+      this.lastStyle,
+      this.lastParams,
+      this.lastSeed,
+      this.lastTile,
+      view.splitChannel,
+      view.anim
+    );
+    if (this.atlasSplitKey === key && this.atlasSplitOverview) return;
+    this.atlasSplitOverview = this.ensureSingleFbo(
+      this.atlasSplitOverview,
+      this.atlasOverview.size,
+      true,
+      true
+    );
+    this.compositeIntoOverview(
+      this.atlasSplitOverview,
+      this.lastStyle,
+      this.lastParams,
+      this.lastSeed,
+      this.lastTile,
+      view.splitChannel,
+      view.anim
+    );
+    this.atlasSplitKey = key;
+  }
+
+  /**
+   * Renders a full 8K (8192×8192) (or 4096px on constrained GPUs) texture via 16 padded chunks.
+   * Each chunk's halo covers the widest neighbor sample of the active style, so normals, painterly
+   * strokes and stylized outlines match across chunk borders.
+   *
+   * With `visible`, the mipmapped overview is shown first and the quads become the live 8K view.
+   * Exports pass false: they only borrow the quads and leave the on-screen overview alone.
+   */
+  private async renderPadded8kAtlas(job: {
+    params: DirtParams;
+    style: TextureStyle;
+    seed: number;
+    tile: boolean;
+    view: RenderViewOptions;
+    visible: boolean;
+    onProgress?: (pct: number) => void;
+    isCancelled?: () => boolean;
+  }): Promise<boolean> {
+    const { params, style, seed, tile, view, visible, onProgress, isCancelled } = job;
+    const channel: InternalRenderChannel =
+      view.internalChannelOverride ?? view.mapChannel ?? 'albedo';
     const quadSize = this.maxTextureSize >= 4096 ? 4096 : 2048;
     const chunksPerQuadAxis = 2; // 2×2 chunks per quadrant = 4×4 = 16 chunks total
     const innerSize = quadSize / chunksPerQuadAxis; // 2048px (or 1024px on mobile)
-    const padPx = 24;
-    const paddedSize = innerSize + padPx * 2;
     const totalChunksAxis = chunksPerQuadAxis * 2; // 4
     const totalRes = quadSize * 2; // 8192 (or 4096 on mobile)
+    const padPx = computeChunkHaloPx(style, params, totalRes, 24);
+    const paddedSize = innerSize + padPx * 2;
 
     this.ensureAtlasTargets(quadSize);
     this.atlasActive = true;
     this.atlasQuadsReady = false;
+    this.atlasKey = '';
 
-    // Render mipmapped 2048px overview FIRST so the 8K viewport updates immediately on the exact studio backdrop!
-    const overviewSize = this.atlasOverview!.size;
-    this.ensurePipelineTargets(overviewSize, tile, false);
-    this.drawTerrainPass(params, style, seed, tile, [0, 0, 1, 1], true);
-    this.drawSoilBasePass(params, style, seed, tile, [0, 0, 1, 1]);
-    this.clearContactAO();
-    this.drawStonesPass(params, style, seed, tile, [0, 0, 1, 1]);
-    this.drawDebrisPass(params, seed, tile, [0, 0, 1, 1], Boolean(view.anim?.active), view.anim?.phase ?? 0);
-    this.drawCompositePass(params, style, seed, tile, [0, 0, 1, 1], {
-      ...view,
-      tileGrid: 1,
-      showSeams: false,
-      splitChannel: null,
-    });
-    this.blitCroppedChunkInto(
-      this.fboComposite!.tex,
-      [0, 0, 1, 1],
-      this.atlasOverview!.fbo,
-      0,
-      0,
-      overviewSize,
-      overviewSize
-    );
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasOverview!.tex);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-
-    // Commit current state & immediately present overview on the exact radial studio backdrop
-    this.lastParams = { ...params };
-    this.lastSeed = seed;
-    this.lastTile = tile;
-    this.lastStyle = style;
-    this.lastOutputRes = 8192;
-    this.lastView = { ...view };
-    this.lastTileRect = [0, 0, 1, 1];
-    this.atlasReady = true;
-    this.presentAtlasToCanvas(view);
+    if (visible) {
+      this.lastParams = { ...params };
+      this.lastSeed = seed;
+      this.lastTile = tile;
+      this.lastStyle = style;
+      this.lastOutputRes = 8192;
+      this.lastView = { ...view };
+      this.bakedOnScreenIdx = -1;
+      // The mipmapped 2048px overview comes first so the 8K viewport updates immediately
+      this.compositeIntoOverview(
+        this.atlasOverview!,
+        style,
+        params,
+        seed,
+        tile,
+        view.mapChannel ?? 'albedo',
+        view.anim
+      );
+      this.ensureSplitOverview(view);
+      this.atlasReady = true;
+      this.presentAtlasToCanvas(view);
+    }
 
     // Now render 16 seamless padded chunks into the 4 × 4096px GPU quadrants
-    this.ensurePipelineTargets(paddedSize, tile, true);
-    this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, [0, 0, 1, 1]);
     const padUv = padPx / totalRes;
     const innerUv = innerSize / totalRes;
     const spanUv = paddedSize / totalRes;
     const cropU0 = padPx / paddedSize;
     const cropSpan = innerSize / paddedSize;
-
-    let done = 0;
     const totalChunks = totalChunksAxis * totalChunksAxis;
+    let done = 0;
 
     for (let cy = 0; cy < totalChunksAxis; cy++) {
       for (let cx = 0; cx < totalChunksAxis; cx++) {
-        if (this.disposed || isCancelled?.()) return false;
+        if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return false;
 
-        // Guard against concurrent 3D snapshot capture resizing the scratch pipeline targets
-        if (!this.fboTerrain || this.fboTerrain.size !== paddedSize) {
+        // First chunk, or a 3D/split capture resized the shared layer targets between two chunks
+        if (this.layersValid || !this.fboTerrain || this.fboTerrain.size !== paddedSize) {
           this.ensurePipelineTargets(paddedSize, tile, true);
-          this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, [0, 0, 1, 1]);
+          this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, FULL_RECT);
         }
 
         const rect: [number, number, number, number] = [
@@ -4006,100 +4181,163 @@ export class WebGLDirtEngine {
           spanUv,
           spanUv,
         ];
-
-        this.drawTerrainInto(this.fboTerrain!, params, style, seed, tile, rect);
-        this.drawSoilBasePass(params, style, seed, tile, rect);
-        this.clearContactAO();
-        this.drawStonesPass(params, style, seed, tile, rect);
-        this.drawDebrisPass(params, seed, tile, rect, Boolean(view.anim?.active), view.anim?.phase ?? 0);
+        this.drawChunkLayers(params, style, seed, tile, rect, view.anim);
         this.drawCompositePass(params, style, seed, tile, rect, {
           ...view,
+          internalChannelOverride: channel,
           tileGrid: 1,
           showSeams: false,
-          splitChannel: null,
         });
 
         const qx = cx >= chunksPerQuadAxis ? 1 : 0;
         const qy = cy >= chunksPerQuadAxis ? 1 : 0;
-        const qIdx = qy * 2 + qx;
-        const localCx = cx % chunksPerQuadAxis;
-        const localCy = cy % chunksPerQuadAxis;
-
         this.blitCroppedChunkInto(
           this.fboComposite!.tex,
           [cropU0, cropU0, cropSpan, cropSpan],
-          this.atlasQuads[qIdx]!.fbo,
-          localCx * innerSize,
-          localCy * innerSize,
+          this.atlasQuads[qy * 2 + qx]!.fbo,
+          (cx % chunksPerQuadAxis) * innerSize,
+          (cy % chunksPerQuadAxis) * innerSize,
           innerSize,
           innerSize
         );
 
         done++;
-        onChunkProgress?.(Math.round((done / totalChunks) * 100));
+        onProgress?.(Math.round((done / totalChunks) * 100));
         // Yield every chunk so UI progress & cancel stay responsive
-        await new Promise((r) => setTimeout(r, 0));
+        await nextFrame();
       }
     }
+    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return false;
 
-    this.atlasActive = true;
-    this.atlasReady = true;
-    this.atlasQuadsReady = true;
-    this.hasValidTerrain = false;
-    this.fullDomainPipelineKey = '';
+    if (visible) {
+      this.atlasQuadsReady = true;
+      this.atlasKey = this.buildAtlasKey(style, params, seed, tile, channel, view.anim);
+    }
     return true;
+  }
+
+  private drawChunkLayers(
+    params: DirtParams,
+    style: TextureStyle,
+    seed: number,
+    tile: boolean,
+    rect: [number, number, number, number],
+    anim?: AnimationRenderState
+  ): void {
+    this.drawTerrainInto(this.fboTerrain!, params, style, seed, tile, rect);
+    this.drawSoilBasePass(params, style, seed, tile, rect);
+    this.clearContactAO();
+    this.drawStonesPass(params, style, seed, tile, rect);
+    this.drawDebrisPass(params, seed, tile, rect, Boolean(anim?.active), anim?.phase ?? 0);
   }
 
   // -------------------------------------------------------------------------
   // Viewport Presentation (<= 4K direct & 8K hardware-zoomed atlas)
   // -------------------------------------------------------------------------
 
-  private presentTextureToCanvas(
-    tex: WebGLTexture,
-    srcRes: number,
-    outputRes: TextureResolution,
-    view: RenderViewOptions
-  ): void {
-    const gl = this.gl;
-    const displaySize =
-      outputRes <= 256
-        ? Math.max(256, outputRes)
-        : Math.min(this.maxTextureSize, Math.max(256, outputRes));
-    if (this.canvas.width !== displaySize || this.canvas.height !== displaySize) {
-      this.canvas.width = displaySize;
-      this.canvas.height = displaySize;
+  private resizeCanvas(width: number, height: number): void {
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
     }
+  }
 
-    const useMipDownsample = outputRes <= 384 && srcRes > outputRes * 1.01;
+  /** Draw a full-tile texture (with tile grid, seams & minification) into the canvas or an FBO. */
+  private drawPresent(options: {
+    tex: WebGLTexture;
+    srcRes: number;
+    outputRes: number;
+    view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>;
+    isNormalMap: boolean;
+    target: WebGLFramebuffer | null;
+    targetSize: number;
+    hasMipmaps?: boolean;
+    /** Horizontal [start, end) range in target pixels */
+    clipX?: [number, number];
+  }): void {
+    const gl = this.gl;
+    const { tex, srcRes, outputRes, view, target, targetSize, clipX } = options;
+    const pixelDownsample = outputRes <= 384 && srcRes > outputRes * 1.01;
+    const minified = pixelDownsample || srcRes * view.tileGrid > targetSize * 1.01;
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    if (useMipDownsample) {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      gl.generateMipmap(gl.TEXTURE_2D);
-    } else {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    }
+    gl.texParameteri(
+      gl.TEXTURE_2D,
+      gl.TEXTURE_MIN_FILTER,
+      minified ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR
+    );
+    if (minified && !options.hasMipmaps) gl.generateMipmap(gl.TEXTURE_2D);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, displaySize, displaySize);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, targetSize, targetSize);
     gl.disable(gl.BLEND);
     gl.useProgram(this.progPresent);
     gl.bindVertexArray(this.emptyVao);
 
-    gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uTex'), 0);
-    gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uTileGrid'), view.tileGrid);
-    gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uUseMipDownsample'), useMipDownsample ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uIsNormalMap'), view.mapChannel === 'normal' ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uSrcRes'), srcRes);
-    gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uOutRes'), outputRes);
-    gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uCanvasSize'), displaySize);
+    gl.uniform1i(this.loc(this.progPresent, 'uTex'), 0);
+    gl.uniform1f(this.loc(this.progPresent, 'uTileGrid'), view.tileGrid);
+    gl.uniform1i(this.loc(this.progPresent, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1i(this.loc(this.progPresent, 'uUseMipDownsample'), pixelDownsample ? 1 : 0);
+    gl.uniform1i(
+      this.loc(this.progPresent, 'uIsNormalMap'),
+      options.isNormalMap && minified ? 1 : 0
+    );
+    gl.uniform1f(this.loc(this.progPresent, 'uSrcRes'), srcRes);
+    gl.uniform1f(this.loc(this.progPresent, 'uOutRes'), outputRes);
+    gl.uniform1f(this.loc(this.progPresent, 'uCanvasSize'), targetSize);
 
+    if (clipX) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(clipX[0], 0, Math.max(0, clipX[1] - clipX[0]), targetSize);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  private presentAtlasToCanvas(view: RenderViewOptions): void {
-    if (!this.atlasReady || !this.atlasQuads[0]) return;
+  /** Composite the current layers and show them (<= 4K), wiping between two maps when comparing. */
+  private presentLiveView(view: RenderViewOptions): void {
+    const size = Math.min(this.maxTextureSize, Math.max(256, this.lastOutputRes));
+    this.resizeCanvas(size, size);
+
+    const drawChannel = (channel: PbrMapChannel, clipX?: [number, number]) => {
+      this.drawCompositePass(
+        this.lastParams,
+        this.lastStyle,
+        this.lastSeed,
+        this.lastTile,
+        FULL_RECT,
+        { ...view, mapChannel: channel }
+      );
+      this.drawPresent({
+        tex: this.fboComposite!.tex,
+        srcRes: this.fboComposite!.size,
+        outputRes: this.lastOutputRes,
+        view,
+        isNormalMap: channel === 'normal',
+        target: null,
+        targetSize: size,
+        clipX,
+      });
+    };
+
+    const primary = view.mapChannel ?? 'albedo';
+    if (!view.splitChannel) {
+      drawChannel(primary);
+      return;
+    }
+    const splitPx = Math.round((view.splitPos ?? 0.5) * size);
+    drawChannel(primary, [0, splitPx]);
+    drawChannel(view.splitChannel, [splitPx, size]);
+  }
+
+  /** Draw the 8K stage through the viewport camera. `forced` replaces the atlas by one texture. */
+  private drawStage(
+    view: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>,
+    forced: { tex: WebGLTexture; size: number } | null,
+    clipFromStageX?: number
+  ): void {
     const gl = this.gl;
     const cam = this.viewportCamera;
     const maxCanvasDim = this.constrainedGpu ? 2048 : 3840;
@@ -4125,711 +4363,609 @@ export class WebGLDirtEngine {
       vMin = 0.5 - (cam.vpHeight * 0.5 - cam.panY) / stagePx;
       vSpan = cam.vpHeight / stagePx;
     }
+    this.resizeCanvas(canvasW, canvasH);
 
-    if (this.canvas.width !== canvasW || this.canvas.height !== canvasH) {
-      this.canvas.width = canvasW;
-      this.canvas.height = canvasH;
-    }
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    const prog = this.progAtlasPresent;
+    const overview = forced ?? this.atlasOverview;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    gl.viewport(0, 0, width, height);
     gl.disable(gl.BLEND);
-    gl.useProgram(this.progAtlasPresent);
+    gl.useProgram(prog);
     gl.bindVertexArray(this.emptyVao);
 
     for (let i = 0; i < 4; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, this.atlasQuads[i]!.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progAtlasPresent, `uQuad${i}`), i);
+      gl.bindTexture(gl.TEXTURE_2D, this.atlasQuads[i]?.tex ?? overview?.tex ?? null);
+      gl.uniform1i(this.loc(prog, `uQuad${i}`), i);
     }
-    if (this.atlasOverview) {
-      gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, this.atlasOverview.tex);
-      gl.uniform1i(gl.getUniformLocation(this.progAtlasPresent, 'uOverview'), 4);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, overview?.tex ?? null);
+    gl.uniform1i(this.loc(prog, 'uOverview'), 4);
+
+    gl.uniform4f(this.loc(prog, 'uCamRect'), uMin, vMin, uSpan, vSpan);
+    gl.uniform2f(this.loc(prog, 'uViewportPx'), width, height);
+    gl.uniform1f(this.loc(prog, 'uAtlasRes'), this.atlasQuadSize * 2);
+    gl.uniform1f(this.loc(prog, 'uQuadRes'), this.atlasQuadSize);
+    gl.uniform1f(this.loc(prog, 'uOverviewRes'), overview?.size ?? 2048);
+    gl.uniform1f(this.loc(prog, 'uTileGrid'), view.tileGrid);
+    gl.uniform1i(this.loc(prog, 'uShowSeams'), view.showSeams ? 1 : 0);
+    gl.uniform1i(this.loc(prog, 'uForceOverview'), forced || !this.atlasQuadsReady ? 1 : 0);
+    gl.uniform1i(this.loc(prog, 'uHasOverview'), overview ? 1 : 0);
+
+    if (clipFromStageX !== undefined) {
+      const clipPx = Math.round(((clipFromStageX - uMin) / uSpan) * width);
+      const start = Math.max(0, Math.min(width, clipPx));
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(start, 0, width - start, height);
     }
-
-    gl.uniform4f(gl.getUniformLocation(this.progAtlasPresent, 'uCamRect'), uMin, vMin, uSpan, vSpan);
-    gl.uniform2f(gl.getUniformLocation(this.progAtlasPresent, 'uViewportPx'), gl.drawingBufferWidth, gl.drawingBufferHeight);
-    gl.uniform1f(gl.getUniformLocation(this.progAtlasPresent, 'uAtlasRes'), this.atlasQuadSize * 2);
-    gl.uniform1f(gl.getUniformLocation(this.progAtlasPresent, 'uQuadRes'), this.atlasQuadSize);
-    gl.uniform1f(gl.getUniformLocation(this.progAtlasPresent, 'uOverviewRes'), this.atlasOverview ? this.atlasOverview.size : 2048);
-    gl.uniform1f(gl.getUniformLocation(this.progAtlasPresent, 'uTileGrid'), view.tileGrid);
-    gl.uniform1i(gl.getUniformLocation(this.progAtlasPresent, 'uShowSeams'), view.showSeams ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.progAtlasPresent, 'uForceOverview'), !this.atlasQuadsReady ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(this.progAtlasPresent, 'uHasOverview'), this.atlasOverview ? 1 : 0);
-
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
+  }
+
+  private presentAtlasToCanvas(view: RenderViewOptions): void {
+    if (!this.atlasReady) return;
+    this.drawStage(view, null);
+    if (view.splitChannel && this.atlasSplitOverview) {
+      this.drawStage(view, this.atlasSplitOverview, view.splitPos ?? 0.5);
+    }
   }
 
   public setViewportCamera(cam: ViewportCameraState | null): void {
     this.viewportCamera = cam;
-    if (!this.disposed && this.lastOutputRes > 4096 && this.atlasActive && this.atlasReady) {
+    if (this.disposed || this.gl.isContextLost()) return;
+    if (this.bakedOnScreenIdx >= 0) {
+      this.presentBakedFrame(this.bakedOnScreenIdx, this.bakedView);
+    } else if (this.lastOutputRes > 4096 && this.atlasActive) {
       this.presentAtlasToCanvas(this.lastView);
     }
   }
 
-  public compositeToCanvas(view: RenderViewOptions): void {
-    if (this.disposed) return;
-    const prevChannel = this.lastView.mapChannel;
-    this.lastView = { ...view };
+  /**
+   * Show the last render with different view settings (map, tile grid, seams, split).
+   * Returns false when the 8K quads hold another map and a new render is required.
+   */
+  public compositeToCanvas(view: RenderViewOptions): boolean {
+    if (this.disposed || this.gl.isContextLost()) return true;
+    const channelChanged = this.lastView.mapChannel !== view.mapChannel;
 
-    if (this.lastOutputRes > 4096 && this.atlasActive && this.atlasReady) {
-      if (prevChannel === view.mapChannel && !view.splitChannel) {
-        this.presentAtlasToCanvas(view);
-        return;
-      }
-      // Channel changed in 8K mode -> re-render quick 2K preview first, then trigger full 8K atlas
-      this.renderDirty({
-        scope: 'composite',
-        style: this.lastStyle,
-        params: this.lastParams,
-        resolution: this.lastOutputRes,
-        seed: this.lastSeed,
-        tile: this.lastTile,
-        view,
-      });
-      return;
+    if (this.lastOutputRes > 4096) {
+      if (!this.atlasActive || !this.atlasReady) return true;
+      if (channelChanged) return false;
+      this.lastView = { ...view };
+      this.bakedOnScreenIdx = -1;
+      this.ensureSplitOverview(view);
+      this.presentAtlasToCanvas(view);
+      return true;
     }
 
-    if (!this.fboComposite) return;
-    this.drawCompositePass(
-      this.lastParams,
-      this.lastStyle,
-      this.lastSeed,
-      this.lastTile,
-      this.lastTileRect,
-      view
-    );
-    this.presentTextureToCanvas(this.fboComposite.tex, this.fboComposite.size, this.lastOutputRes, view);
+    this.lastView = { ...view };
+    if (!this.fboComposite) return true;
+    this.bakedOnScreenIdx = -1;
+    this.ensureLayersForDisplay(view);
+    this.presentLiveView(view);
+    return true;
   }
 
   public renderDirty(opts: DirtIncrementalRenderOptions): RenderHandle {
-    const token = ++this.activeRenderToken;
+    this.cancelActiveRender?.();
     const startMs = performance.now();
-    let cancelled = false;
+    let settled = false;
 
-    const rafId = requestAnimationFrame(() => {
-      if (this.disposed || cancelled || token !== this.activeRenderToken) {
-        opts.onCancel?.();
+    const settle = () => {
+      settled = true;
+      if (this.cancelActiveRender === cancel) this.cancelActiveRender = null;
+    };
+    const cancel = () => {
+      if (settled) return;
+      settle();
+      cancelFrame();
+      opts.onCancel?.();
+    };
+    const complete = (elements: number) => {
+      settle();
+      opts.onProgress?.({
+        label: 'Done',
+        pct: 100,
+        renderedBlades: elements,
+        totalBlades: elements,
+      });
+      opts.onComplete?.(performance.now() - startMs, elements);
+    };
+
+    const renderAtlas = async () => {
+      const { params, style, seed, tile, view } = opts;
+      const key = this.buildAtlasKey(
+        style,
+        params,
+        seed,
+        tile,
+        view.mapChannel ?? 'albedo',
+        view.anim
+      );
+      if (opts.scope !== 'all' && this.atlasQuadsReady && this.atlasKey === key) {
+        this.lastView = { ...view };
+        this.bakedOnScreenIdx = -1;
+        this.ensureSplitOverview(view);
+        this.presentAtlasToCanvas(view);
+        complete(16);
+        return;
+      }
+      const ok = await this.renderPadded8kAtlas({
+        params,
+        style,
+        seed,
+        tile,
+        view,
+        visible: true,
+        onProgress: (pct) => {
+          if (settled) return;
+          opts.onProgress?.({
+            label: 'Rendering 8K Dirt',
+            pct,
+            renderedBlades: Math.round((pct / 100) * 16),
+            totalBlades: 16,
+          });
+        },
+        isCancelled: () => settled,
+      });
+      if (settled) return;
+      if (!ok) {
+        cancel();
+        return;
+      }
+      if (this.bakedOnScreenIdx < 0) this.presentAtlasToCanvas(this.lastView);
+      complete(16);
+    };
+
+    const cancelFrame = scheduleFrame(() => {
+      if (this.disposed || this.gl.isContextLost()) {
+        cancel();
+        return;
+      }
+      if (opts.resolution > 4096) {
+        void renderAtlas();
         return;
       }
 
-      // True 8K (8192×8192) path: render seamless 4×4 padded chunks into 4×4096 GPU atlas!
-      if (opts.resolution > 4096 && !opts.workResolution) {
-        void (async () => {
-          opts.onProgress?.({
-            label: 'Rendering 8K Dirt Atlas…',
-            pct: 4,
-            renderedBlades: 0,
-            totalBlades: 16,
-          });
-          const ok = await this.renderPadded8kAtlas(
-            opts.params,
-            opts.style,
-            opts.seed,
-            opts.tile,
-            opts.view,
-            (pct) => {
-              if (!cancelled && token === this.activeRenderToken) {
-                opts.onProgress?.({
-                  label: `Rendering 8K Dirt (${pct}%)`,
-                  pct,
-                  renderedBlades: Math.round((pct / 100) * 16),
-                  totalBlades: 16,
-                });
-              }
-            },
-            () => cancelled || token !== this.activeRenderToken
-          );
-          if (!ok || this.disposed || cancelled || token !== this.activeRenderToken) {
-            opts.onCancel?.();
-            return;
-          }
-          this.lastParams = { ...opts.params };
-          this.lastSeed = opts.seed;
-          this.lastTile = opts.tile;
-          this.lastStyle = opts.style;
-          this.lastOutputRes = opts.resolution;
-          this.lastView = { ...opts.view };
-          this.lastTileRect = [0, 0, 1, 1];
-
-          if (!opts.suppressCanvasComposite) {
-            this.presentAtlasToCanvas(opts.view);
-          }
-
-          opts.onProgress?.({
-            label: 'Done',
-            pct: 100,
-            renderedBlades: 16,
-            totalBlades: 16,
-          });
-          opts.onComplete?.(performance.now() - startMs, 16);
-        })();
-        return;
-      }
-
-      // Standard <= 4K path (up to native 4096×4096 on desktop GPU!)
-      if (this.atlasActive) {
-        this.releaseAtlasTargets();
-      }
-
-      const workRes = this.resolveInternalWorkRes(opts.resolution, opts.workResolution);
-      const tileRect: [number, number, number, number] = [0, 0, 1, 1];
-      this.lastTileRect = tileRect;
-      this.ensurePipelineTargets(workRes, opts.tile, false);
-
-      const seedOrTileChanged =
-        this.lastSeed !== opts.seed || this.lastTile !== opts.tile || this.lastStyle !== opts.style;
-      const scope = seedOrTileChanged ? 'all' : opts.scope;
-
-      const needTerrain = scope === 'all' || scope === 'terrain' || !this.hasValidTerrain;
-      const needGround = needTerrain || scope === 'all-lit' || scope === 'ground' || !this.hasValidGround;
-      const needStones = needTerrain || scope === 'all-lit' || scope === 'stones' || !this.hasValidStones;
-      const needDebris = needTerrain || scope === 'all-lit' || scope === 'debris' || !this.hasValidDebris;
-
-      let totalElements = 0;
-      if (needTerrain) {
-        this.drawTerrainPass(opts.params, opts.style, opts.seed, opts.tile, tileRect, true);
-      }
-      if (needGround) {
-        this.drawSoilBasePass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
-      }
-      if (needStones || needDebris) {
-        // Re-bake contact AO cleanly whenever stones or debris update so AO stays exact
-        this.clearContactAO();
-        totalElements += this.drawStonesPass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
-        totalElements += this.drawDebrisPass(
-          opts.params,
-          opts.seed,
-          opts.tile,
-          tileRect,
-          Boolean(opts.view.anim?.active),
-          opts.view.anim?.phase ?? 0
-        );
-      }
-
-      this.drawCompositePass(opts.params, opts.style, opts.seed, opts.tile, tileRect, opts.view);
-
+      if (this.atlasActive) this.releaseAtlasTargets();
+      const elements = this.ensureLayers({
+        style: opts.style,
+        params: opts.params,
+        seed: opts.seed,
+        tile: opts.tile,
+        workRes: this.resolveInternalWorkRes(opts.resolution, opts.workResolution),
+        anim: opts.view.anim,
+        force: opts.scope === 'all',
+      });
       this.lastParams = { ...opts.params };
       this.lastSeed = opts.seed;
       this.lastTile = opts.tile;
       this.lastStyle = opts.style;
       this.lastOutputRes = opts.resolution;
       this.lastView = { ...opts.view };
-      this.fullDomainPipelineKey = this.buildPipelineKey(
-        opts.style,
-        opts.params,
-        opts.seed,
-        opts.tile,
-        opts.view.anim
-      );
-
-      if (!opts.suppressCanvasComposite) {
-        this.presentTextureToCanvas(
-          this.fboComposite!.tex,
-          this.fboComposite!.size,
-          opts.resolution,
-          opts.view
-        );
-      }
-
-      opts.onProgress?.({
-        label: 'Done',
-        pct: 100,
-        renderedBlades: totalElements,
-        totalBlades: totalElements,
-      });
-      opts.onComplete?.(performance.now() - startMs, totalElements);
+      this.bakedOnScreenIdx = -1;
+      this.presentLiveView(opts.view);
+      complete(elements);
     });
 
-    return {
-      cancel: () => {
-        cancelled = true;
-        cancelAnimationFrame(rafId);
-        if (token === this.activeRenderToken) {
-          this.activeRenderToken++;
-        }
-      },
-    };
+    this.cancelActiveRender = cancel;
+    return { cancel };
   }
 
-  private readFboToCanvas(fbo: WebGLFramebuffer, srcSize: number, outSize: number): HTMLCanvasElement {
+  // -------------------------------------------------------------------------
+  // CPU Snapshots (3D preview, blend library, thumbnails & A/B compare)
+  // -------------------------------------------------------------------------
+
+  /** Minify a texture on the GPU, then read back only the small result as a 2D canvas. */
+  private readTextureToCanvas(options: {
+    tex: WebGLTexture;
+    srcRes: number;
+    outputRes: number;
+    outSize: number;
+    isNormalMap: boolean;
+    hasMipmaps?: boolean;
+    view?: Pick<RenderViewOptions, 'tileGrid' | 'showSeams'>;
+  }): HTMLCanvasElement {
     const gl = this.gl;
-    const pixels = new Uint8Array(srcSize * srcSize * 4);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.readPixels(0, 0, srcSize, srcSize, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const { outSize } = options;
+    this.fboSnapshot = this.ensureSingleFbo(this.fboSnapshot, outSize, false, false);
+    this.drawPresent({
+      ...options,
+      view: options.view ?? { tileGrid: 1, showSeams: false },
+      target: this.fboSnapshot.fbo,
+      targetSize: outSize,
+    });
+
+    const pixels = new Uint8Array(outSize * outSize * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboSnapshot.fbo);
+    gl.readPixels(0, 0, outSize, outSize, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    const srcCanvas = document.createElement('canvas');
-    srcCanvas.width = srcSize;
-    srcCanvas.height = srcSize;
-    const sCtx = srcCanvas.getContext('2d')!;
-    const imgData = sCtx.createImageData(srcSize, srcSize);
-    const rowBytes = srcSize * 4;
-    for (let y = 0; y < srcSize; y++) {
-      const srcRow = (srcSize - 1 - y) * rowBytes;
-      const dstRow = y * rowBytes;
-      imgData.data.set(pixels.subarray(srcRow, srcRow + rowBytes), dstRow);
+    const canvas = document.createElement('canvas');
+    canvas.width = outSize;
+    canvas.height = outSize;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw new Error('Could not create a 2D canvas for the texture snapshot.');
+    const image = ctx.createImageData(outSize, outSize);
+    const rowBytes = outSize * 4;
+    for (let y = 0; y < outSize; y++) {
+      const srcRow = (outSize - 1 - y) * rowBytes;
+      image.data.set(pixels.subarray(srcRow, srcRow + rowBytes), y * rowBytes);
     }
-    sCtx.putImageData(imgData, 0, 0);
-
-    if (outSize === srcSize) return srcCanvas;
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = outSize;
-    outCanvas.height = outSize;
-    const oCtx = outCanvas.getContext('2d')!;
-    oCtx.imageSmoothingEnabled = outSize > 256;
-    oCtx.imageSmoothingQuality = 'high';
-    oCtx.drawImage(srcCanvas, 0, 0, outSize, outSize);
-    return outCanvas;
+    ctx.putImageData(image, 0, 0);
+    return canvas;
   }
 
+  /** Capture all 5 maps without touching the visible canvas. */
   public capturePbrMapsFor3D(
     style: TextureStyle,
     params: DirtParams,
     resolution: TextureResolution,
     seed: number,
     tile: boolean,
-    restoreView: RenderViewOptions,
+    anim?: AnimationRenderState,
     snapshotSize = 1024
   ): PbrSnapshotSet | null {
     if (this.disposed || this.gl.isContextLost()) return null;
-    const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
+    const outSize = Math.min(snapshotSize, resolution);
+    // 8K keeps its layers in chunks, so the snapshot gets its own small full-tile render
+    const workRes =
+      resolution > 4096 ? Math.max(512, outSize) : this.resolveInternalWorkRes(resolution);
+    this.ensureLayers({ style, params, seed, tile, workRes, anim });
+
     const out = {} as PbrSnapshotSet;
-    const targetSize = Math.min(snapshotSize, Math.max(64, resolution));
-    const snapWorkRes = Math.min(1024, Math.max(256, targetSize));
-
-    const reqKey = this.buildPipelineKey(style, params, seed, tile, restoreView.anim);
-    const canReuseCurrentFbos =
-      !this.atlasActive &&
-      Boolean(this.fboComposite) &&
-      this.lastTileRect[2] >= 0.999 &&
-      this.hasValidGround &&
-      this.hasValidStones &&
-      this.hasValidDebris &&
-      this.fullDomainPipelineKey === reqKey;
-
-    if (!canReuseCurrentFbos) {
-      this.ensurePipelineTargets(snapWorkRes, tile, false);
-      this.drawTerrainPass(params, style, seed, tile, [0, 0, 1, 1], true);
-      this.drawSoilBasePass(params, style, seed, tile, [0, 0, 1, 1]);
-      this.clearContactAO();
-      this.drawStonesPass(params, style, seed, tile, [0, 0, 1, 1]);
-      this.drawDebrisPass(
-        params,
-        seed,
-        tile,
-        [0, 0, 1, 1],
-        Boolean(restoreView.anim?.active),
-        restoreView.anim?.phase ?? 0
-      );
-      if (!this.atlasActive) {
-        this.lastTileRect = [0, 0, 1, 1];
-        this.fullDomainPipelineKey = reqKey;
-        this.lastParams = { ...params };
-        this.lastStyle = style;
-        this.lastSeed = seed;
-        this.lastTile = tile;
-        this.lastOutputRes = resolution;
-      } else {
-        this.hasValidTerrain = false;
-        this.fullDomainPipelineKey = '';
-      }
+    for (const channel of PBR_CHANNELS) {
+      this.drawCompositePass(params, style, seed, tile, FULL_RECT, {
+        tileGrid: 1,
+        showSeams: false,
+        mapChannel: channel,
+        anim,
+      });
+      out[channel] = this.readTextureToCanvas({
+        tex: this.fboComposite!.tex,
+        srcRes: this.fboComposite!.size,
+        outputRes: resolution,
+        outSize,
+        isNormalMap: channel === 'normal',
+      });
     }
+    return out;
+  }
 
-    for (const ch of channels) {
-      this.drawCompositePass(
-        params,
-        style,
-        seed,
-        tile,
-        [0, 0, 1, 1],
-        {
-          ...restoreView,
-          mapChannel: ch,
-          internalChannelOverride: undefined,
-          splitChannel: null,
-        }
-      );
-      out[ch] = this.readFboToCanvas(this.fboComposite!.fbo, this.fboComposite!.size, targetSize);
-    }
+  public renderSnapshot(
+    params: DirtParams,
+    style: TextureStyle,
+    seed: number,
+    tile: boolean,
+    size: TextureResolution
+  ): PbrSnapshotSet | null {
+    return this.capturePbrMapsFor3D(style, params, size, seed, tile, undefined, size);
+  }
 
-    // Restore visible 2D canvas cleanly
-    if (this.atlasActive && this.atlasReady) {
-      this.presentAtlasToCanvas(restoreView);
-    } else if (this.fboComposite) {
+  /** Single-tile color thumbnail of the displayed texture, whatever map or tile grid is showing. */
+  public captureColorThumbnail(size: number): HTMLCanvasElement | null {
+    if (this.disposed || this.gl.isContextLost() || !this.fboComposite) return null;
+    const anim = this.lastView.anim;
+    const workRes =
+      this.lastOutputRes > 4096 ? 512 : this.resolveInternalWorkRes(this.lastOutputRes);
+    this.ensureLayers({
+      style: this.lastStyle,
+      params: this.lastParams,
+      seed: this.lastSeed,
+      tile: this.lastTile,
+      workRes,
+      anim,
+    });
+    this.drawCompositePass(
+      this.lastParams,
+      this.lastStyle,
+      this.lastSeed,
+      this.lastTile,
+      FULL_RECT,
+      { tileGrid: 1, showSeams: false, mapChannel: 'albedo', anim }
+    );
+    return this.readTextureToCanvas({
+      tex: this.fboComposite.tex,
+      srcRes: this.fboComposite.size,
+      outputRes: this.lastOutputRes,
+      outSize: size,
+      isNormalMap: false,
+    });
+  }
+
+  /** Unsplit capture of the current stage (tile grid included) for the A/B compare reference. */
+  public captureSnapshotDataUrl(maxDim = 1024): string | null {
+    if (this.disposed || this.gl.isContextLost()) return null;
+    const view = this.lastView;
+    const channel = view.mapChannel ?? 'albedo';
+    let source: { tex: WebGLTexture; size: number; hasMipmaps: boolean };
+
+    if (this.bakedOnScreenIdx >= 0) {
+      source = {
+        tex: this.bakedFrames[this.bakedOnScreenIdx],
+        size: this.bakedFrameSize,
+        hasMipmaps: true,
+      };
+    } else if (this.lastOutputRes > 4096) {
+      if (!this.atlasOverview || !this.atlasReady) return null;
+      source = { tex: this.atlasOverview.tex, size: this.atlasOverview.size, hasMipmaps: true };
+    } else {
+      if (!this.fboComposite) return null;
+      this.ensureLayersForDisplay(view);
       this.drawCompositePass(
         this.lastParams,
         this.lastStyle,
         this.lastSeed,
         this.lastTile,
-        [0, 0, 1, 1],
-        restoreView
+        FULL_RECT,
+        { ...view, mapChannel: channel }
       );
-      this.presentTextureToCanvas(
-        this.fboComposite.tex,
-        this.fboComposite.size,
-        this.lastOutputRes,
-        restoreView
-      );
+      source = { tex: this.fboComposite.tex, size: this.fboComposite.size, hasMipmaps: false };
     }
-    return out;
+
+    const canvas = this.readTextureToCanvas({
+      tex: source.tex,
+      srcRes: source.size,
+      outputRes: this.lastOutputRes,
+      outSize: Math.min(maxDim, Math.max(256, this.lastOutputRes)),
+      isNormalMap: channel === 'normal',
+      hasMipmaps: source.hasMipmaps,
+      view,
+    });
+    return canvas.toDataURL('image/png');
   }
 
+  // -------------------------------------------------------------------------
+  // GPU-Resident Animation Loop
+  // -------------------------------------------------------------------------
+
+  public clearBakedAnimation(): void {
+    if (!this.gl.isContextLost()) {
+      for (const tex of this.bakedFrames) this.gl.deleteTexture(tex);
+    }
+    this.bakedFrames = [];
+    this.bakedFrameSize = 0;
+    this.bakedOnScreenIdx = -1;
+  }
+
+  public getBakedFrameCount(): number {
+    return this.bakedFrames.length;
+  }
+
+  /** Largest loop resolution whose mipmapped frames fit the VRAM budget */
+  private chooseBakeSize(resolution: TextureResolution, frameCount: number): number {
+    const budget = (this.constrainedGpu ? 160 : 1200) * 1024 * 1024;
+    let size = this.resolveInternalWorkRes(resolution);
+    while (size > 512 && frameCount * size * size * 4 * 1.34 > budget) {
+      size = Math.max(512, Math.round(size / 2));
+    }
+    return size;
+  }
+
+  /**
+   * Bake a seamless loop straight into GPU textures. Only the debris layer is redrawn per frame
+   * (and only when it sways); everything else animates in the compositor.
+   */
   public async bakeAnimationLoop(
     opts: DirtBakeAnimationOptions
-  ): Promise<{ frames: HTMLCanvasElement[]; resolution: number } | null> {
-    const workRes = Math.min(this.constrainedGpu ? 512 : 1024, Math.max(256, opts.resolution));
-    const outSize = Math.min(workRes, opts.resolution);
-    const tileRect: [number, number, number, number] = [0, 0, 1, 1];
-    this.lastTileRect = tileRect;
-    this.ensurePipelineTargets(workRes, opts.tile, false);
+  ): Promise<{ frameCount: number; resolution: number } | null> {
+    if (this.disposed || this.gl.isContextLost()) return null;
+    this.cancelActiveRender?.();
+    this.clearBakedAnimation();
 
-    this.drawTerrainPass(opts.params, opts.style, opts.seed, opts.tile, tileRect, true);
-    this.drawSoilBasePass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
+    const gl = this.gl;
+    const { style, params, seed, tile, frameCount, view, onProgress, isCancelled } = opts;
+    const splitChannel = view.splitChannel ?? null;
+    let size = this.chooseBakeSize(opts.resolution, frameCount);
+    let frames: WebGLTexture[] = [];
+    const discard = () => {
+      for (const tex of frames) gl.deleteTexture(tex);
+      frames = [];
+    };
 
-    const frames: HTMLCanvasElement[] = [];
-    for (let i = 0; i < opts.frameCount; i++) {
-      if (this.disposed || opts.isCancelled?.()) return null;
-      const phase = i / opts.frameCount;
-      this.clearContactAO();
-      this.drawStonesPass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
-      this.drawDebrisPass(opts.params, opts.seed, opts.tile, tileRect, true, phase);
-      this.drawCompositePass(opts.params, opts.style, opts.seed, opts.tile, tileRect, {
-        ...opts.view,
-        anim: { active: true, phase },
-      });
-      frames.push(this.readFboToCanvas(this.fboComposite!.fbo, this.fboComposite!.size, outSize));
-      opts.onProgress?.({
+    for (let i = 0; i < frameCount; i++) {
+      if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+        discard();
+        return null;
+      }
+
+      while (gl.getError() !== gl.NO_ERROR) {
+        // Drain older errors so the allocation check below is reliable
+      }
+      const tex = this.createTexture(size, true, tile, true);
+      frames.push(tex);
+      if (gl.getError() === gl.OUT_OF_MEMORY) {
+        discard();
+        if (size <= 512) return null;
+        size = Math.max(512, Math.round(size / 2));
+        i = -1;
+        continue;
+      }
+
+      const anim: AnimationRenderState = { active: true, phase: i / frameCount };
+      this.ensureLayers({ style, params, seed, tile, workRes: size, anim });
+      const drawChannel = (mapChannel: PbrMapChannel) =>
+        this.drawCompositePass(params, style, seed, tile, FULL_RECT, {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel,
+          anim,
+        });
+      drawChannel(view.mapChannel ?? 'albedo');
+      if (splitChannel) {
+        const splitPx = Math.round((view.splitPos ?? 0.5) * size);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(splitPx, 0, size - splitPx, size);
+        drawChannel(splitChannel);
+        gl.disable(gl.SCISSOR_TEST);
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboComposite!.fbo);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, size, size);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      onProgress?.({
         frame: i + 1,
-        totalFrames: opts.frameCount,
-        pct: Math.round(((i + 1) / opts.frameCount) * 100),
+        totalFrames: frameCount,
+        pct: Math.round(((i + 1) / frameCount) * 100),
       });
-      await new Promise((r) => setTimeout(r, 0));
+      await nextFrame();
     }
 
-    return { frames, resolution: outSize };
+    if (this.disposed || gl.isContextLost() || isCancelled?.()) {
+      discard();
+      return null;
+    }
+    this.bakedFrames = frames;
+    this.bakedFrameSize = size;
+    this.bakedIsNormalMap = view.mapChannel === 'normal' && !splitChannel;
+    return { frameCount, resolution: Math.min(opts.resolution, size) };
   }
 
   public async bakePbrAnimationLoop(
     opts: DirtBakePbrAnimationOptions
   ): Promise<{ frames: PbrSnapshotSet[]; resolution: number } | null> {
-    const workRes = Math.min(this.constrainedGpu ? 512 : 768, Math.max(256, opts.resolution));
-    const outSize = Math.min(workRes, opts.resolution);
-    const tileRect: [number, number, number, number] = [0, 0, 1, 1];
-    this.lastTileRect = tileRect;
-    this.ensurePipelineTargets(workRes, opts.tile, false);
-
-    this.drawTerrainPass(opts.params, opts.style, opts.seed, opts.tile, tileRect, true);
-    this.drawSoilBasePass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
+    if (this.disposed || this.gl.isContextLost()) return null;
+    this.cancelActiveRender?.();
+    const { style, params, seed, tile, frameCount, onProgress, isCancelled } = opts;
+    const outSize = Math.min(this.constrainedGpu ? 512 : 768, opts.resolution);
+    const workRes = Math.max(512, outSize);
 
     const frames: PbrSnapshotSet[] = [];
-    const channels: PbrMapChannel[] = ['albedo', 'normal', 'height', 'roughness', 'ao'];
-
-    for (let i = 0; i < opts.frameCount; i++) {
-      if (this.disposed || opts.isCancelled?.()) return null;
-      const phase = i / opts.frameCount;
-      this.clearContactAO();
-      this.drawStonesPass(opts.params, opts.style, opts.seed, opts.tile, tileRect);
-      this.drawDebrisPass(opts.params, opts.seed, opts.tile, tileRect, true, phase);
+    for (let i = 0; i < frameCount; i++) {
+      if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return null;
+      const anim: AnimationRenderState = { active: true, phase: i / frameCount };
+      this.ensureLayers({ style, params, seed, tile, workRes, anim });
       const set = {} as PbrSnapshotSet;
-      for (const ch of channels) {
-        this.drawCompositePass(opts.params, opts.style, opts.seed, opts.tile, tileRect, {
-          ...opts.restoreView,
-          mapChannel: ch,
-          splitChannel: null,
-          anim: { active: true, phase },
+      for (const channel of PBR_CHANNELS) {
+        this.drawCompositePass(params, style, seed, tile, FULL_RECT, {
+          tileGrid: 1,
+          showSeams: false,
+          mapChannel: channel,
+          anim,
         });
-        set[ch] = this.readFboToCanvas(this.fboComposite!.fbo, this.fboComposite!.size, outSize);
+        set[channel] = this.readTextureToCanvas({
+          tex: this.fboComposite!.tex,
+          srcRes: workRes,
+          outputRes: outSize,
+          outSize,
+          isNormalMap: channel === 'normal',
+        });
       }
       frames.push(set);
-      opts.onProgress?.({
+      onProgress?.({
         frame: i + 1,
-        totalFrames: opts.frameCount,
-        pct: Math.round(((i + 1) / opts.frameCount) * 100),
+        totalFrames: frameCount,
+        pct: Math.round(((i + 1) / frameCount) * 100),
       });
-      await new Promise((r) => setTimeout(r, 0));
+      await nextFrame();
     }
-
     return { frames, resolution: outSize };
   }
 
   public presentBakedFrame(
-    frameCanvas: HTMLCanvasElement,
-    outputRes: TextureResolution,
-    tileGrid: TileGridSize,
-    showSeams: boolean
-  ): void {
-    if (this.disposed) return;
-    const gl = this.gl;
-    if (!this.bakedTex || this.bakedTexSize !== frameCanvas.width) {
-      if (this.bakedTex) gl.deleteTexture(this.bakedTex);
-      this.bakedTex = this.createTexture(frameCanvas.width, outputRes > 256, true, false);
-      this.bakedTexSize = frameCanvas.width;
-    }
-    gl.bindTexture(gl.TEXTURE_2D, this.bakedTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, frameCanvas);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    frameIndex: number,
+    view: { tileGrid: TileGridSize; showSeams: boolean }
+  ): boolean {
+    const tex = this.bakedFrames[frameIndex];
+    if (!tex || this.disposed || this.gl.isContextLost()) return false;
+    this.bakedOnScreenIdx = frameIndex;
+    this.bakedView = { tileGrid: view.tileGrid, showSeams: view.showSeams };
 
-    this.presentTextureToCanvas(this.bakedTex, this.bakedTexSize, outputRes, {
-      tileGrid,
-      showSeams,
-      mapChannel: this.lastView.mapChannel,
+    if (this.lastOutputRes > 4096) {
+      this.drawStage(view, { tex, size: this.bakedFrameSize });
+      return true;
+    }
+
+    const size = this.chooseBakedCanvasSize(view.tileGrid);
+    this.resizeCanvas(size, size);
+    this.drawPresent({
+      tex,
+      srcRes: this.bakedFrameSize,
+      outputRes: this.lastOutputRes,
+      view,
+      isNormalMap: this.bakedIsNormalMap,
+      target: null,
+      targetSize: size,
+      hasMipmaps: true,
     });
+    return true;
   }
 
-  public renderImmediateSnapshot(
-    params: DirtParams,
-    style: TextureStyle,
-    seed: number,
-    tile: boolean,
-    snapshotSize = 512
-  ): PbrSnapshotSet | null {
-    if (this.disposed) return null;
-    const workRes = Math.min(this.constrainedGpu ? 512 : 1024, Math.max(256, snapshotSize));
-    const rect: [number, number, number, number] = [0, 0, 1, 1];
-    this.lastTileRect = rect;
-    this.ensurePipelineTargets(workRes, tile, false);
-    this.drawTerrainPass(params, style, seed, tile, rect, true);
-    this.drawSoilBasePass(params, style, seed, tile, rect);
-    this.clearContactAO();
-    this.drawStonesPass(params, style, seed, tile, rect);
-    this.drawDebrisPass(params, seed, tile, rect, false, 0);
-
-    this.lastParams = { ...params };
-    this.lastStyle = style;
-    this.lastSeed = seed;
-    this.lastTile = tile;
-    this.lastOutputRes = snapshotSize as TextureResolution;
-    this.fullDomainPipelineKey = this.buildPipelineKey(style, params, seed, tile);
-
-    return this.capturePbrMapsFor3D(
-      style,
-      params,
-      snapshotSize as TextureResolution,
-      seed,
-      tile,
-      { tileGrid: 1, showSeams: false, mapChannel: 'albedo' },
-      snapshotSize
+  /** Fit the playback backbuffer to the on-screen size so 4K loops don't push 64 MB per frame */
+  private chooseBakedCanvasSize(tileGrid: number): number {
+    const full = Math.min(
+      this.maxTextureSize,
+      Math.max(256, Math.min(this.lastOutputRes, this.bakedFrameSize) * tileGrid)
     );
+    const cam = this.viewportCamera;
+    if (full <= 1024 || !cam || cam.fitSide <= 8) return full;
+    const effDpr = Math.min(Math.max(1, cam.dpr || 1), 2);
+    const stagePx = Math.ceil((cam.fitSide * cam.zoom * effDpr) / 256) * 256;
+    return Math.max(1024, Math.min(full, stagePx));
   }
 
   // -------------------------------------------------------------------------
   // Low-Memory Zero-Seam Streaming Export (16px up to true 8K 8192×8192!)
   // -------------------------------------------------------------------------
 
+  /**
+   * Export one map. Consecutive calls with the same settings and resolution reuse the rendered
+   * layers, so a 5-map pack draws terrain, soil, stones and debris once instead of five times.
+   */
   public async exportMapBlob(
     channel: ExportMapKey,
     targetRes: TextureResolution,
-    opts?: {
-      style?: TextureStyle;
-      params?: DirtParams;
-      seed?: number;
-      tile?: boolean;
+    opts: {
+      style: TextureStyle;
+      params: DirtParams;
+      seed: number;
+      tile: boolean;
       formatOptions?: ExportFormatOptions;
+      anim?: AnimationRenderState;
       onProgress?: (pct: number) => void;
       isCancelled?: () => boolean;
     }
   ): Promise<Blob | null> {
-    const style = opts?.style ?? this.lastStyle;
-    const params = opts?.params ?? this.lastParams;
-    const seed = opts?.seed ?? this.lastSeed;
-    const tile = opts?.tile ?? this.lastTile;
-    const fmtOpts = opts?.formatOptions ?? DEFAULT_EXPORT_FORMAT_OPTIONS;
+    if (this.disposed || this.gl.isContextLost()) return null;
+    this.cancelActiveRender?.();
+    const { style, params, seed, tile, anim, onProgress } = opts;
+    const fmtOpts = opts.formatOptions ?? DEFAULT_EXPORT_FORMAT_OPTIONS;
+    const isCancelled = () =>
+      this.disposed || this.gl.isContextLost() || Boolean(opts.isCancelled?.());
 
     const isUnityMask = channel === 'packed' && fmtOpts.channelPack === 'unity_mask';
     const hasAlpha = isUnityMask;
     const effFormat = resolveExportFormatForTarget(fmtOpts.format, hasAlpha);
     const use16BitHeight = channel === 'height' && effFormat === 'png16';
-    const isGrayscale =
-      (channel === 'height' || channel === 'roughness' || channel === 'ao') && !hasAlpha;
-
+    const isGrayscale = channel === 'height' || channel === 'roughness' || channel === 'ao';
     const internalCh: InternalRenderChannel =
-      channel === 'packed'
-        ? 'orm'
-        : use16BitHeight
-          ? 'height16'
-          : channel;
-
+      channel === 'packed' ? 'orm' : use16BitHeight ? 'height16' : channel;
     const transformMode =
       channel === 'normal' && fmtOpts.normalConvention === 'directx'
         ? 'invert_g'
         : isUnityMask
           ? 'orm_to_unity_mask'
           : 'none';
-
-    const gl = this.gl;
-
-    // -----------------------------------------------------------------------
-    // PATH A: <= maxTextureSize (16px .. 4K 4096×4096) — Single Seamless Pass
-    // -----------------------------------------------------------------------
-    if (targetRes <= this.maxTextureSize) {
-      const renderRes = targetRes <= 256 ? Math.min(this.maxTextureSize, 512) : targetRes;
-      const rect: [number, number, number, number] = [0, 0, 1, 1];
-      this.ensurePipelineTargets(renderRes, tile, false);
-      this.drawTerrainPass(params, style, seed, tile, rect, true);
-      this.drawSoilBasePass(params, style, seed, tile, rect);
-      this.clearContactAO();
-      this.drawStonesPass(params, style, seed, tile, rect);
-      this.drawDebrisPass(params, seed, tile, rect, false, 0);
-      this.drawCompositePass(params, style, seed, tile, rect, {
-        tileGrid: 1,
-        showSeams: false,
-        mapChannel: channel === 'packed' ? 'albedo' : channel,
-        internalChannelOverride: internalCh,
-      });
-
-      opts?.onProgress?.(45);
-
-      // For low-res 8-bit exports (16px..256px), downsample via GPU mipmap box-average (matching 2D preview)
-      let downFbo: FboTarget | null = null;
-      let readFbo = this.fboComposite!.fbo;
-      let readDirectExact = renderRes === targetRes;
-
-      if (renderRes > targetRes && !use16BitHeight) {
-        downFbo = this.ensureSingleFbo(null, targetRes, tile, false);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.fboComposite!.tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-        gl.generateMipmap(gl.TEXTURE_2D);
-
-        gl.bindFramebuffer(gl.FRAMEBUFFER, downFbo.fbo);
-        gl.viewport(0, 0, targetRes, targetRes);
-        gl.disable(gl.BLEND);
-        gl.useProgram(this.progPresent);
-        gl.bindVertexArray(this.emptyVao);
-        gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uTex'), 0);
-        gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uTileGrid'), 1.0);
-        gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uShowSeams'), 0);
-        gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uUseMipDownsample'), 1);
-        gl.uniform1i(gl.getUniformLocation(this.progPresent, 'uIsNormalMap'), channel === 'normal' ? 1 : 0);
-        gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uSrcRes'), renderRes);
-        gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uOutRes'), targetRes);
-        gl.uniform1f(gl.getUniformLocation(this.progPresent, 'uCanvasSize'), targetRes);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-        readFbo = downFbo.fbo;
-        readDirectExact = true;
-      }
-
-      let stripScratch = new Uint8Array(0);
-      let readScratch = new Uint8Array(0);
-
-      try {
-        const blob = await encodeStreamingRgbaToFormat({
-          width: targetRes,
-          height: targetRes,
-          format: effFormat,
-          quality: fmtOpts.quality,
-          hasAlpha,
-          isGrayscale,
-          rg16HeightSource: use16BitHeight,
-          produceTopDownRgbaStrip: (topRowY, rows) => {
-            const outLen = targetRes * rows * 4;
-            if (stripScratch.length < outLen) stripScratch = new Uint8Array(outLen);
-            const outSlice = stripScratch.subarray(0, outLen);
-
-            if (readDirectExact) {
-              // Direct bottom-up readback of exact strip
-              const glY = targetRes - topRowY - rows;
-              if (readScratch.length < outLen) readScratch = new Uint8Array(outLen);
-              const readSlice = readScratch.subarray(0, outLen);
-              gl.bindFramebuffer(gl.FRAMEBUFFER, readFbo);
-              gl.readPixels(0, glY, targetRes, rows, gl.RGBA, gl.UNSIGNED_BYTE, readSlice);
-              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-              const rowBytes = targetRes * 4;
-              for (let r = 0; r < rows; r++) {
-                const srcOff = (rows - 1 - r) * rowBytes;
-                outSlice.set(readSlice.subarray(srcOff, srcOff + rowBytes), r * rowBytes);
-              }
-            } else {
-              // Exact 16-bit box-average downscale from renderRes (512) to low-res (16..256)
-              const fullBytes = renderRes * renderRes * 4;
-              if (readScratch.length < fullBytes) {
-                readScratch = new Uint8Array(fullBytes);
-                gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboComposite!.fbo);
-                gl.readPixels(0, 0, renderRes, renderRes, gl.RGBA, gl.UNSIGNED_BYTE, readScratch);
-                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-              }
-              const step = renderRes / targetRes;
-              for (let r = 0; r < rows; r++) {
-                const ty = topRowY + r;
-                const sy0 = Math.floor((targetRes - 1 - ty) * step);
-                const sy1 = Math.min(renderRes, Math.max(sy0 + 1, Math.floor((targetRes - ty) * step)));
-                for (let x = 0; x < targetRes; x++) {
-                  const sx0 = Math.floor(x * step);
-                  const sx1 = Math.min(renderRes, Math.max(sx0 + 1, Math.floor((x + 1) * step)));
-                  let sum16 = 0;
-                  let cnt = 0;
-                  for (let sy = sy0; sy < sy1; sy++) {
-                    for (let sx = sx0; sx < sx1; sx++) {
-                      const sIdx = (sy * renderRes + sx) * 4;
-                      sum16 += readScratch[sIdx] * 256 + readScratch[sIdx + 1];
-                      cnt++;
-                    }
-                  }
-                  const avg16 = Math.max(0, Math.min(65535, Math.round(sum16 / Math.max(1, cnt))));
-                  const dIdx = (r * targetRes + x) * 4;
-                  outSlice[dIdx] = (avg16 >> 8) & 255;
-                  outSlice[dIdx + 1] = avg16 & 255;
-                  outSlice[dIdx + 2] = 0;
-                  outSlice[dIdx + 3] = 255;
-                }
-              }
-            }
-
-            transformRgbaBufferInPlace(outSlice, transformMode);
-            return outSlice;
-          },
-          onProgress: (frac) => opts?.onProgress?.(Math.round(45 + frac * 55)),
-          isCancelled: opts?.isCancelled,
-        });
-
-        this.hasValidTerrain = false;
-        opts?.onProgress?.(100);
-        return blob;
-      } finally {
-        if (downFbo) {
-          gl.deleteTexture(downFbo.tex);
-          gl.deleteFramebuffer(downFbo.fbo);
-        }
-      }
-    }
-
-    // -----------------------------------------------------------------------
-    // PATH B: True 8K (8192×8192) — Seamless Padded 4×4 Chunks -> 4×4096 Quads -> Streaming Strips
-    // Peak CPU RAM: ~2 MB instead of 268 MB! Zero chunk seams!
-    // -----------------------------------------------------------------------
-    const quadSize = targetRes / 2; // 4096 for 8K
-    const canHold4kQuads = this.maxTextureSize >= quadSize;
-
-    if (canHold4kQuads) {
-      const ok = await this.renderPadded8kAtlas(
-        params,
-        style,
-        seed,
-        tile,
-        {
-          tileGrid: 1,
-          showSeams: false,
-          mapChannel: channel === 'packed' ? 'albedo' : channel,
-          internalChannelOverride: internalCh,
-        },
-        (pct) => opts?.onProgress?.(Math.round(pct * 0.65)),
-        opts?.isCancelled
-      );
-      if (!ok || opts?.isCancelled?.()) return null;
-
-      let outScratch = new Uint8Array(0);
-      let leftScratch = new Uint8Array(0);
-      let rightScratch = new Uint8Array(0);
-
-      const blob = await encodeStreamingRgbaToFormat({
+    const view: RenderViewOptions = {
+      tileGrid: 1,
+      showSeams: false,
+      mapChannel: channel === 'packed' ? 'albedo' : channel,
+      internalChannelOverride: internalCh,
+      anim,
+    };
+    const encodeStrips = (
+      produceTopDownRgbaStrip: (topRowY: number, rows: number) => Uint8Array | null,
+      startPct: number
+    ) =>
+      encodeStreamingRgbaToFormat({
         width: targetRes,
         height: targetRes,
         format: effFormat,
@@ -4838,145 +4974,213 @@ export class WebGLDirtEngine {
         isGrayscale,
         rg16HeightSource: use16BitHeight,
         produceTopDownRgbaStrip: (topRowY, rows) => {
-          const outLen = targetRes * rows * 4;
-          if (outScratch.length < outLen) outScratch = new Uint8Array(outLen);
-          const outSlice = outScratch.subarray(0, outLen);
-
-          // Split strip if it crosses the horizontal midpoint (y = quadSize)
-          let rOffset = 0;
-          while (rOffset < rows) {
-            const curTopY = topRowY + rOffset;
-            const inTopHalf = curTopY < quadSize;
-            const maxRowsInHalf = inTopHalf ? quadSize - curTopY : targetRes - curTopY;
-            const takeRows = Math.min(rows - rOffset, maxRowsInHalf);
-
-            const qLeft = inTopHalf ? this.atlasQuads[2]! : this.atlasQuads[0]!;
-            const qRight = inTopHalf ? this.atlasQuads[3]! : this.atlasQuads[1]!;
-            const localTopY = inTopHalf ? curTopY : curTopY - quadSize;
-            const glY = quadSize - localTopY - takeRows;
-
-            const halfLen = quadSize * takeRows * 4;
-            if (leftScratch.length < halfLen) leftScratch = new Uint8Array(halfLen);
-            if (rightScratch.length < halfLen) rightScratch = new Uint8Array(halfLen);
-            const lBuf = leftScratch.subarray(0, halfLen);
-            const rBuf = rightScratch.subarray(0, halfLen);
-
-            gl.bindFramebuffer(gl.FRAMEBUFFER, qLeft.fbo);
-            gl.readPixels(0, glY, quadSize, takeRows, gl.RGBA, gl.UNSIGNED_BYTE, lBuf);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, qRight.fbo);
-            gl.readPixels(0, glY, quadSize, takeRows, gl.RGBA, gl.UNSIGNED_BYTE, rBuf);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-            const halfRowBytes = quadSize * 4;
-            const fullRowBytes = targetRes * 4;
-            for (let r = 0; r < takeRows; r++) {
-              const srcRow = (takeRows - 1 - r) * halfRowBytes;
-              const dstRow = (rOffset + r) * fullRowBytes;
-              outSlice.set(lBuf.subarray(srcRow, srcRow + halfRowBytes), dstRow);
-              outSlice.set(rBuf.subarray(srcRow, srcRow + halfRowBytes), dstRow + halfRowBytes);
-            }
-
-            rOffset += takeRows;
-          }
-
-          transformRgbaBufferInPlace(outSlice, transformMode);
-          return outSlice;
+          const strip = produceTopDownRgbaStrip(topRowY, rows);
+          if (strip) transformRgbaBufferInPlace(strip, transformMode);
+          return strip;
         },
-        onProgress: (frac) => opts?.onProgress?.(Math.round(65 + frac * 35)),
-        isCancelled: opts?.isCancelled,
+        onProgress: (frac) => onProgress?.(Math.round(startPct + frac * (100 - startPct))),
+        isCancelled,
       });
 
-      this.hasValidTerrain = false;
-      opts?.onProgress?.(100);
-      return blob;
-    }
+    // <= maxTextureSize: one seamless pass
+    if (targetRes <= this.maxTextureSize) {
+      const renderRes = this.resolveInternalWorkRes(targetRes);
+      this.ensureLayers({ style, params, seed, tile, workRes: renderRes, anim });
+      this.drawCompositePass(params, style, seed, tile, FULL_RECT, view);
+      onProgress?.(45);
 
-    // Fallback for constrained mobile GPUs (2048px maxTextureSize) exporting 4K/8K via padded tiles
-    const innerSize = 1024;
-    const padPx = 24;
-    const paddedSize = innerSize + padPx * 2;
-    const tilesPerAxis = Math.ceil(targetRes / innerSize);
-    const fullRgba = new Uint8Array(targetRes * targetRes * 4);
-
-    this.ensurePipelineTargets(paddedSize, tile, true);
-    this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, [0, 0, 1, 1]);
-
-    const padUv = padPx / targetRes;
-    const innerUv = innerSize / targetRes;
-    const spanUv = paddedSize / targetRes;
-    let done = 0;
-    const totalTiles = tilesPerAxis * tilesPerAxis;
-    const tilePx = new Uint8Array(innerSize * innerSize * 4);
-
-    for (let ty = 0; ty < tilesPerAxis; ty++) {
-      for (let tx = 0; tx < tilesPerAxis; tx++) {
-        if (opts?.isCancelled?.()) return null;
-        const bottomTileY = tilesPerAxis - 1 - ty;
-        const rect: [number, number, number, number] = [
-          tx * innerUv - padUv,
-          bottomTileY * innerUv - padUv,
-          spanUv,
-          spanUv,
-        ];
-        this.drawTerrainInto(this.fboTerrain!, params, style, seed, tile, rect);
-        this.drawSoilBasePass(params, style, seed, tile, rect);
-        this.clearContactAO();
-        this.drawStonesPass(params, style, seed, tile, rect);
-        this.drawDebrisPass(params, seed, tile, rect, false, 0);
-        this.drawCompositePass(params, style, seed, tile, rect, {
-          tileGrid: 1,
-          showSeams: false,
-          mapChannel: channel === 'packed' ? 'albedo' : channel,
-          internalChannelOverride: internalCh,
-        });
-
-        // Read ONLY the inner unpadded pixels!
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboComposite!.fbo);
-        gl.readPixels(padPx, padPx, innerSize, innerSize, gl.RGBA, gl.UNSIGNED_BYTE, tilePx);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-        const dstX0 = tx * innerSize;
-        const dstY0 = ty * innerSize;
-        const dstW = Math.min(innerSize, targetRes - dstX0);
-        const dstH = Math.min(innerSize, targetRes - dstY0);
-
-        for (let y = 0; y < dstH; y++) {
-          const sy = innerSize - 1 - y;
-          const sOff = sy * innerSize * 4;
-          const dOff = ((dstY0 + y) * targetRes + dstX0) * 4;
-          fullRgba.set(tilePx.subarray(sOff, sOff + dstW * 4), dOff);
-        }
-
-        done++;
-        opts?.onProgress?.(Math.round((done / totalTiles) * 75));
-        await new Promise((r) => setTimeout(r, 0));
+      if (renderRes > targetRes && use16BitHeight) {
+        return encodeStrips(this.createHeight16Downsampler(renderRes, targetRes), 45);
       }
+      let source = this.fboComposite!;
+      if (renderRes > targetRes) {
+        // Area-average low resolutions exactly like the 2D preview does
+        this.fboSnapshot = this.ensureSingleFbo(this.fboSnapshot, targetRes, false, false);
+        this.drawPresent({
+          tex: source.tex,
+          srcRes: renderRes,
+          outputRes: targetRes,
+          view: { tileGrid: 1, showSeams: false },
+          isNormalMap: channel === 'normal',
+          target: this.fboSnapshot.fbo,
+          targetSize: targetRes,
+        });
+        source = this.fboSnapshot;
+      }
+      const fbo = source.fbo;
+      const strips = new StripBuffers();
+      return encodeStrips(
+        (topRowY, rows) => this.readTopDownStrip(fbo, targetRes, topRowY, rows, strips),
+        45
+      );
     }
 
-    transformRgbaBufferInPlace(fullRgba, transformMode);
-    this.hasValidTerrain = false;
+    // 8K: seamless padded 4×4 chunks -> 4 quads -> streaming strips (~2 MB CPU RAM)
+    const quadSize = targetRes / 2;
+    if (this.maxTextureSize >= quadSize) {
+      const ok = await this.renderPadded8kAtlas({
+        params,
+        style,
+        seed,
+        tile,
+        view,
+        visible: false,
+        onProgress: (pct) => onProgress?.(Math.round(pct * 0.65)),
+        isCancelled,
+      });
+      if (!ok) return null;
 
-    const blob = await encodeStreamingRgbaToFormat({
-      width: targetRes,
-      height: targetRes,
-      format: effFormat,
-      quality: fmtOpts.quality,
-      hasAlpha,
-      isGrayscale,
-      rg16HeightSource: use16BitHeight,
-      produceTopDownRgbaStrip: (topRowY, rows) =>
-        fullRgba.subarray(topRowY * targetRes * 4, (topRowY + rows) * targetRes * 4),
-      onProgress: (frac) => opts?.onProgress?.(Math.round(75 + frac * 25)),
-      isCancelled: opts?.isCancelled,
-    });
-    opts?.onProgress?.(100);
-    return blob;
+      const left = new StripBuffers();
+      const right = new StripBuffers();
+      let combined = new Uint8Array(0);
+      const halfRow = quadSize * 4;
+      // Strip heights divide the quad size, so a strip never straddles the two quad rows
+      return encodeStrips((topRowY, rows) => {
+        const inTopHalf = topRowY < quadSize;
+        const localTop = inTopHalf ? topRowY : topRowY - quadSize;
+        const quadL = this.atlasQuads[inTopHalf ? 2 : 0];
+        const quadR = this.atlasQuads[inTopHalf ? 3 : 1];
+        if (!quadL || !quadR) return null;
+        const l = this.readTopDownStrip(quadL.fbo, quadSize, localTop, rows, left);
+        const r = this.readTopDownStrip(quadR.fbo, quadSize, localTop, rows, right);
+        const length = targetRes * rows * 4;
+        if (combined.length !== length) combined = new Uint8Array(length);
+        for (let y = 0; y < rows; y++) {
+          combined.set(l.subarray(y * halfRow, (y + 1) * halfRow), y * halfRow * 2);
+          combined.set(r.subarray(y * halfRow, (y + 1) * halfRow), y * halfRow * 2 + halfRow);
+        }
+        return combined;
+      }, 65);
+    }
+
+    // 8K on GPUs without 4096px targets: render one 1024px tile row at a time, on demand
+    return encodeStrips(this.createTileRowRenderer(targetRes, params, style, seed, tile, view), 0);
   }
 
-  public dispose(): void {
+  /** Read rows [topRowY, topRowY + rows) of a square FBO as top-down RGBA. */
+  private readTopDownStrip(
+    fbo: WebGLFramebuffer,
+    size: number,
+    topRowY: number,
+    rows: number,
+    buffers: StripBuffers
+  ): Uint8Array {
+    const gl = this.gl;
+    const length = size * rows * 4;
+    const { raw, flipped } = buffers.ensure(length);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.readPixels(0, size - topRowY - rows, size, rows, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const rowBytes = size * 4;
+    for (let y = 0; y < rows; y++) {
+      const src = (rows - 1 - y) * rowBytes;
+      flipped.set(raw.subarray(src, src + rowBytes), y * rowBytes);
+    }
+    return flipped;
+  }
+
+  /** Exact 16-bit box average: packed high/low bytes must be combined before filtering. */
+  private createHeight16Downsampler(
+    renderRes: number,
+    targetRes: number
+  ): (topRowY: number, rows: number) => Uint8Array {
+    const gl = this.gl;
+    const full = new Uint8Array(renderRes * renderRes * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboComposite!.fbo);
+    gl.readPixels(0, 0, renderRes, renderRes, gl.RGBA, gl.UNSIGNED_BYTE, full);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const step = renderRes / targetRes;
+    return (topRowY, rows) => {
+      const out = new Uint8Array(targetRes * rows * 4);
+      for (let r = 0; r < rows; r++) {
+        const glRow = targetRes - 1 - (topRowY + r);
+        const sy0 = Math.floor(glRow * step);
+        const sy1 = Math.min(renderRes, Math.max(sy0 + 1, Math.floor((glRow + 1) * step)));
+        for (let x = 0; x < targetRes; x++) {
+          const sx0 = Math.floor(x * step);
+          const sx1 = Math.min(renderRes, Math.max(sx0 + 1, Math.floor((x + 1) * step)));
+          let sum = 0;
+          for (let sy = sy0; sy < sy1; sy++) {
+            for (let sx = sx0; sx < sx1; sx++) {
+              const s = (sy * renderRes + sx) * 4;
+              sum += full[s] * 256 + full[s + 1];
+            }
+          }
+          const avg = Math.min(65535, Math.round(sum / ((sy1 - sy0) * (sx1 - sx0))));
+          const d = (r * targetRes + x) * 4;
+          out[d] = avg >> 8;
+          out[d + 1] = avg & 255;
+          out[d + 3] = 255;
+        }
+      }
+      return out;
+    };
+  }
+
+  private createTileRowRenderer(
+    targetRes: number,
+    params: DirtParams,
+    style: TextureStyle,
+    seed: number,
+    tile: boolean,
+    view: RenderViewOptions
+  ): (topRowY: number, rows: number) => Uint8Array {
+    const gl = this.gl;
+    const innerSize = 1024;
+    const padPx = computeChunkHaloPx(style, params, targetRes, 24);
+    const paddedSize = innerSize + padPx * 2;
+    const tilesPerAxis = targetRes / innerSize;
+    const rowBytes = targetRes * 4;
+    const rowPixels = new Uint8Array(rowBytes * innerSize);
+    const tilePixels = new Uint8Array(innerSize * innerSize * 4);
+    let loadedRow = -1;
+
+    const renderRow = (tileRow: number) => {
+      this.ensurePipelineTargets(paddedSize, tile, true);
+      this.drawTerrainInto(this.fboTerrainFull!, params, style, seed, tile, FULL_RECT);
+      for (let tx = 0; tx < tilesPerAxis; tx++) {
+        const rect: [number, number, number, number] = [
+          (tx * innerSize - padPx) / targetRes,
+          ((tilesPerAxis - 1 - tileRow) * innerSize - padPx) / targetRes,
+          paddedSize / targetRes,
+          paddedSize / targetRes,
+        ];
+        this.drawChunkLayers(params, style, seed, tile, rect, view.anim);
+        this.drawCompositePass(params, style, seed, tile, rect, view);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboComposite!.fbo);
+        gl.readPixels(padPx, padPx, innerSize, innerSize, gl.RGBA, gl.UNSIGNED_BYTE, tilePixels);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        for (let y = 0; y < innerSize; y++) {
+          const src = (innerSize - 1 - y) * innerSize * 4;
+          rowPixels.set(
+            tilePixels.subarray(src, src + innerSize * 4),
+            y * rowBytes + tx * innerSize * 4
+          );
+        }
+      }
+    };
+
+    // Strip heights divide the 1024px tile size, so a strip never straddles two tile rows
+    return (topRowY, rows) => {
+      const tileRow = Math.floor(topRowY / innerSize);
+      if (tileRow !== loadedRow) {
+        renderRow(tileRow);
+        loadedRow = tileRow;
+      }
+      const start = (topRowY - tileRow * innerSize) * rowBytes;
+      return rowPixels.subarray(start, start + rows * rowBytes);
+    };
+  }
+
+  /**
+   * @param releaseContext Pass true when the canvas itself is being discarded. Browsers cap live
+   * WebGL contexts (~16) and otherwise keep the old one, with its VRAM, until garbage collection.
+   */
+  public dispose(releaseContext = false): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.activeRenderToken++;
+    this.cancelActiveRender?.();
     const gl = this.gl;
 
     const freeSingle = (t: FboTarget | null) => {
@@ -4999,8 +5203,9 @@ export class WebGLDirtEngine {
     freeDual(this.fboStones);
     freeDual(this.fboDebris);
     freeSingle(this.fboComposite);
+    freeSingle(this.fboSnapshot);
     this.releaseAtlasTargets();
-    if (this.bakedTex) gl.deleteTexture(this.bakedTex);
+    this.clearBakedAnimation();
 
     gl.deleteProgram(this.progTerrain);
     gl.deleteProgram(this.progWeatherNoise);
@@ -5012,6 +5217,10 @@ export class WebGLDirtEngine {
     gl.deleteProgram(this.progPresent);
     gl.deleteProgram(this.progAtlasPresent);
     gl.deleteVertexArray(this.emptyVao);
+    this.uniformCache.clear();
+    if (releaseContext) {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
   }
 }
 
@@ -5026,15 +5235,16 @@ export function synthesizeDefaultDirtPbrSnapshot(
   tile = true,
   snapshotSize = 512
 ): PbrSnapshotSet | null {
+  let engine: WebGLDirtEngine | null = null;
   try {
     const offCanvas = document.createElement('canvas');
     offCanvas.width = snapshotSize;
     offCanvas.height = snapshotSize;
-    const engine = new WebGLDirtEngine(offCanvas);
-    const snap = engine.renderImmediateSnapshot(params, style, seed, tile, snapshotSize);
-    engine.dispose();
-    return snap;
+    engine = new WebGLDirtEngine(offCanvas);
+    return engine.renderSnapshot(params, style, seed, tile, snapshotSize as TextureResolution);
   } catch {
     return null;
+  } finally {
+    engine?.dispose(true);
   }
 }

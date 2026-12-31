@@ -21,6 +21,8 @@ interface ZoomableCanvasViewportProps {
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 32;
+/** Below this viewport width the zoom HUD would cover the end of the centered map/preview bar */
+const MIN_WIDTH_FOR_TOP_HUD = 860;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -52,8 +54,14 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
 
+  // Written immediately rather than on render: several wheel/pointer events can arrive per frame and
+  // each one has to build on the previous one
   const cameraRef = useRef({ zoom: 1, panX: 0, panY: 0 });
-  cameraRef.current = { zoom, panX: pan.x, panY: pan.y };
+  const moveCamera = useCallback((nextZoom: number, panX: number, panY: number) => {
+    cameraRef.current = { zoom: nextZoom, panX, panY };
+    setZoom(nextZoom);
+    setPan({ x: panX, y: panY });
+  }, []);
 
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartRef = useRef<{
@@ -124,21 +132,20 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
     const nextPanX = px - (px - panX) * ratio;
     const nextPanY = py - (py - panY) * ratio;
 
-    setZoom(nextZoom);
-    setPan(nextZoom <= 1.01 && nextZoom >= 0.99 ? { x: 0, y: 0 } : { x: nextPanX, y: nextPanY });
-  }, []);
+    const snapToFit = nextZoom <= 1.01 && nextZoom >= 0.99;
+    moveCamera(nextZoom, snapToFit ? 0 : nextPanX, snapToFit ? 0 : nextPanY);
+  }, [moveCamera]);
 
   const resetFit = useCallback(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }, []);
+    moveCamera(1, 0, 0);
+  }, [moveCamera]);
 
   const zoomPixel1to1 = useCallback(() => {
     if (fitSide <= 0) return;
-    const target = clamp(textureResolution / fitSide, MIN_ZOOM, MAX_ZOOM);
-    setZoom(target);
-    setPan({ x: 0, y: 0 });
-  }, [fitSide, textureResolution]);
+    // One texel per physical screen pixel, so Windows display scaling is taken into account
+    const cssPerTexel = 1 / (window.devicePixelRatio || 1);
+    moveCamera(clamp((textureResolution * cssPerTexel) / fitSide, MIN_ZOOM, MAX_ZOOM), 0, 0);
+  }, [fitSide, textureResolution, moveCamera]);
 
   const stepZoom = useCallback(
     (factor: number) => {
@@ -231,14 +238,14 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
       const nextPanX = px - (px - start.panX) * ratio + (curMidX - start.midX);
       const nextPanY = py - (py - start.panY) * ratio + (curMidY - start.midY);
 
-      setZoom(nextZoom);
-      setPan({ x: nextPanX, y: nextPanY });
+      moveCamera(nextZoom, nextPanX, nextPanY);
     } else if (pointersRef.current.size === 1 && dragStartRef.current) {
       const start = dragStartRef.current;
-      setPan({
-        x: start.panX + (e.clientX - start.x),
-        y: start.panY + (e.clientY - start.y),
-      });
+      moveCamera(
+        cameraRef.current.zoom,
+        start.panX + (e.clientX - start.x),
+        start.panY + (e.clientY - start.y)
+      );
     }
   };
 
@@ -288,12 +295,12 @@ export const ZoomableCanvasViewport: React.FC<ZoomableCanvasViewportProps> = ({
       {topLeftSlot}
       {topCenterSlot}
 
-      {/* Minimal Floating Image Zoom HUD (bottom-right on phone to keep top HUD single-row, top-right on tablet/desktop) */}
+      {/* Minimal Floating Image Zoom HUD (moves to the bottom-right when the map bar needs the top row) */}
       {!hideZoomHud && (
         <div
           className={[
-            'absolute right-2 z-20 flex items-center md:top-2.5 md:right-2.5 md:bottom-auto',
-            hasBottomHud ? 'top-10' : 'bottom-2',
+            'absolute right-2 z-20 flex items-center md:right-2.5',
+            vpSize.width >= MIN_WIDTH_FOR_TOP_HUD ? 'top-2.5' : hasBottomHud ? 'top-10' : 'bottom-2',
           ].join(' ')}
         >
           <div

@@ -63,6 +63,7 @@ import {
   type PbrSnapshotSet,
   type RenderHandle,
   type RenderProgress,
+  type RenderViewOptions,
   type ViewportCameraState,
 } from '../engine/webglGrassEngine';
 import { BUILT_IN_GRASS_PRESETS } from '../presets/grassBuiltInPresets';
@@ -71,28 +72,27 @@ import {
   exportPresetsToJson,
   loadUserPresets,
   parseImportedPresetsJson,
+  PRESET_STORAGE_FULL_MESSAGE,
   saveAllUserPresetsForTab,
   sortUserPresets,
   type UserPreset,
 } from '../presets/presetStore';
 import {
-  computeFlipbookGrid,
-  FlipbookSheetAssembler,
-  formatExportFolderName,
-  formatFlipbookPath,
   formatFrameIndex,
-  formatSequenceFramePath,
+  phaseToFrameIndex,
   type AnimationExportOptions,
 } from '../utils/animationExport';
+import { downloadBlob } from '../utils/downloadBlob';
+import { DEFAULT_EXPORT_FORMAT_OPTIONS, type ExportFormatOptions } from '../utils/exportFormats';
 import {
-  CHANNEL_PACK_BY_ID,
-  DEFAULT_EXPORT_FORMAT_OPTIONS,
-  getExportExtension,
-  type ExportFormatOptions,
-} from '../utils/exportFormats';
+  exportFlipbookSheet,
+  exportZipPack,
+  getExportKeyExtension,
+  getExportKeyTag,
+  type ExportFrameRenderer,
+} from '../utils/exportPipeline';
 import { randomizeGrassParams } from '../utils/randomizer';
-import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
-import { APP_VERSION } from '../version';
+import { shouldIgnoreShortcut } from '../utils/shortcuts';
 
 const Material3DPreview = lazy(() =>
   import('../components/Material3DPreview').then((m) => ({ default: m.Material3DPreview }))
@@ -162,6 +162,12 @@ function buildInitGrassParams(): GrassParams {
     frostSnow: 0,
     animCloudDrift: 0,
   };
+}
+
+const MAX_SEED = 9999999;
+
+function clampSeed(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.min(MAX_SEED, Math.round(value)) : INIT_GRASS_SEED;
 }
 
 type CompareMode = 'off' | 'pbr' | 'snapshot';
@@ -304,7 +310,7 @@ function loadSavedGrass(): SavedGrassWorkspace | null {
       style,
       resolution: validRes,
       tile: Boolean(parsed.tile),
-      seed: parsed.seed > 0 ? parsed.seed : 719341,
+      seed: clampSeed(parsed.seed),
     };
   } catch {
     return null;
@@ -389,7 +395,7 @@ function disposePbrSnapshotList(list: PbrSnapshotSet[] | null | undefined): void
 }
 
 export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderToolbar }) => {
-  const { publishMaterialSnapshot } = useMaterialLibrary();
+  const { publishMaterialSnapshot, invalidateMaterial } = useMaterialLibrary();
   const initialSaved = useRef<SavedGrassWorkspace | null>(loadSavedGrass());
 
   const [params, setParams] = useState<GrassParams>(
@@ -492,7 +498,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   );
   const contextLossTimesRef = useRef<number[]>([]);
   const contextRestoreTimerRef = useRef<number | null>(null);
-  const prevTiledChannelSigRef = useRef<string>('');
+  const prevChannelSelectionRef = useRef<string>('albedo|none');
   const undoStackRef = useRef<WorkspaceHistoryEntry[]>([]);
   const redoStackRef = useRef<WorkspaceHistoryEntry[]>([]);
   const lastHistoryTagRef = useRef<{ tag: string; ts: number }>({ tag: '', ts: 0 });
@@ -641,33 +647,49 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     setIsCrispPixels((prev) => (prev === nextCrisp ? prev : nextCrisp));
   }, [resolution, tileGrid]);
 
+  const saveWorkspace = useCallback(() => {
+    try {
+      const cur = latestRef.current;
+      const payload: SavedGrassWorkspace = {
+        params: cur.params,
+        activePresetId: cur.activePresetId,
+        lockedParams: Array.from(cur.lockedParams),
+        enabledMaps: cur.enabledMaps,
+        style: cur.textureStyle,
+        resolution: cur.resolution,
+        tile: cur.tile,
+        seed: cur.seed,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore quota errors
+    }
+  }, []);
+
   // Debounced workspace persistence (avoids synchronous JSON.stringify/disk thrashing during 120Hz slider drags)
   useEffect(() => {
-    const saveNow = () => {
-      try {
-        const cur = latestRef.current;
-        const payload: SavedGrassWorkspace = {
-          params: cur.params,
-          activePresetId: cur.activePresetId,
-          lockedParams: Array.from(cur.lockedParams),
-          enabledMaps: cur.enabledMaps,
-          style: cur.textureStyle,
-          resolution: cur.resolution,
-          tile: cur.tile,
-          seed: cur.seed,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      } catch {
-        // Ignore quota errors
-      }
-    };
-    const timerId = window.setTimeout(saveNow, 280);
-    window.addEventListener('pagehide', saveNow);
+    const timerId = window.setTimeout(saveWorkspace, 280);
+    return () => window.clearTimeout(timerId);
+  }, [
+    params,
+    activePresetId,
+    lockedParams,
+    enabledMaps,
+    textureStyle,
+    resolution,
+    tile,
+    seed,
+    saveWorkspace,
+  ]);
+
+  // Flush edits made inside the debounce window when the page closes or the material tab changes
+  useEffect(() => {
+    window.addEventListener('pagehide', saveWorkspace);
     return () => {
-      window.clearTimeout(timerId);
-      window.removeEventListener('pagehide', saveNow);
+      window.removeEventListener('pagehide', saveWorkspace);
+      saveWorkspace();
     };
-  }, [params, activePresetId, lockedParams, enabledMaps, textureStyle, resolution, tile, seed]);
+  }, [saveWorkspace]);
 
   // Release offscreen 3D PBR canvases & active listeners cleanly on unmount
   useEffect(() => {
@@ -713,13 +735,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     pendingScopeRef.current = null;
   }, []);
 
-  const refresh3DSnapshots = useCallback((immediate = false, forceForLibrary = false) => {
+  const refresh3DSnapshots = useCallback((immediate = false) => {
     const captureNow = () => {
       const engine = engineRef.current;
       const st = latestRef.current;
       if (
         !engine ||
-        (!st.view3D && !st.viewBlend && !forceForLibrary) ||
+        (!st.view3D && !st.viewBlend) ||
         st.animBaking ||
         engine.getCurrentWorkResolution() === 0
       ) {
@@ -740,17 +762,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         },
         snapSize
       );
-      if (snaps) {
-        replacePbrSnapshots(snaps);
-        publishMaterialSnapshot({
-          id: 'grass',
-          maps: snaps,
-          style: st.textureStyle,
-          resolution: st.resolution,
-          tile: st.tile,
-          seed: st.seed,
-        });
-      }
+      if (snaps) replacePbrSnapshots(snaps);
     };
 
     if (snapshot3DTimerRef.current !== null) {
@@ -765,7 +777,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         captureNow();
       }, 65);
     }
-  }, [publishMaterialSnapshot, replacePbrSnapshots]);
+  }, [replacePbrSnapshots]);
 
   const executeRender = useCallback(
     (opts: {
@@ -778,26 +790,39 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       tile: boolean;
       anim?: AnimationRenderState;
       showProgressUi?: boolean;
+      /** Slider-drag preview: finish this image before showing it or starting the next one */
+      interactive?: boolean;
       onDone?: () => void;
     }) => {
       const engine = engineRef.current;
-      if (!engine) return;
+      // An export owns the GPU layers and the canvas. Edits made meanwhile render when it ends.
+      if (!engine || latestRef.current.isExporting) return;
 
-      renderHandleRef.current?.cancel();
       if (hideProgressTimerRef.current !== null) {
         window.clearTimeout(hideProgressTimerRef.current);
         hideProgressTimerRef.current = null;
       }
 
       let showedProgress = false;
-      const curView = latestRef.current;
-      const view = {
-        tileGrid: curView.tileGrid,
-        showSeams: curView.showSeams,
-        mapChannel: curView.mapChannel,
-        splitChannel: curView.compareMode === 'pbr' ? curView.compareChannel : null,
-        splitPos: curView.splitPos,
-        anim: opts.anim ?? { active: curView.animActive, phase: animPhaseRef.current },
+      // Live getters: switching map, tile grid or split while a 2K-8K render is still running must
+      // not be undone by that render compositing with the view it was started with.
+      const view: RenderViewOptions = {
+        get tileGrid() {
+          return latestRef.current.tileGrid;
+        },
+        get showSeams() {
+          return latestRef.current.showSeams;
+        },
+        get mapChannel() {
+          return latestRef.current.mapChannel;
+        },
+        get splitChannel() {
+          return latestRef.current.compareMode === 'pbr' ? latestRef.current.compareChannel : null;
+        },
+        get splitPos() {
+          return latestRef.current.splitPos;
+        },
+        anim: opts.anim ?? { active: latestRef.current.animActive, phase: animPhaseRef.current },
       };
 
       renderHandleRef.current = engine.renderDirty({
@@ -809,6 +834,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         seed: opts.seed,
         tile: opts.tile,
         view,
+        interactive: opts.interactive,
         onProgress: (prog) => {
           if (opts.showProgressUi !== false && prog.pct < 100) {
             showedProgress = true;
@@ -830,8 +856,6 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           }
           if (latestRef.current.view3D || latestRef.current.viewBlend) {
             refresh3DSnapshots(false);
-          } else if (opts.scope === 'all') {
-            refresh3DSnapshots(false, true);
           }
           opts.onDone?.();
         },
@@ -878,9 +902,12 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const engine = engineRef.current;
       if (!engine) return;
       const scope = SLIDER_BY_KEY[key].scope;
-      const isWindDampingWeather =
-        (key === 'wetness' || key === 'rainPuddles' || key === 'frostSnow') &&
-        (nextParams.windStrength > 0 || latestRef.current.animActive);
+      // Compositor params that also shape the grass layer: wet/frozen blades move less in wind, and
+      // wet oil paint changes the stroke edges
+      const alsoBendsGrass =
+        ((key === 'wetness' || key === 'rainPuddles' || key === 'frostSnow') &&
+          (nextParams.windStrength > 0 || latestRef.current.animActive)) ||
+        (key === 'oilWetness' && curStyle === 'painterly');
 
       const isTiled8k = engine.isTiled8kResolution(curRes);
 
@@ -904,7 +931,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
         // Two-stage live weather scrubbing: keep dragging 60-120 FPS via instant composite,
         // then smoothly settle grass/plant wind-mobility damping 140ms after drag pauses!
-        if (isWindDampingWeather) {
+        if (alsoBendsGrass) {
           if (weatherGrassTimerRef.current !== null) {
             window.clearTimeout(weatherGrassTimerRef.current);
           }
@@ -934,8 +961,20 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       // Grass / Lighting / Terrain (and 8K interactive scrub) updates: coalesce rapid drag ticks into 1 RAF pass.
       pendingScopeRef.current = mergeScopes(pendingScopeRef.current, scope);
 
+      // The refinement pass waits until dragging pauses
+      if (fullResTimerRef.current !== null) {
+        window.clearTimeout(fullResTimerRef.current);
+        fullResTimerRef.current = null;
+      }
+
       if (scrubRafRef.current === null) {
-        scrubRafRef.current = requestAnimationFrame(() => {
+        const renderLatest = () => {
+          // Let the running preview finish. Restarting it on every tick meant the upper grass layers
+          // were never drawn while dragging, so the preview showed half-built grass.
+          if (engine.hasInteractiveJob()) {
+            scrubRafRef.current = requestAnimationFrame(renderLatest);
+            return;
+          }
           scrubRafRef.current = null;
           const mergedScope = pendingScopeRef.current ?? 'grass';
           pendingScopeRef.current = null;
@@ -962,28 +1001,27 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             seed: st.seed,
             tile: st.tile,
             showProgressUi: false,
+            interactive: true,
+            onDone: () => {
+              if (interactiveRes >= targetPreviewRes || scrubRafRef.current !== null) return;
+              const refineDelay = stIsTiled8k ? 220 : st.textureStyle === 'raw' ? 185 : 145;
+              fullResTimerRef.current = window.setTimeout(() => {
+                fullResTimerRef.current = null;
+                const latest = latestRef.current;
+                executeRender({
+                  scope: 'all',
+                  style: latest.textureStyle,
+                  params: latest.params,
+                  resolution: latest.resolution,
+                  seed: latest.seed,
+                  tile: latest.tile,
+                  showProgressUi: true,
+                });
+              }, refineDelay);
+            },
           });
-
-          if (interactiveRes < targetPreviewRes) {
-            if (fullResTimerRef.current !== null) {
-              window.clearTimeout(fullResTimerRef.current);
-            }
-            const refineDelay = stIsTiled8k ? 220 : st.textureStyle === 'raw' ? 185 : 145;
-            fullResTimerRef.current = window.setTimeout(() => {
-              fullResTimerRef.current = null;
-              const latest = latestRef.current;
-              executeRender({
-                scope: 'all',
-                style: latest.textureStyle,
-                params: latest.params,
-                resolution: latest.resolution,
-                seed: latest.seed,
-                tile: latest.tile,
-                showProgressUi: true,
-              });
-            }, refineDelay);
-          }
-        });
+        };
+        scrubRafRef.current = requestAnimationFrame(renderLatest);
       }
     },
     [executeRender]
@@ -1084,82 +1122,56 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       animBakeCancelledRef.current = true;
       animBakeIdRef.current++;
+      exportCancelledRef.current = true;
       clearScheduledWork();
       renderHandleRef.current?.cancel();
-      engineRef.current?.dispose();
+
+      // Hand the current look to the Blend studio of the other material tab. When the layers are not
+      // complete, drop the old entry so it is re-synthesized from the saved workspace instead.
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      const view = {
+        tileGrid: 1 as const,
+        showSeams: false,
+        mapChannel: st.mapChannel,
+        anim: { active: st.animActive, phase: animPhaseRef.current },
+      };
+      const maps = engine?.isRenderCurrent(
+        st.textureStyle,
+        st.params,
+        st.resolution,
+        st.seed,
+        st.tile,
+        view
+      )
+        ? engine.capturePbrMapsFor3D(
+            st.textureStyle,
+            st.params,
+            st.resolution,
+            st.seed,
+            st.tile,
+            view,
+            512
+          )
+        : null;
+      if (maps) {
+        publishMaterialSnapshot({
+          id: 'grass',
+          maps,
+          style: st.textureStyle,
+          resolution: st.resolution,
+          tile: st.tile,
+          seed: st.seed,
+        });
+        disposePbrSnapshotSet(maps);
+      } else {
+        invalidateMaterial('grass');
+      }
+      engine?.dispose(true);
       engineRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasKey]);
-
-  // Instant <0.5ms GPU update when cycling grid or seams (works natively on baked animation frames too!)
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const st = latestRef.current;
-    if (st.animBakedReady && !st.animBakeStale && st.animActive && engine.hasBakedAnimation()) {
-      const bakedCount = engine.getBakedFrameCount();
-      const idx =
-        Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
-      engine.presentBakedFrame(idx, { tileGrid, showSeams }, st.resolution);
-      return;
-    }
-    if (engine.getCurrentWorkResolution() === 0) return;
-    engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
-      tileGrid,
-      showSeams,
-      mapChannel: st.mapChannel,
-      splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
-      splitPos: st.splitPos,
-      anim: { active: st.animActive, phase: animPhaseRef.current },
-    });
-  }, [tileGrid, showSeams]);
-
-  // Instant <0.5ms GPU composite update when switching PBR map channel or live split compare
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || engine.getCurrentWorkResolution() === 0) return;
-    const st = latestRef.current;
-    if (st.animBaking) return;
-    if (st.animBakedReady && !st.animBakeStale && st.animActive) {
-      // Baked frames contain the previously selected map/split; pause and show live channel until re-baked
-      setAnimPlaying(false);
-      latestRef.current.animPlaying = false;
-      setAnimBakeStale(true);
-      latestRef.current.animBakeStale = true;
-    }
-
-    const wantSplit = compareMode === 'pbr' ? compareChannel : null;
-    const channelSig = `${st.resolution}|${mapChannel}|${wantSplit ?? 'none'}`;
-    const channelSelectionChanged = prevTiledChannelSigRef.current !== channelSig;
-    prevTiledChannelSigRef.current = channelSig;
-
-    if (
-      engine.isTiled8kResolution(st.resolution) &&
-      channelSelectionChanged &&
-      !engine.hasTiledAtlasFor(st.resolution, mapChannel, wantSplit)
-    ) {
-      executeRender({
-        scope: 'all',
-        style: st.textureStyle,
-        params: st.params,
-        resolution: st.resolution,
-        seed: st.seed,
-        tile: st.tile,
-        showProgressUi: true,
-      });
-      return;
-    }
-
-    engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
-      tileGrid: st.tileGrid,
-      showSeams: st.showSeams,
-      mapChannel,
-      splitChannel: wantSplit,
-      splitPos,
-      anim: { active: st.animActive, phase: animPhaseRef.current },
-    });
-  }, [mapChannel, compareMode, compareChannel, splitPos, executeRender]);
 
   // Cancel any in-progress bake and optionally clear cached VRAM / 3D PBR frames
   const invalidateBakedAnimation = useCallback((clearCache: boolean) => {
@@ -1186,6 +1198,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       latestRef.current.animBaked3DStale = false;
     } else {
       if (latestRef.current.animBakedReady) {
+        // A stale loop is never played again, so return its (up to 2 GB of) VRAM right away
+        engineRef.current?.clearBakedAnimation();
         setAnimBakeStale(true);
         latestRef.current.animBakeStale = true;
       }
@@ -1195,6 +1209,95 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       }
     }
   }, [replacePbrAnimFrames]);
+
+  // Instant <0.5ms GPU update when cycling grid or seams (works natively on baked animation frames too!)
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const st = latestRef.current;
+    if (st.isExporting) return;
+    if (st.animBakedReady && !st.animBakeStale && st.animActive && engine.hasBakedAnimation()) {
+      const bakedCount = engine.getBakedFrameCount();
+      const idx = phaseToFrameIndex(animPhaseRef.current, bakedCount);
+      engine.presentBakedFrame(idx, { tileGrid, showSeams }, st.resolution);
+      return;
+    }
+    if (engine.getCurrentWorkResolution() === 0) return;
+    engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, {
+      tileGrid,
+      showSeams,
+      mapChannel: st.mapChannel,
+      splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
+      splitPos: st.splitPos,
+      anim: { active: st.animActive, phase: animPhaseRef.current },
+    });
+  }, [tileGrid, showSeams, isExporting]);
+
+  // Instant <0.5ms GPU composite update when switching PBR map channel or live split compare
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.getCurrentWorkResolution() === 0) return;
+    const st = latestRef.current;
+    if (st.animBaking || st.isExporting) return;
+    const wantSplit = compareMode === 'pbr' ? compareChannel : null;
+    const view: RenderViewOptions = {
+      tileGrid: st.tileGrid,
+      showSeams: st.showSeams,
+      mapChannel,
+      splitChannel: wantSplit,
+      splitPos,
+      anim: { active: st.animActive, phase: animPhaseRef.current },
+    };
+
+    const channelSelection = `${mapChannel}|${wantSplit ?? 'none'}`;
+    const channelSelectionChanged = prevChannelSelectionRef.current !== channelSelection;
+    prevChannelSelectionRef.current = channelSelection;
+
+    if (st.animBakedReady && !st.animBakeStale && st.animActive) {
+      // Moving the A/B snapshot wipe only shifts an overlay: the baked loop keeps playing
+      if (!channelSelectionChanged && !wantSplit) return;
+      // Baked frames contain the previously selected map/split; pause and show the live channel until
+      // re-baked. The cached layers still hold the last baked frame, so redraw the paused pose first.
+      invalidateBakedAnimation(false);
+      executeRender({
+        scope: 'all',
+        style: st.textureStyle,
+        params: st.params,
+        resolution: st.resolution,
+        seed: st.seed,
+        tile: st.tile,
+        showProgressUi: true,
+      });
+      return;
+    }
+
+    if (
+      engine.isTiled8kResolution(st.resolution) &&
+      channelSelectionChanged &&
+      !engine.hasTiledAtlasFor(st.resolution, mapChannel, wantSplit)
+    ) {
+      executeRender({
+        scope: 'all',
+        style: st.textureStyle,
+        params: st.params,
+        resolution: st.resolution,
+        seed: st.seed,
+        tile: st.tile,
+        showProgressUi: true,
+      });
+      return;
+    }
+
+    engine.compositeToCanvas(st.textureStyle, st.params, st.resolution, st.seed, st.tile, view);
+  }, [
+    mapChannel,
+    compareMode,
+    compareChannel,
+    splitPos,
+    isExporting,
+    executeRender,
+    invalidateBakedAnimation,
+  ]);
 
   // Off-screen GPU frame baker: renders all N loop frames to 2D VRAM textures OR 5-map 3D PBR frames
   const startBakeLoop = useCallback(
@@ -1262,7 +1365,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           const bakedCount = frames.length;
           const bakedRes = frames[0].albedo.width;
           const startIdx =
-            Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
+            phaseToFrameIndex(animPhaseRef.current, bakedCount);
 
           replacePbrAnimFrames(frames);
           setAnimBaked3DReady(true);
@@ -1328,7 +1431,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         const bakedCount = engine.getBakedFrameCount();
         const bakedRes = engine.getBakedResolution();
         const startIdx =
-          Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
+          phaseToFrameIndex(animPhaseRef.current, bakedCount);
 
         setAnimBakedReady(true);
         setAnimBakeStale(false);
@@ -1400,7 +1503,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     let lastPresentedIdx = -1;
 
     const initIdx =
-      Math.floor((((animPhaseRef.current % 1) + 1) % 1) * bakedCount) % bakedCount;
+      phaseToFrameIndex(animPhaseRef.current, bakedCount);
     if (!is3DLoop && engine) {
       engine.presentBakedFrame(
         initIdx,
@@ -1423,7 +1526,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const loopSec = bakedCount / effectiveFps;
 
       animPhaseRef.current = (animPhaseRef.current + dt / loopSec) % 1;
-      const idx = Math.floor(animPhaseRef.current * bakedCount) % bakedCount;
+      const idx = phaseToFrameIndex(animPhaseRef.current, bakedCount);
 
       if (idx !== lastPresentedIdx) {
         lastPresentedIdx = idx;
@@ -1567,7 +1670,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const engine = engineRef.current;
       if (st.animBakedReady && !st.animBakeStale && engine?.hasBakedAnimation()) {
         const bakedCount = engine.getBakedFrameCount();
-        const idx = Math.floor(wrapped * bakedCount) % bakedCount;
+        const idx = phaseToFrameIndex(wrapped, bakedCount);
         engine.presentBakedFrame(
           idx,
           { tileGrid: st.tileGrid, showSeams: st.showSeams },
@@ -1603,7 +1706,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           : Math.max(1, st.animFrameCount);
       const curIdx =
         st.animActive || useBaked2D || useBaked3D
-          ? Math.floor((((animPhaseRef.current % 1) + 1) % 1) * count)
+          ? phaseToFrameIndex(animPhaseRef.current, count)
           : delta > 0
             ? -1
             : 0;
@@ -2031,6 +2134,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     latestRef.current.tileGrid = 1;
     latestRef.current.mapChannel = 'albedo';
     latestRef.current.view3D = false;
+    latestRef.current.viewBlend = false;
     latestRef.current.compareMode = 'off';
     latestRef.current.animActive = false;
     latestRef.current.animPhase = 0;
@@ -2047,6 +2151,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     latestRef.current.enabledMaps = resetMaps;
     setEnabledMaps(resetMaps);
     setView3D(false);
+    setViewBlend(false);
     setCompareMode('off');
     setAnimActive(false);
     setAnimPhase(0);
@@ -2086,6 +2191,13 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     [runFullGenerate, invalidateBakedAnimation, pushHistoryBeforeChange]
   );
 
+  const persistPresets = useCallback(
+    (next: UserPreset<GrassParams>[]) => {
+      if (!saveAllUserPresetsForTab('grass', next)) showExportError(PRESET_STORAGE_FULL_MESSAGE);
+    },
+    [showExportError]
+  );
+
   // Custom User Preset handlers (Create, Load, Rename, Overwrite, Duplicate, Favorite, Delete, JSON Import/Export)
   const handleSavePreset = useCallback((name: string, favorite: boolean, thumbnail: string) => {
     const st = latestRef.current;
@@ -2105,7 +2217,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     };
     setPresets((prev) => {
       const next = sortUserPresets([entry, ...prev]);
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
     latestRef.current.activePresetId = id;
@@ -2152,7 +2264,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
       const next = sortUserPresets(
         prev.map((p) => (p.id === id ? { ...p, favorite: !p.favorite } : p))
       );
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
   }, []);
@@ -2160,7 +2272,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const handleDeletePreset = useCallback((id: string) => {
     setPresets((prev) => {
       const next = prev.filter((p) => p.id !== id);
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
     if (latestRef.current.activePresetId === id) {
@@ -2174,7 +2286,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     if (!cleaned) return;
     setPresets((prev) => {
       const next = prev.map((p) => (p.id === id ? { ...p, name: cleaned } : p));
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
   }, []);
@@ -2195,7 +2307,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             }
           : p
       );
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
     latestRef.current.activePresetId = id;
@@ -2221,7 +2333,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     };
     setPresets((prev) => {
       const next = sortUserPresets([copy, ...prev]);
-      saveAllUserPresetsForTab('grass', next);
+      persistPresets(next);
       return next;
     });
   }, []);
@@ -2229,14 +2341,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const handleExportPresetsJson = useCallback(() => {
     const json = exportPresetsToJson(presets);
     const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.download = `grass_presets_${new Date().toISOString().slice(0, 10)}.json`;
-    link.href = url;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    downloadBlob(blob, `grass_presets_${new Date().toISOString().slice(0, 10)}.json`);
   }, [presets]);
 
   const handleImportPresetsJson = useCallback(
@@ -2249,7 +2354,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
         }
         setPresets((prev) => {
           const next = sortUserPresets([...imported, ...prev]);
-          saveAllUserPresetsForTab('grass', next);
+          persistPresets(next);
           return next;
         });
         return { importedCount: imported.length };
@@ -2323,8 +2428,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
 
   const handleCommitSeed = useCallback(() => {
     const st = latestRef.current;
-    const parsed = parseInt(st.seedInput, 10);
-    const valid = Number.isFinite(parsed) && parsed > 0 ? parsed : 719341;
+    const valid = clampSeed(parseInt(st.seedInput, 10));
     if (valid === st.seed) {
       setSeedInput(String(valid));
       return;
@@ -2370,149 +2474,169 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     setProgressVisible(false);
   }, [clearScheduledWork, invalidateBakedAnimation]);
 
-  const triggerSingleMapDownload = useCallback(
-    (
-      formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS,
-      exportKeyOverride?: ExportMapKey
-    ) => {
-      const engine = engineRef.current;
-      const st = latestRef.current;
-      if (!engine || st.isExporting) return;
+  const reportExportProgress = useCallback((label: string, pct: number) => {
+    setProgress({ label, pct, renderedBlades: 0, totalBlades: 0 });
+  }, []);
+
+  /**
+   * Run an export with exclusive use of the engine. Edits stay possible in the UI, but they only
+   * reach the GPU after the export has finished, so they can never leak into exported files.
+   */
+  const runExport = useCallback(
+    async (task: () => Promise<void>) => {
+      if (!engineRef.current || latestRef.current.isExporting) return;
       invalidateBakedAnimation(false);
+      clearScheduledWork();
+      renderHandleRef.current?.cancel();
+      exportCancelledRef.current = false;
+      latestRef.current.isExporting = true;
+      setIsExporting(true);
+      setIsGenerating(false);
+      setExportError(null);
+      setProgressVisible(true);
 
-      const snapStyle = st.textureStyle;
-      const snapParams = { ...st.params };
-      const snapRes = st.resolution;
-      const snapSeed = st.seed;
-      const snapTile = st.tile;
-
-      const triggerBlobDownload = async () => {
+      try {
+        await task();
+      } catch (err) {
+        if (!exportCancelledRef.current) {
+          showExportError(
+            err instanceof Error ? err.message : 'Export failed due to browser memory limits.'
+          );
+        }
+      } finally {
+        latestRef.current.isExporting = false;
         exportCancelledRef.current = false;
-        setExportError(null);
-        setIsExporting(true);
-        latestRef.current.isExporting = true;
-        const activeCh = latestRef.current.mapChannel;
-        const exportKey: ExportMapKey = exportKeyOverride ?? activeCh;
-        const showExportProgress =
-          snapRes >= 2048 ||
-          engine.isTiled8kResolution(snapRes) ||
-          formatOptions.format === 'png16' ||
-          formatOptions.format === 'tga' ||
-          exportKey === 'packed';
-        const resTag = formatResolutionLabel(snapRes);
-        const packInfo = CHANNEL_PACK_BY_ID[formatOptions.channelPack];
-        const needsAlpha = exportKey === 'packed' && packInfo.needsAlpha;
-        const ext = getExportExtension(formatOptions.format, needsAlpha);
-
-        if (showExportProgress) {
-          setProgressVisible(true);
-          setProgress({
-            label: `Exporting ${resTag} ${ext.toUpperCase()}`,
-            pct: 5,
-            renderedBlades: 0,
-            totalBlades: 0,
+        setIsExporting(false);
+        // Bring the preview back to the current settings, whatever the export left in the layers
+        const engine = engineRef.current;
+        const cur = latestRef.current;
+        const hideProgress = () => {
+          hideProgressTimerRef.current = window.setTimeout(() => setProgressVisible(false), 500);
+        };
+        const view: RenderViewOptions = {
+          tileGrid: cur.tileGrid,
+          showSeams: cur.showSeams,
+          mapChannel: cur.mapChannel,
+          splitChannel: cur.compareMode === 'pbr' ? cur.compareChannel : null,
+          anim: { active: cur.animActive, phase: animPhaseRef.current },
+        };
+        if (
+          engine?.isRenderCurrent(
+            cur.textureStyle,
+            cur.params,
+            cur.resolution,
+            cur.seed,
+            cur.tile,
+            view
+          )
+        ) {
+          hideProgress();
+        } else {
+          executeRender({
+            scope: 'all',
+            style: cur.textureStyle,
+            params: cur.params,
+            resolution: cur.resolution,
+            seed: cur.seed,
+            tile: cur.tile,
+            showProgressUi: false,
+            onDone: hideProgress,
           });
         }
-
-        try {
-          const tileTag = snapTile ? '_tile' : '';
-          let chTag = '';
-          if (exportKey === 'packed') {
-            chTag = `_${packInfo.fileSuffix || 'ORM'}`;
-          } else if (exportKey === 'normal') {
-            chTag = formatOptions.normalConvention === 'directx' ? '_normal_dx' : '_normal';
-          } else if (exportKey !== 'albedo') {
-            chTag = `_${exportKey}`;
-          }
-          const bitTag = formatOptions.format === 'png16' ? '_16bit' : '';
-          const filename = `grass_${snapStyle}_${resTag}${chTag}${bitTag}${tileTag}_seed${snapSeed}.${ext}`;
-
-          const blob = await engine.exportPNGBlob(
-            snapStyle,
-            snapParams,
-            snapRes,
-            snapSeed,
-            snapTile,
-            {
-              tileGrid: latestRef.current.tileGrid,
-              showSeams: latestRef.current.showSeams,
-              mapChannel: activeCh,
-              splitChannel: null,
-              splitPos: latestRef.current.splitPos,
-              anim: { active: latestRef.current.animActive, phase: animPhaseRef.current },
-            },
-            (pct) => {
-              setProgress({
-                label: `Exporting ${resTag} ${ext.toUpperCase()}`,
-                pct,
-                renderedBlades: 0,
-                totalBlades: 0,
-              });
-            },
-            () => exportCancelledRef.current,
-            formatOptions,
-            exportKeyOverride
-          );
-          if (exportCancelledRef.current) return;
-          if (!blob) {
-            showExportError(
-              `Export failed at ${resTag}. Try PNG/TGA or a lower resolution if device memory is constrained.`
-            );
-            return;
-          }
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.download = filename;
-          link.href = url;
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-        } catch (err) {
-          if (!exportCancelledRef.current) {
-            showExportError(
-              err instanceof Error ? err.message : 'Export failed due to memory limits.'
-            );
-          }
-        } finally {
-          setIsExporting(false);
-          latestRef.current.isExporting = false;
-          exportCancelledRef.current = false;
-          if (showExportProgress) {
-            hideProgressTimerRef.current = window.setTimeout(() => {
-              setProgressVisible(false);
-            }, 400);
-          }
-        }
-      };
-
-      const expectedWorkRes = Math.max(512, Math.min(snapRes, engine.getMaxResolution()));
-
-      if (
-        !engine.isTiled8kResolution(snapRes) &&
-        snapRes <= engine.getMaxResolution() &&
-        engine.getCurrentWorkResolution() < expectedWorkRes
-      ) {
-        runFullGenerate({
-          style: snapStyle,
-          params: snapParams,
-          resolution: snapRes,
-          seed: snapSeed,
-          tile: snapTile,
-          onDone: () => {
-            void triggerBlobDownload();
-          },
-        });
-      } else {
-        void triggerBlobDownload();
       }
     },
-    [runFullGenerate, invalidateBakedAnimation, showExportError]
+    [clearScheduledWork, executeRender, invalidateBakedAnimation, showExportError]
+  );
+
+  const triggerSingleMapDownload = useCallback(
+    (formatOptions: ExportFormatOptions, exportKeyOverride?: ExportMapKey) =>
+      runExport(async () => {
+        const engine = engineRef.current!;
+        const st = latestRef.current;
+        const snap = {
+          style: st.textureStyle,
+          params: { ...st.params },
+          resolution: st.resolution,
+          seed: st.seed,
+          tile: st.tile,
+        };
+        const exportKey: ExportMapKey = exportKeyOverride ?? st.mapChannel;
+        const resTag = formatResolutionLabel(snap.resolution);
+        const ext = getExportKeyExtension(exportKey, formatOptions);
+        const label = `Exporting ${resTag} ${ext.toUpperCase()}`;
+        const isCancelled = () => exportCancelledRef.current;
+        const onProgress = (pct: number) => reportExportProgress(label, pct);
+        const anim = { active: st.animActive, phase: animPhaseRef.current };
+        onProgress(2);
+
+        const view: RenderViewOptions = {
+          tileGrid: st.tileGrid,
+          showSeams: st.showSeams,
+          mapChannel: st.mapChannel,
+          anim,
+        };
+        // Reuse the on-screen render only when it is complete and matches the settings exactly
+        // (not mid-render, not an interactive low-res pass, no edits pending with Live Update off)
+        const canReuseRender =
+          engine.isTiled8kResolution(snap.resolution) ||
+          engine.isRenderCurrent(
+            snap.style,
+            snap.params,
+            snap.resolution,
+            snap.seed,
+            snap.tile,
+            view
+          );
+        const blob = canReuseRender
+          ? await engine.exportPNGBlob(
+              snap.style,
+              snap.params,
+              snap.resolution,
+              snap.seed,
+              snap.tile,
+              view,
+              onProgress,
+              isCancelled,
+              formatOptions,
+              exportKeyOverride
+            )
+          : (
+              await engine.renderAndExportPbrMaps(
+                snap.style,
+                snap.params,
+                snap.resolution,
+                snap.seed,
+                snap.tile,
+                [exportKey],
+                onProgress,
+                isCancelled,
+                anim,
+                false,
+                'grass',
+                formatOptions
+              )
+            )[exportKey];
+
+        if (isCancelled()) return;
+        if (!blob) {
+          throw new Error(
+            `Export failed at ${resTag}. Try PNG/TGA or a lower resolution if device memory is constrained.`
+          );
+        }
+        const chTag = exportKey === 'albedo' ? '' : `_${getExportKeyTag(exportKey, formatOptions)}`;
+        const bitTag = formatOptions.format === 'png16' ? '_16bit' : '';
+        const tileTag = snap.tile ? '_tile' : '';
+        downloadBlob(
+          blob,
+          `grass_${snap.style}_${resTag}${chTag}${bitTag}${tileTag}_seed${snap.seed}.${ext}`
+        );
+      }),
+    [reportExportProgress, runExport]
   );
 
   const handleDownload = useCallback(
     (formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS) => {
-      triggerSingleMapDownload(formatOptions);
+      void triggerSingleMapDownload(formatOptions);
     },
     [triggerSingleMapDownload]
   );
@@ -2520,563 +2644,113 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const handleDownloadPacked = useCallback(
     (formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS) => {
       if (formatOptions.channelPack === 'none') return;
-      triggerSingleMapDownload(formatOptions, 'packed');
+      void triggerSingleMapDownload(formatOptions, 'packed');
     },
     [triggerSingleMapDownload]
   );
 
   const handleCancelExport = useCallback(() => {
     exportCancelledRef.current = true;
-    renderHandleRef.current?.cancel();
   }, []);
 
-  const handleDownloadFlipbook = useCallback(
-    async (
-      frameCount: number,
-      _fps: number,
-      formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS
-    ) => {
-      const engine = engineRef.current;
-      if (!engine || latestRef.current.isExporting) return;
-
-      const totalFrames = Math.max(2, Math.round(frameCount));
-      invalidateBakedAnimation(false);
-      clearScheduledWork();
-      renderHandleRef.current?.cancel();
-      exportCancelledRef.current = false;
-      setExportError(null);
-      setIsExporting(true);
-      latestRef.current.isExporting = true;
-      setProgressVisible(true);
-
-      const snap = {
-        params: { ...latestRef.current.params },
-        style: latestRef.current.textureStyle,
-        resolution: latestRef.current.resolution,
-        seed: latestRef.current.seed,
-        tile: latestRef.current.tile,
-        mapChannel: latestRef.current.mapChannel,
-      };
-      const animTickScope = getAnimationTickScope(snap.params);
-      const resTag = formatResolutionLabel(snap.resolution);
-      const tileTag = snap.tile ? '_tile' : '';
-      const chTag =
-        snap.mapChannel === 'albedo'
-          ? ''
-          : snap.mapChannel === 'normal' && formatOptions.normalConvention === 'directx'
-            ? '_normal_dx'
-            : `_${snap.mapChannel}`;
-      // Use PNG8 for intermediate flipbook frame bitmaps (respecting DirectX normal convention)
-      const frameOpts: ExportFormatOptions = {
-        ...formatOptions,
-        format: 'png8',
-      };
-
-      let assembler: FlipbookSheetAssembler | null = null;
-      try {
-        assembler = new FlipbookSheetAssembler(
-          snap.resolution,
-          totalFrames,
-          snap.resolution <= 256
+  /** Freeze the current settings and expose them to the shared flipbook / ZIP pipeline */
+  const createExportJob = useCallback(
+    (formatOptions: ExportFormatOptions) => {
+      const engine = engineRef.current!;
+      const st = latestRef.current;
+      const params = { ...st.params };
+      const { textureStyle: style, seed: jobSeed, tile: jobTile } = st;
+      const tickScope = getAnimationTickScope(params);
+      const isCancelled = () => exportCancelledRef.current;
+      const renderFrame: ExportFrameRenderer = (req) =>
+        engine.renderAndExportPbrMaps(
+          style,
+          params,
+          req.resolution,
+          jobSeed,
+          jobTile,
+          req.keys,
+          req.onProgress,
+          isCancelled,
+          req.anim,
+          req.reuse !== undefined,
+          req.reuse === 'encode' ? 'composite' : tickScope,
+          req.formatOptions
         );
-        const { cols, rows } = assembler.layout;
-
-        for (let f = 0; f < totalFrames; f++) {
-          if (exportCancelledRef.current) break;
-          const phase = f / totalFrames;
-          const label = `Flipbook ${f + 1}/${totalFrames} · ${TEXTURE_STYLE_BY_KEY[snap.style].shortLabel} ${resTag}`;
-          setProgress({
-            label,
-            pct: Math.round((f / totalFrames) * 95),
-            renderedBlades: 0,
-            totalBlades: 0,
-          });
-
-          const maps = await engine.renderAndExportPbrMaps(
-            snap.style,
-            snap.params,
-            snap.resolution,
-            snap.seed,
-            snap.tile,
-            [snap.mapChannel],
-            (itemPct) => {
-              const overall = Math.min(
-                96,
-                Math.round(((f + itemPct / 100) / totalFrames) * 95)
-              );
-              setProgress({
-                label,
-                pct: overall,
-                renderedBlades: 0,
-                totalBlades: 0,
-              });
-            },
-            () => exportCancelledRef.current,
-            { active: true, phase },
-            f > 0,
-            animTickScope,
-            frameOpts
-          );
-
-          if (exportCancelledRef.current) break;
-          const frameBlob = maps[snap.mapChannel];
-          if (frameBlob) {
-            await assembler.drawFrameBlob(f, frameBlob);
-          }
-        }
-
-        if (!exportCancelledRef.current) {
-          setProgress({
-            label: `Encoding ${cols}×${rows} flipbook…`,
-            pct: 98,
-            renderedBlades: 0,
-            totalBlades: 0,
-          });
-          const sheetBlob = await assembler.toPngBlob();
-          if (sheetBlob) {
-            const filename = `grass_${snap.style}_${resTag}_flipbook_${cols}x${rows}_${totalFrames}f${chTag}${tileTag}_seed${snap.seed}.png`;
-            const url = URL.createObjectURL(sheetBlob);
-            const link = document.createElement('a');
-            link.download = filename;
-            link.href = url;
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            window.setTimeout(() => URL.revokeObjectURL(url), 10000);
-            setProgress({
-              label: `Saved ${cols}×${rows} flipbook`,
-              pct: 100,
-              renderedBlades: 0,
-              totalBlades: 0,
-            });
-          } else {
-            showExportError(
-              'Flipbook sheet exceeded browser canvas limits. Try fewer frames or a lower resolution.'
-            );
-          }
-        }
-      } catch (err) {
-        if (!exportCancelledRef.current) {
-          showExportError(
-            err instanceof Error
-              ? err.message
-              : 'Flipbook export failed due to browser canvas/memory limits.'
-          );
-        }
-      } finally {
-        assembler?.dispose();
-        setIsExporting(false);
-        latestRef.current.isExporting = false;
-        exportCancelledRef.current = false;
-        const cur = latestRef.current;
-        executeRender({
-          scope: 'all',
-          style: cur.textureStyle,
-          params: cur.params,
-          resolution: cur.resolution,
-          seed: cur.seed,
-          tile: cur.tile,
-          anim: { active: cur.animActive, phase: animPhaseRef.current },
-          showProgressUi: false,
-          onDone: () => {
-            hideProgressTimerRef.current = window.setTimeout(() => {
-              setProgressVisible(false);
-            }, 500);
-          },
-        });
-      }
+      return {
+        assetPrefix: 'grass',
+        style,
+        seed: jobSeed,
+        tile: jobTile,
+        formatOptions,
+        renderFrame,
+        isCancelled,
+        onProgress: reportExportProgress,
+      };
     },
-    [clearScheduledWork, executeRender, invalidateBakedAnimation, showExportError]
+    [reportExportProgress]
+  );
+
+  const handleDownloadFlipbook = useCallback(
+    (frameCount: number, _fps: number, formatOptions: ExportFormatOptions) => {
+      void runExport(async () => {
+        const job = createExportJob(formatOptions);
+        const { resolution: res, mapChannel: channel } = latestRef.current;
+        const sheet = await exportFlipbookSheet({ ...job, resolution: res, channel, frameCount });
+        if (!sheet) return;
+        const chTag = channel === 'albedo' ? '' : `_${getExportKeyTag(channel, formatOptions)}`;
+        const tileTag = job.tile ? '_tile' : '';
+        downloadBlob(
+          sheet.blob,
+          `grass_${job.style}_${formatResolutionLabel(res)}_flipbook_${sheet.cols}x${sheet.rows}_${frameCount}f${chTag}${tileTag}_seed${job.seed}.${sheet.ext}`
+        );
+        reportExportProgress(`Saved ${sheet.cols}×${sheet.rows} flipbook`, 100);
+      });
+    },
+    [createExportJob, reportExportProgress, runExport]
   );
 
   const handleDownloadZip = useCallback(
-    async (
+    (
       targets: BatchExportTarget[],
       channels: PbrMapChannel[],
       animation: AnimationExportOptions,
-      formatOptions: ExportFormatOptions = DEFAULT_EXPORT_FORMAT_OPTIONS
+      formatOptions: ExportFormatOptions
     ) => {
-      const engine = engineRef.current;
-      if (!engine || latestRef.current.isExporting || targets.length === 0) return;
-
-      const includePacked = formatOptions.channelPack !== 'none';
-      const packInfo = CHANNEL_PACK_BY_ID[formatOptions.channelPack];
-      const exportKeys: ExportMapKey[] = [
-        ...(channels.length > 0 ? channels : includePacked ? [] : (['albedo'] as PbrMapChannel[])),
-        ...(includePacked ? (['packed'] as const) : []),
-      ];
-      if (exportKeys.length === 0) return;
-
-      const includeMapSuffix = exportKeys.length > 1 || exportKeys[0] !== 'albedo';
-      const keyFileTag = (key: ExportMapKey): string => {
-        if (key === 'packed') return packInfo.fileSuffix || 'ORM';
-        if (key === 'normal' && formatOptions.normalConvention === 'directx') {
-          return 'normal_dx';
-        }
-        return key;
-      };
-      const keyNeedsAlpha = (key: ExportMapKey): boolean =>
-        key === 'packed' && packInfo.needsAlpha;
-      const keyExt = (key: ExportMapKey): string =>
-        getExportExtension(formatOptions.format, keyNeedsAlpha(key));
-
-      invalidateBakedAnimation(false);
-      clearScheduledWork();
-      renderHandleRef.current?.cancel();
-      exportCancelledRef.current = false;
-      setExportError(null);
-      setIsExporting(true);
-      latestRef.current.isExporting = true;
-      setProgressVisible(true);
-
-      const snapshot = {
-        params: { ...latestRef.current.params },
-        style: latestRef.current.textureStyle,
-        resolution: latestRef.current.resolution,
-        seed: latestRef.current.seed,
-        tile: latestRef.current.tile,
-      };
-      const animTickScope = getAnimationTickScope(snapshot.params);
-      const styleInfo = TEXTURE_STYLE_BY_KEY[snapshot.style];
-      const tileTag = snapshot.tile ? '_tile' : '';
-      const bitTag = formatOptions.format === 'png16' ? '_16bit' : '';
-      const entries: ZipEntryInput[] = [];
-
-      try {
-        if (!animation.enabled) {
-          for (let i = 0; i < targets.length; i++) {
-            if (exportCancelledRef.current) break;
-            const t = targets[i];
-            const resTag = formatResolutionLabel(t.resolution);
-            const mapTag = exportKeys.length > 1 ? ` (${exportKeys.length} maps)` : '';
-            const itemPrefix = `ZIP ${i + 1}/${targets.length} · ${styleInfo.shortLabel} ${resTag}${mapTag}`;
-
-            setProgress({
-              label: itemPrefix,
-              pct: Math.round((i / targets.length) * 100),
-              renderedBlades: 0,
-              totalBlades: 0,
-            });
-
-            const mapBlobs = await engine.renderAndExportPbrMaps(
-              snapshot.style,
-              snapshot.params,
-              t.resolution,
-              snapshot.seed,
-              snapshot.tile,
-              exportKeys,
-              (itemPct) => {
-                const overall = Math.min(
-                  99,
-                  Math.round(((i + itemPct / 100) / targets.length) * 100)
-                );
-                setProgress({
-                  label: itemPrefix,
-                  pct: overall,
-                  renderedBlades: 0,
-                  totalBlades: 0,
-                });
-              },
-              () => exportCancelledRef.current,
-              undefined,
-              false,
-              'grass',
-              formatOptions
-            );
-
-            if (exportCancelledRef.current) break;
-
-            for (const key of exportKeys) {
-              const blob = mapBlobs[key];
-              if (!blob) continue;
-              const bytes = new Uint8Array(await blob.arrayBuffer());
-              const tag = keyFileTag(key);
-              const chSuffix = includeMapSuffix ? `_${tag}` : '';
-              const ext = keyExt(key);
-              const filename = `T${i}_grass_${snapshot.style}_${resTag}${chSuffix}${bitTag}${tileTag}_seed${snapshot.seed}.${ext}`;
-              entries.push({ name: filename, data: bytes });
-            }
-          }
-        } else {
-          const totalFrames = Math.max(2, Math.round(animation.frameCount));
-          const wantSequence = animation.format === 'sequence' || animation.format === 'both';
-          const wantFlipbook = animation.format === 'flipbook' || animation.format === 'both';
-          const needsBrowserDecode =
-            wantSequence && wantFlipbook && formatOptions.format === 'tga';
-          const grid = computeFlipbookGrid(totalFrames);
-          const totalSteps = targets.length * totalFrames;
-          let completedSteps = 0;
-
-          const manifestTiers: Array<{
-            folder: string;
-            style: TextureStyle;
-            resolution: TextureResolution;
-            frameCount: number;
-            flipbook?: {
-              cols: number;
-              rows: number;
-              frameSize: number;
-              sheetWidth: number;
-              sheetHeight: number;
-              files: Record<string, string>;
-            };
-            sequence?: Record<string, string[]>;
-          }> = [];
-
-          for (let i = 0; i < targets.length; i++) {
-            if (exportCancelledRef.current) break;
-            const t = targets[i];
-            const resTag = formatResolutionLabel(t.resolution);
-            const tierFolder = formatExportFolderName(i, snapshot.style, t.resolution);
-
-            const assemblers: Partial<Record<ExportMapKey, FlipbookSheetAssembler>> = {};
-            const seqFilesByChannel: Record<string, string[]> = {};
-            for (const key of exportKeys) {
-              const tag = keyFileTag(key);
-              if (wantSequence) seqFilesByChannel[tag] = [];
-              if (wantFlipbook) {
-                assemblers[key] = new FlipbookSheetAssembler(
-                  t.resolution,
-                  totalFrames,
-                  t.resolution <= 256,
-                  keyNeedsAlpha(key)
-                );
-              }
-            }
-
-            try {
-              for (let f = 0; f < totalFrames; f++) {
-                if (exportCancelledRef.current) break;
-                const phase = f / totalFrames;
-                const stepLabel = `Res ${i + 1}/${targets.length} (${styleInfo.shortLabel} ${resTag}) · Frame ${f + 1}/${totalFrames}`;
-
-                setProgress({
-                  label: stepLabel,
-                  pct: Math.min(98, Math.round((completedSteps / totalSteps) * 97)),
-                  renderedBlades: 0,
-                  totalBlades: 0,
-                });
-
-                const frameFormatOpts: ExportFormatOptions =
-                  !wantSequence && wantFlipbook
-                    ? { ...formatOptions, format: 'png8' }
-                    : formatOptions;
-
-                const mapBlobs = await engine.renderAndExportPbrMaps(
-                  snapshot.style,
-                  snapshot.params,
-                  t.resolution,
-                  snapshot.seed,
-                  snapshot.tile,
-                  exportKeys,
-                  (itemPct) => {
-                    const overall = Math.min(
-                      98,
-                      Math.round(((completedSteps + itemPct / 100) / totalSteps) * 97)
-                    );
-                    setProgress({
-                      label: stepLabel,
-                      pct: overall,
-                      renderedBlades: 0,
-                      totalBlades: 0,
-                    });
-                  },
-                  () => exportCancelledRef.current,
-                  { active: true, phase },
-                  f > 0,
-                  animTickScope,
-                  frameFormatOpts
-                );
-
-                // If user requested BOTH TGA sequence AND PNG flipbook, extract browser-decodable PNG8 frames for flipbook
-                const flipbookBlobs = needsBrowserDecode
-                  ? await engine.renderAndExportPbrMaps(
-                      snapshot.style,
-                      snapshot.params,
-                      t.resolution,
-                      snapshot.seed,
-                      snapshot.tile,
-                      exportKeys,
-                      undefined,
-                      () => exportCancelledRef.current,
-                      { active: true, phase },
-                      true,
-                      'composite',
-                      { ...formatOptions, format: 'png8' }
-                    )
-                  : mapBlobs;
-
-                if (exportCancelledRef.current) break;
-
-                for (const key of exportKeys) {
-                  const blob = mapBlobs[key];
-                  const tag = keyFileTag(key);
-
-                  if (wantSequence && blob) {
-                    const bytes = new Uint8Array(await blob.arrayBuffer());
-                    const framePath = formatSequenceFramePath({
-                      tierFolder,
-                      assetPrefix: 'grass',
-                      channel: tag,
-                      includeChannelSubfolder: exportKeys.length > 1,
-                      frameIndex: f,
-                      totalFrames,
-                      ext: keyExt(key),
-                    });
-                    entries.push({ name: framePath, data: bytes });
-                    seqFilesByChannel[tag].push(framePath);
-                  }
-
-                  const fbBlob = flipbookBlobs[key];
-                  if (wantFlipbook && assemblers[key] && fbBlob) {
-                    await assemblers[key]!.drawFrameBlob(f, fbBlob);
-                  }
-                }
-
-                completedSteps++;
-              }
-
-              if (!exportCancelledRef.current) {
-                const flipbookFiles: Record<string, string> = {};
-                let sampleLayout: FlipbookSheetAssembler['layout'] | null = null;
-
-                if (wantFlipbook) {
-                  for (const key of exportKeys) {
-                    const asm = assemblers[key];
-                    if (!asm) continue;
-                    const tag = keyFileTag(key);
-                    sampleLayout = asm.layout;
-                    const sheetBlob = await asm.toPngBlob();
-                    if (!sheetBlob) continue;
-                    const sheetBytes = new Uint8Array(await sheetBlob.arrayBuffer());
-                    const sheetPath = formatFlipbookPath({
-                      tierFolder,
-                      assetPrefix: 'grass',
-                      channel: tag,
-                      includeChannelSuffix: includeMapSuffix,
-                      cols: asm.layout.cols,
-                      rows: asm.layout.rows,
-                    });
-                    entries.push({ name: sheetPath, data: sheetBytes });
-                    flipbookFiles[tag] = sheetPath;
-                  }
-                }
-
-                manifestTiers.push({
-                  folder: tierFolder,
-                  style: snapshot.style,
-                  resolution: t.resolution,
-                  frameCount: totalFrames,
-                  ...(wantFlipbook && sampleLayout
-                    ? {
-                        flipbook: {
-                          cols: sampleLayout.cols,
-                          rows: sampleLayout.rows,
-                          frameSize: sampleLayout.frameSize,
-                          sheetWidth: sampleLayout.sheetWidth,
-                          sheetHeight: sampleLayout.sheetHeight,
-                          files: flipbookFiles,
-                        },
-                      }
-                    : {}),
-                  ...(wantSequence ? { sequence: seqFilesByChannel } : {}),
-                });
-              }
-            } finally {
-              for (const key of exportKeys) {
-                assemblers[key]?.dispose();
-              }
-            }
-          }
-
-          if (!exportCancelledRef.current && entries.length > 0) {
-            const manifest = {
-              generator: 'Texture Generator',
-              version: APP_VERSION,
-              type: 'grass-wind-animation',
-              style: snapshot.style,
-              seamlessLoop: true,
-              tileable: snapshot.tile,
-              seed: snapshot.seed,
-              frames: totalFrames,
-              fps: animation.fps,
-              format: animation.format,
-              imageFormat: formatOptions.format,
-              normalConvention: formatOptions.normalConvention,
-              channelPack: formatOptions.channelPack,
-              grid,
-              pbrMaps: exportKeys.map(keyFileTag),
-              resolutions: manifestTiers,
-            };
-            const manifestBytes = new TextEncoder().encode(
-              `${JSON.stringify(manifest, null, 2)}\n`
-            );
-            entries.unshift({ name: 'manifest.json', data: manifestBytes });
-          }
-        }
-
-        if (!exportCancelledRef.current && entries.length > 0) {
-          const imgCount = animation.enabled ? entries.length - 1 : entries.length;
-          setProgress({
-            label: `Packing ${imgCount} files…`,
-            pct: 99,
-            renderedBlades: 0,
-            totalBlades: 0,
-          });
-          const zipBlob = createZipBlob(entries);
-          const pbrTag = exportKeys.length > 1 ? '_PBR' : '';
-          const packTag = includePacked ? `_${packInfo.fileSuffix}` : '';
-          const zipName = animation.enabled
-            ? `grass_${snapshot.style}_anim_${animation.frameCount}f${pbrTag}${packTag}_${targets.length}Res${tileTag}_seed${snapshot.seed}.zip`
-            : `grass_${snapshot.style}${pbrTag}${packTag}_${imgCount}x${tileTag}_seed${snapshot.seed}.zip`;
-          const url = URL.createObjectURL(zipBlob);
-          const link = document.createElement('a');
-          link.download = zipName;
-          link.href = url;
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          window.setTimeout(() => URL.revokeObjectURL(url), 10000);
-          setProgress({
-            label: animation.enabled
-              ? `Saved ${imgCount} animated textures`
-              : `Saved ${imgCount} textures`,
-            pct: 100,
-            renderedBlades: 0,
-            totalBlades: 0,
-          });
-        }
-      } catch (err) {
-        if (!exportCancelledRef.current) {
-          showExportError(
-            err instanceof Error
-              ? err.message
-              : 'ZIP pack export failed due to browser memory limits.'
-          );
-        }
-      } finally {
-        setIsExporting(false);
-        latestRef.current.isExporting = false;
-        exportCancelledRef.current = false;
-        const cur = latestRef.current;
-        executeRender({
-          scope: 'all',
-          style: cur.textureStyle,
-          params: cur.params,
-          resolution: cur.resolution,
-          seed: cur.seed,
-          tile: cur.tile,
-          anim: { active: cur.animActive, phase: animPhaseRef.current },
-          showProgressUi: false,
-          onDone: () => {
-            hideProgressTimerRef.current = window.setTimeout(() => {
-              setProgressVisible(false);
-            }, 500);
+      if (targets.length === 0) return;
+      void runExport(async () => {
+        const job = createExportJob(formatOptions);
+        const tileTag = job.tile ? '_tile' : '';
+        const bitTag = formatOptions.format === 'png16' ? '_16bit' : '';
+        const pack = await exportZipPack({
+          ...job,
+          resolutions: targets.map((t) => t.resolution),
+          channels,
+          animation,
+          manifestExtras: { type: 'grass-wind-animation' },
+          formatStillPath: ({ tierIndex, resolution: res, key, tag, keyCount }) => {
+            const chTag = keyCount > 1 || key !== 'albedo' ? `_${tag}` : '';
+            return `T${tierIndex}_grass_${job.style}_${formatResolutionLabel(res)}${chTag}${bitTag}${tileTag}_seed${job.seed}`;
           },
         });
-      }
+        if (!pack) return;
+        const pbrTag = pack.keys.length > 1 ? '_PBR' : '';
+        const packTag = pack.keys.includes('packed')
+          ? `_${getExportKeyTag('packed', formatOptions)}`
+          : '';
+        downloadBlob(
+          pack.blob,
+          animation.enabled
+            ? `grass_${job.style}_anim_${animation.frameCount}f${pbrTag}${packTag}_${targets.length}Res${tileTag}_seed${job.seed}.zip`
+            : `grass_${job.style}${pbrTag}${packTag}_${pack.imageCount}x${tileTag}_seed${job.seed}.zip`
+        );
+        reportExportProgress(
+          `Saved ${pack.imageCount} ${animation.enabled ? 'animated ' : ''}textures`,
+          100
+        );
+      });
     },
-    [clearScheduledWork, executeRender, invalidateBakedAnimation, showExportError]
+    [createExportJob, reportExportProgress, runExport]
   );
 
   const handleCycleTileGrid = useCallback(() => {
@@ -3128,18 +2802,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   // Global non-clashing keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          target.isContentEditable
-        ) {
-          return;
-        }
-      }
+      if (shouldIgnoreShortcut(e)) return;
 
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key;
@@ -3280,8 +2943,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   const activeBakedResolution = view3D ? animBaked3DResolution : animBakedResolution;
   const active3DAnimCount =
     pbrAnimFrames && pbrAnimFrames.length > 0 ? pbrAnimFrames.length : animFrameCount;
-  const active3DAnimFrameIdx =
-    Math.floor((((animPhase % 1) + 1) % 1) * active3DAnimCount) % Math.max(1, active3DAnimCount);
+  const active3DAnimFrameIdx = phaseToFrameIndex(animPhase, active3DAnimCount);
 
   const animTransportBar = (
     <div
@@ -3389,10 +3051,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
             min={0}
             max={Math.max(1, animFrameCount - 1)}
             step={1}
-            value={Math.min(
-              animFrameCount - 1,
-              Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
-            )}
+            value={phaseToFrameIndex(animPhase, animFrameCount)}
             onChange={(e) => {
               const f = parseInt(e.target.value, 10);
               handleScrubAnimPhase(f / Math.max(1, animFrameCount));
@@ -3412,13 +3071,7 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
           </button>
 
           <span className="min-w-[44px] text-center font-mono text-[10.5px] tabular-nums text-[#82d474]">
-            {formatFrameIndex(
-              Math.min(
-                animFrameCount - 1,
-                Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount)
-              ),
-              animFrameCount
-            )}
+            {formatFrameIndex(phaseToFrameIndex(animPhase, animFrameCount), animFrameCount)}
             /{animFrameCount}
           </span>
 
@@ -3467,24 +3120,6 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
   }, [startBakeLoop]);
   const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
   const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
-
-  const handleDownloadFlipbookCb = useCallback(
-    (frameCount: number, fps: number, formatOptions: ExportFormatOptions) => {
-      void handleDownloadFlipbook(frameCount, fps, formatOptions);
-    },
-    [handleDownloadFlipbook]
-  );
-  const handleDownloadZipCb = useCallback(
-    (
-      targets: BatchExportTarget[],
-      channels: PbrMapChannel[],
-      animation: AnimationExportOptions,
-      formatOptions: ExportFormatOptions
-    ) => {
-      void handleDownloadZip(targets, channels, animation, formatOptions);
-    },
-    [handleDownloadZip]
-  );
 
   const sidebarAnimControls = useMemo(
     () => ({
@@ -3566,8 +3201,8 @@ export const GrassGeneratorTab: React.FC<GrassGeneratorTabProps> = ({ renderTool
     onStop: handleStop,
     onDownload: handleDownload,
     onDownloadPacked: handleDownloadPacked,
-    onDownloadFlipbook: handleDownloadFlipbookCb,
-    onDownloadZip: handleDownloadZipCb,
+    onDownloadFlipbook: handleDownloadFlipbook,
+    onDownloadZip: handleDownloadZip,
     onCancelExport: handleCancelExport,
   };
 
@@ -4309,7 +3944,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
       </button>
     ),
     desktopMiddle: (
-      <div className="hidden items-center gap-1.5 lg:flex">
+      <div className="hidden items-center gap-1.5 xl:flex">
         {styleSwitcher}
         {renderResolutionControl(t)}
 
@@ -4410,7 +4045,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
           type="button"
           onClick={t.onRandomizeParams}
           disabled={t.isExporting}
-          className={`${btnIcon} !border-[#66b858]/35 !text-[#92e084] hover:!border-[#66b858]/60 hover:!bg-[#66b858]/15 lg:hidden`}
+          className={`${btnIcon} !border-[#66b858]/35 !text-[#92e084] hover:!border-[#66b858]/60 hover:!bg-[#66b858]/15 xl:hidden`}
           title={randomizeTitle}
           aria-label="Randomize unlocked parameters"
         >
@@ -4479,7 +4114,7 @@ export function renderGrassToolbarControls(t: GrassToolbarState) {
       </>
     ),
     mobileSubStrip: (
-      <div className="no-scrollbar flex items-center gap-1 overflow-x-auto border-t border-[#1f2b24] px-2 py-1 sm:gap-1.5 sm:px-3 sm:py-1.5 lg:hidden">
+      <div className="no-scrollbar flex items-center gap-1 overflow-x-auto border-t border-[#1f2b24] px-2 py-1 sm:gap-1.5 sm:px-3 sm:py-1.5 xl:hidden">
         <button
           type="button"
           onClick={t.onUndo}

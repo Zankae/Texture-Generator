@@ -1,11 +1,15 @@
-import type {
-  GrassParams,
-  LayerDirtyScope,
-  PbrMapChannel,
-  TextureResolution,
-  TextureStyle,
-  TileGridSize,
+import {
+  SLIDER_SECTIONS,
+  type GrassParams,
+  type LayerDirtyScope,
+  type ParamKey,
+  type PbrMapChannel,
+  type TextureResolution,
+  type TextureStyle,
+  type TileGridSize,
 } from './schema';
+import { computeChunkHaloPx } from './chunkHalo';
+import { nextFrame, scheduleFrame } from '../utils/frameScheduler';
 import {
   DEFAULT_EXPORT_FORMAT_OPTIONS,
   encodeStreamingRgbaToFormat,
@@ -91,6 +95,11 @@ export interface IncrementalRenderOptions {
   view: RenderViewOptions;
   /** When true, renders into off-screen FBOs only without compositing partial chunks to the visible canvas. */
   suppressCanvasComposite?: boolean;
+  /**
+   * Slider-drag preview: keeps the previous complete image on screen until this one is finished,
+   * and lets the caller wait for it (see `hasInteractiveJob`) instead of restarting every tick.
+   */
+  interactive?: boolean;
   onProgress?: (progress: RenderProgress) => void;
   onComplete?: (elapsedMs: number, totalBlades: number) => void;
   onCancel?: () => void;
@@ -3963,6 +3972,7 @@ uniform int uTileGrid;
 uniform bool uShowSeams;
 uniform float uCanvasSize;
 uniform bool uIsNormalMap;
+uniform bool uPackHeight16;
 
 void main() {
   float g = float(max(1, uTileGrid));
@@ -4013,6 +4023,13 @@ void main() {
     if (onV || onH) {
       col = mix(col, vec3(0.51, 0.83, 0.45), 0.62);
     }
+  }
+
+  if (uPackHeight16) {
+    float h16 = floor(clamp(col.r, 0.0, 1.0) * 65535.0 + 0.5);
+    float hi = floor(h16 / 256.0);
+    outColor = vec4(hi / 255.0, (h16 - hi * 256.0) / 255.0, 0.0, 1.0);
+    return;
   }
 
   outColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -4333,7 +4350,8 @@ function createRenderTarget(
   gl: WebGL2RenderingContext,
   size: number,
   wrapMode: number,
-  filterMode: number
+  filterMode: number,
+  internalFormat: number = gl.RGBA8
 ): RenderTarget {
   while (gl.getError() !== gl.NO_ERROR) {
     // Clear any pre-existing GL error before verifying this allocation
@@ -4347,9 +4365,10 @@ function createRenderTarget(
   }
 
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  const texelType = internalFormat === gl.RGBA8 ? gl.UNSIGNED_BYTE : gl.HALF_FLOAT;
+  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, size, size, 0, gl.RGBA, texelType, null);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filterMode);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filterMode === gl.NEAREST ? gl.NEAREST : gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
 
@@ -4400,6 +4419,55 @@ interface PackedCloverData {
   totalInstances: number;
   kindOffsets: [number, number, number];
   kindCounts: [number, number, number];
+}
+
+/** A heavy grass render that is spread over several frames. */
+interface GrassRenderJob {
+  style: TextureStyle;
+  seed: number;
+  tile: boolean;
+  resolution: TextureResolution;
+  workRes: number;
+  interactive: boolean;
+  suppressed: boolean;
+  /** Latest params/view for ground, plants & compositing (light edits are merged in mid-render) */
+  params: GrassParams;
+  view: RenderViewOptions;
+  needClover: boolean;
+  onComplete: ((elapsedMs: number, totalBlades: number) => void)[];
+  cancel: () => void;
+}
+
+/** Every parameter that is baked into a cached GPU layer rather than applied by the compositor */
+const LAYER_PARAM_SCOPES: [ParamKey, LayerDirtyScope][] = SLIDER_SECTIONS.flatMap((section) =>
+  section.sliders
+    .filter((slider) => slider.scope !== 'composite')
+    .map((slider): [ParamKey, LayerDirtyScope] => [slider.key, slider.scope])
+);
+
+function hasPlants(p: GrassParams): boolean {
+  return p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0;
+}
+
+function animPhaseKey(anim: AnimationRenderState | undefined, moves: boolean): string {
+  return anim?.active && moves ? String(Math.round(anim.phase * 100000)) : 'static';
+}
+
+/** Loop pose baked into the grass layer */
+function grassPoseKey(p: GrassParams, anim?: AnimationRenderState): string {
+  return animPhaseKey(anim, p.animWindGust > 0 || p.animBladeFlutter > 0 || p.animWindSwirl > 0);
+}
+
+/** Loop pose baked into the plants layer */
+function plantPoseKey(p: GrassParams, anim?: AnimationRenderState): string {
+  return animPhaseKey(anim, hasPlants(p) && p.animPlantSway > 0);
+}
+
+/** Compositor params that also bend the grass layer (wet, submerged or frozen blades move less) */
+function grassSurfaceKey(style: TextureStyle, p: GrassParams, anim?: AnimationRenderState): string {
+  const weather =
+    p.windStrength > 0 || anim?.active ? `${p.wetness}|${p.rainPuddles}|${p.frostSnow}` : '';
+  return style === 'painterly' ? `${weather}|${p.oilWetness}` : weather;
 }
 
 const INV_2_24 = 1 / 16777216;
@@ -4565,7 +4633,19 @@ export class WebGLGrassEngine {
   private hasGrass = false;
   private hasClover = false;
 
+  /** Params, loop pose & weather currently baked into the cached layers */
+  private layerParams: GrassParams | null = null;
+  private grassPose = 'static';
+  private plantPose = 'static';
+  private grassSurface = '';
+
   private activeCancel: (() => void) | null = null;
+  private activeJob: GrassRenderJob | null = null;
+  private tiledJobActive = false;
+  /** True while the visible canvas shows a baked loop frame rather than the live render */
+  private bakedOnScreen = false;
+  /** Grows on GPUs that keep up with the display and shrinks back when frames start to drop */
+  private frameBudgetScale = 1;
   private disposed = false;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -4677,7 +4757,9 @@ export class WebGLGrassEngine {
   public setViewportCamera(camera: ViewportCameraState): void {
     this.viewportCamera = camera;
 
-    if (this.bakedMode === 'tiled8k' && this.bakedTiled8kOverviewIdx >= 0) {
+    if (!this.bakedOnScreen) {
+      // A live render replaced the baked loop: zooming must not bring an old baked frame back
+    } else if (this.bakedMode === 'tiled8k' && this.bakedTiled8kOverviewIdx >= 0) {
       const idx = this.bakedTiled8kOverviewIdx;
       const mask = this.getVisibleAtlasQuadrantMask(this.lastTiledView.tileGrid);
       if (
@@ -4729,6 +4811,67 @@ export class WebGLGrassEngine {
 
     if (this.tiledAtlasActive && (this.tiledAtlasReady || this.tiledShowingSinglePreview)) {
       this.presentTiledAtlas(this.lastTiledView);
+    }
+  }
+
+  /** True while a slider-drag preview is still rendering and should be allowed to finish */
+  public hasInteractiveJob(): boolean {
+    return this.activeJob?.interactive ?? false;
+  }
+
+  /** True when the cached GPU layers fully match these settings (nothing stale, partial or running) */
+  public isRenderCurrent(
+    style: TextureStyle,
+    p: GrassParams,
+    resolution: TextureResolution,
+    seed: number,
+    tile: boolean,
+    view: RenderViewOptions
+  ): boolean {
+    if (this.disposed || this.activeJob || this.tiledJobActive) return false;
+    if (resolution > this.maxTextureSize) {
+      return (
+        this.hasTiledAtlasFor(resolution, view.mapChannel ?? 'albedo', view.splitChannel) &&
+        this.tiledAtlasParamsSig ===
+          this.buildTiledAtlasSig(style, p, resolution, seed, tile, view.anim)
+      );
+    }
+    return (
+      this.hasTerrain &&
+      this.hasGround &&
+      this.hasGrass &&
+      this.hasClover &&
+      this.currentWorkRes === Math.max(512, resolution) &&
+      this.currentStyle === style &&
+      this.currentSeed === seed &&
+      this.currentTile === tile &&
+      this.collectDirtyLayerScopes(p).size === 0 &&
+      this.grassPose === grassPoseKey(p, view.anim) &&
+      this.plantPose === plantPoseKey(p, view.anim) &&
+      this.grassSurface === grassSurfaceKey(style, p, view.anim)
+    );
+  }
+
+  /** Scopes whose cached layers were rendered with different params than `p` */
+  private collectDirtyLayerScopes(p: GrassParams): Set<LayerDirtyScope> {
+    const scopes = new Set<LayerDirtyScope>();
+    const baked = this.layerParams;
+    if (!baked) {
+      scopes.add('terrain');
+      return scopes;
+    }
+    for (const [key, scope] of LAYER_PARAM_SCOPES) {
+      if (baked[key] !== p[key]) scopes.add(scope);
+    }
+    return scopes;
+  }
+
+  private tuneFrameBudget(frameMs: number): void {
+    if (this.constrainedGpu) return;
+    if (frameMs < 24) {
+      this.frameBudgetScale = Math.min(4, this.frameBudgetScale * 1.4);
+    } else if (frameMs > 45) {
+      this.frameBudgetScale = Math.max(1, this.frameBudgetScale * 0.65);
     }
   }
 
@@ -6397,9 +6540,10 @@ export class WebGLGrassEngine {
       gl.uniform1i(this.getLoc(prog, `uSplit${i}`), 4 + i);
     }
 
+    const showingBaked8k = this.bakedOnScreen && this.bakedMode === 'tiled8k';
     const usingBaked8kOverview =
       !useSingle &&
-      this.bakedMode === 'tiled8k' &&
+      showingBaked8k &&
       this.bakedTiled8kOverviewIdx >= 0 &&
       Boolean(this.bakedTiled8kOverviewTexs[this.bakedTiled8kOverviewIdx]);
 
@@ -6446,10 +6590,9 @@ export class WebGLGrassEngine {
         : this.tiledSplitQuadRes || 2048
     );
 
-    const visibleMask =
-      this.bakedMode === 'tiled8k' ? this.getVisibleAtlasQuadrantMask(view.tileGrid) : 0;
+    const visibleMask = showingBaked8k ? this.getVisibleAtlasQuadrantMask(view.tileGrid) : 0;
     const forceOverview =
-      this.bakedMode === 'tiled8k' &&
+      showingBaked8k &&
       this.bakedTiled8kOverviewIdx >= 0 &&
       hasOverview &&
       !this.areAtlasQuadsReadyForFrame(this.bakedTiled8kOverviewIdx, visibleMask);
@@ -6480,6 +6623,7 @@ export class WebGLGrassEngine {
     uvRect: [number, number, number, number] = [0, 0, 1, 1]
   ): void {
     if (this.disposed || this.gl.isContextLost()) return;
+    this.bakedOnScreen = false;
 
     // Hardware-zoomed 8K viewport path: never size the visible <canvas> to 8192×8192!
     if (resolution > this.maxTextureSize && outputSize === undefined) {
@@ -6620,7 +6764,9 @@ export class WebGLGrassEngine {
       subRegion[2],
       subRegion[3]
     );
-    gl.uniform1f(this.getLoc(prog, 'uWorkRes'), this.currentWorkRes);
+    // Resolution of the whole texture, also when only a chunk of it is loaded: it sets the sampling
+    // distance of normals and AO, which must not depend on how the texture is split up
+    gl.uniform1f(this.getLoc(prog, 'uWorkRes'), this.currentWorkRes / Math.max(0.001, uvRect[2]));
     gl.uniform1f(this.getLoc(prog, 'uReliefAmt'), this.getCombinedRelief(p));
     gl.uniform1i(this.getLoc(prog, 'uTile'), tile ? 1 : 0);
     gl.uniform1ui(this.getLoc(prog, 'uSeed'), seed >>> 0);
@@ -6698,7 +6844,17 @@ export class WebGLGrassEngine {
     scissorRect?: [number, number, number, number]
   ): void {
     const gl = this.gl;
-    const tempRT = this.ensureCompositeTempTarget(this.currentWorkRes, tile);
+    // Packed 16-bit height cannot be filtered byte-wise: average it as half floats and pack at the end
+    const packHeight16 = channel === 'height16';
+    const tempRT = packHeight16
+      ? createRenderTarget(
+          gl,
+          this.currentWorkRes,
+          tile ? gl.REPEAT : gl.CLAMP_TO_EDGE,
+          gl.LINEAR_MIPMAP_LINEAR,
+          gl.RGBA16F
+        )
+      : this.ensureCompositeTempTarget(this.currentWorkRes, tile);
     if (!tempRT) return;
 
     // Step 1: Composite full supersampled single-tile channel into mipmapped temp FBO
@@ -6708,7 +6864,7 @@ export class WebGLGrassEngine {
     gl.disable(gl.BLEND);
 
     this.drawCompositeChannel(
-      channel,
+      packHeight16 ? 'height' : channel,
       tempRT.size,
       style,
       p,
@@ -6751,12 +6907,14 @@ export class WebGLGrassEngine {
     gl.uniform1i(this.getLoc(blitProg, 'uShowSeams'), view.showSeams ? 1 : 0);
     gl.uniform1f(this.getLoc(blitProg, 'uCanvasSize'), dstCanvasSize);
     gl.uniform1i(this.getLoc(blitProg, 'uIsNormalMap'), mapChannelToInt(channel) === 1 ? 1 : 0);
+    gl.uniform1i(this.getLoc(blitProg, 'uPackHeight16'), packHeight16 ? 1 : 0);
 
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (scissorRect) {
       gl.disable(gl.SCISSOR_TEST);
     }
+    if (packHeight16) deleteRenderTarget(gl, tempRT);
   }
 
   private compositeToFramebuffer(
@@ -6783,9 +6941,7 @@ export class WebGLGrassEngine {
     const primaryChannel: InternalRenderChannel | undefined =
       view.internalChannelOverride ?? view.mapChannel;
     const isFullTile = uvRect[2] > 0.999 && uvRect[3] > 0.999;
-    // Never mipmap-average RG-packed 16-bit height bytes (carry boundaries would corrupt low byte)
-    const needsDownsample =
-      isFullTile && outTileRes < this.currentWorkRes && primaryChannel !== 'height16';
+    const needsDownsample = isFullTile && outTileRes < this.currentWorkRes;
 
     if (needsDownsample) {
       if (view.splitChannel) {
@@ -6900,21 +7056,14 @@ export class WebGLGrassEngine {
   private computeTiledChunkPadPx(
     style: TextureStyle,
     p: GrassParams,
+    resolution: number,
     channel: InternalRenderChannel,
     splitChannel: PbrMapChannel | null
   ): number {
-    if (style === 'painterly') return 96;
-    if (style === 'stylized' || (p.rainPuddles ?? 0) > 0) return 56;
-    if (
-      channel === 'normal' ||
-      channel === 'ao' ||
-      channel === 'orm' ||
-      splitChannel === 'normal' ||
-      splitChannel === 'ao'
-    ) {
-      return 24;
-    }
-    return 12;
+    const samplesNeighbors = (ch: InternalRenderChannel | null) =>
+      ch === 'normal' || ch === 'ao' || ch === 'orm';
+    const minimumPx = samplesNeighbors(channel) || samplesNeighbors(splitChannel) ? 24 : 12;
+    return computeChunkHaloPx(style, p, resolution, minimumPx);
   }
 
   /**
@@ -6952,6 +7101,11 @@ export class WebGLGrassEngine {
     this.tiledAtlasComplete = false;
     this.tiledAtlasSize = resolution;
     this.lastTiledView = view;
+    // The atlas quads are about to be overwritten, so no baked 8K frame is resident in them anymore
+    this.bakedTiled8kQuadFrameIdx = [-1, -1, -1, -1];
+    if (!suppressCanvasComposite) this.bakedOnScreen = false;
+    // Chunk passes reuse the layer targets for sub-rects, so the full-tile layer cache is void
+    this.layerParams = null;
 
     if (!this.ensureTiledAtlasQuads(quadRes)) {
       onComplete?.(performance.now() - tStart, 0);
@@ -6971,7 +7125,7 @@ export class WebGLGrassEngine {
       this.clearTiledSplitQuads();
     }
 
-    const padPx = this.computeTiledChunkPadPx(style, p, primaryChannel, splitChannel);
+    const padPx = this.computeTiledChunkPadPx(style, p, resolution, primaryChannel, splitChannel);
     const chunkFboRes = innerRes + padPx * 2;
     const padUv = padPx / resolution;
     const subMin = padPx / chunkFboRes;
@@ -7005,8 +7159,11 @@ export class WebGLGrassEngine {
 
     // Conservative per-frame GPU dispatch budget on Apple TBDR mobile GPUs to prevent watchdog resets
     const costBudgetPerTick = this.constrainedGpu ? 34000 : 88000;
-    const instPerTick = Math.max(1800, Math.floor(costBudgetPerTick / vertWeight));
-    const chunkBatchSize = Math.max(1000, Math.min(instPerTick, Math.floor(40000 / vertWeight)));
+    const baseInstPerTick = Math.max(1800, Math.floor(costBudgetPerTick / vertWeight));
+    const chunkBatchSize = Math.max(
+      1000,
+      Math.min(baseInstPerTick, Math.floor(40000 / vertWeight))
+    );
 
     const { sunLx, sunLy } = this.computeSunVectors(p);
 
@@ -7020,7 +7177,8 @@ export class WebGLGrassEngine {
     }
 
     let cancelled = false;
-    let rafId = 0;
+    let cancelFrame: (() => void) | null = null;
+    let lastStepTs = 0;
     let chunkIndex = 0;
     let chunkStarted = false;
     let currentUvRect: [number, number, number, number] = [0, 0, 0.25, 0.25];
@@ -7031,17 +7189,34 @@ export class WebGLGrassEngine {
     const cancel = () => {
       if (cancelled) return;
       cancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
-      if (this.activeCancel === cancel) this.activeCancel = null;
+      cancelFrame?.();
+      if (this.activeCancel === cancel) {
+        this.activeCancel = null;
+        this.tiledJobActive = false;
+      }
+      this.releaseLayerTargets();
       onCancel?.();
     };
     this.activeCancel = cancel;
+    this.tiledJobActive = true;
 
-    const stepChunkFrame = () => {
-      if (cancelled || this.disposed || gl.isContextLost()) return;
-      if (!this.grassRT || !this.groundRT || !this.cloverRT || !this.tiledAtlasQuads || !this.tiledAtlasFbo) {
+    const stepChunkFrame = (now = performance.now()) => {
+      if (cancelled) return;
+      if (
+        this.disposed ||
+        gl.isContextLost() ||
+        !this.grassRT ||
+        !this.groundRT ||
+        !this.cloverRT ||
+        !this.tiledAtlasQuads ||
+        !this.tiledAtlasFbo
+      ) {
+        cancel();
         return;
       }
+      if (lastStepTs > 0) this.tuneFrameBudget(now - lastStepTs);
+      lastStepTs = now;
+      const instPerTick = Math.floor(baseInstPerTick * this.frameBudgetScale);
 
       const { gx, gy } = chunkOrder[chunkIndex];
 
@@ -7158,7 +7333,7 @@ export class WebGLGrassEngine {
           renderedBlades: Math.min(totalBlades, Math.round(overallFrac * totalBlades)),
           totalBlades,
         });
-        rafId = requestAnimationFrame(stepChunkFrame);
+        cancelFrame = scheduleFrame(stepChunkFrame);
         return;
       }
 
@@ -7275,7 +7450,7 @@ export class WebGLGrassEngine {
           renderedBlades: Math.min(totalBlades, Math.round(overallFrac * totalBlades)),
           totalBlades,
         });
-        rafId = requestAnimationFrame(stepChunkFrame);
+        cancelFrame = scheduleFrame(stepChunkFrame);
       } else {
         this.tiledAtlasComplete = true;
         this.tiledAtlasSeed = seed;
@@ -7295,7 +7470,8 @@ export class WebGLGrassEngine {
           this.presentTiledAtlas(view);
         }
         gl.flush();
-        if (this.activeCancel === cancel) this.activeCancel = null;
+        this.activeCancel = null;
+        this.tiledJobActive = false;
         onProgress?.({
           label: '100%',
           pct: 100,
@@ -7314,7 +7490,13 @@ export class WebGLGrassEngine {
   // INCREMENTAL MULTI-LAYER ORCHESTRATOR
   // -----------------------------------------------------------------------
   public renderDirty(options: IncrementalRenderOptions): RenderHandle {
-    if (this.disposed || this.gl.isContextLost()) return { cancel: () => {} };
+    if (this.disposed || this.gl.isContextLost()) {
+      options.onCancel?.();
+      return { cancel: () => {} };
+    }
+
+    const merged = this.mergeIntoActiveJob(options);
+    if (merged) return merged;
 
     this.activeCancel?.();
     this.activeCancel = null;
@@ -7329,6 +7511,7 @@ export class WebGLGrassEngine {
       tile,
       view,
       suppressCanvasComposite = false,
+      interactive = false,
       onProgress,
       onComplete,
       onCancel,
@@ -7369,8 +7552,7 @@ export class WebGLGrassEngine {
         ? Math.max(256, Math.min(workResolution, this.maxTextureSize))
         : Math.max(512, Math.min(resolution, this.maxTextureSize));
 
-    const hasAnyPlants = p.cloverFlecks > 0 || p.weeds > 0 || p.wildflowers > 0;
-    const reallocated = this.ensureTargets(desiredWorkRes, tile, hasAnyPlants);
+    const reallocated = this.ensureTargets(desiredWorkRes, tile, hasPlants(p));
     const styleChanged = style !== this.currentStyle;
     const globalChanged =
       reallocated || seed !== this.currentSeed || tile !== this.currentTile || styleChanged;
@@ -7379,24 +7561,37 @@ export class WebGLGrassEngine {
     this.currentTile = tile;
     this.currentStyle = style;
 
+    // Edits made while Live Update was off (or lost to a cancelled frame) widen the scope here, so a
+    // single-layer update can never leave another layer showing old settings.
+    const dirty = this.collectDirtyLayerScopes(p);
+    if (scope !== 'all') dirty.add(scope);
+    const allLit = dirty.has('all-lit');
+    const grassPose = grassPoseKey(p, view.anim);
+    const plantPose = plantPoseKey(p, view.anim);
+
     const needTerrain =
-      !this.hasTerrain || globalChanged || scope === 'all' || scope === 'terrain';
-    const needGround =
-      !this.hasGround ||
-      needTerrain ||
-      scope === 'ground' ||
-      scope === 'all-lit';
+      !this.hasTerrain || globalChanged || scope === 'all' || dirty.has('terrain');
+    const needGround = !this.hasGround || needTerrain || allLit || dirty.has('ground');
     const needGrass =
       !this.hasGrass ||
       needTerrain ||
-      scope === 'grass' ||
-      scope === 'all-lit';
+      allLit ||
+      dirty.has('grass') ||
+      this.grassPose !== grassPose;
     const needClover =
       !this.hasClover ||
       needTerrain ||
-      scope === 'clover' ||
-      scope === 'all-lit' ||
-      scope === 'grass';
+      allLit ||
+      dirty.has('grass') ||
+      dirty.has('clover') ||
+      this.plantPose !== plantPose;
+
+    this.layerParams = { ...p };
+    this.plantPose = plantPose;
+    if (needGrass) {
+      this.grassPose = grassPose;
+      this.grassSurface = grassSurfaceKey(style, p, view.anim);
+    }
 
     this.ensureWeatherNoise(seed, tile);
 
@@ -7419,7 +7614,13 @@ export class WebGLGrassEngine {
     }
 
     const gl = this.gl;
-    if (!this.grassRT || !this.terrainRT) return { cancel: () => {} };
+    if (!this.grassRT || !this.terrainRT) {
+      onCancel?.();
+      return { cancel: () => {} };
+    }
+    // The layer is incomplete until the last blade is drawn: a cancelled render must be redone
+    this.hasGrass = false;
+    if (needClover) this.hasClover = false;
 
     const { slices, totalBlades } = this.computeSlices(p, style);
     const { prog: grassProg, vertsPerInstance } = this.getGrassProgramForStyle(style);
@@ -7475,13 +7676,13 @@ export class WebGLGrassEngine {
               ? 260000
               : 165000;
 
-    const instPerFrame = Math.max(
+    const baseInstPerFrame = Math.max(
       2400,
       Math.floor(costBudgetPerFrame / vertWeight)
     );
     const chunkInstSize = Math.max(
       1200,
-      Math.min(instPerFrame, Math.floor(48000 / vertWeight))
+      Math.min(baseInstPerFrame, Math.floor(48000 / vertWeight))
     );
 
     const syncLimit = this.currentWorkRes <= 512 ? 260000 : 165000;
@@ -7542,7 +7743,8 @@ export class WebGLGrassEngine {
 
     // Smooth vertex-budgeted RAF dispatch for heavy 2K/3K/4K renders so GPU never stalls
     let cancelled = false;
-    let rafId = 0;
+    let cancelFrame: (() => void) | null = null;
+    let lastStepTs = 0;
     let sliceIdx = 0;
     let sliceLocalOffset = 0;
     let renderedInstances = 0;
@@ -7551,14 +7753,37 @@ export class WebGLGrassEngine {
     const cancel = () => {
       if (cancelled) return;
       cancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
+      cancelFrame?.();
       if (this.activeCancel === cancel) this.activeCancel = null;
+      if (this.activeJob === job) this.activeJob = null;
       onCancel?.();
     };
+    const job: GrassRenderJob = {
+      style,
+      seed,
+      tile,
+      resolution,
+      workRes: this.currentWorkRes,
+      interactive,
+      suppressed: suppressCanvasComposite,
+      params: p,
+      view,
+      needClover,
+      onComplete: onComplete ? [onComplete] : [],
+      cancel,
+    };
     this.activeCancel = cancel;
+    this.activeJob = job;
 
-    const stepFrame = () => {
-      if (cancelled || this.disposed || gl.isContextLost()) return;
+    const stepFrame = (now = performance.now()) => {
+      if (cancelled) return;
+      if (this.disposed || gl.isContextLost()) {
+        cancel();
+        return;
+      }
+      if (lastStepTs > 0) this.tuneFrameBudget(now - lastStepTs);
+      lastStepTs = now;
+      const instPerFrame = Math.floor(baseInstPerFrame * this.frameBudgetScale);
       frameTick++;
 
       this.bindGrassUniforms(grassProg, p, seed, tile, style, fullUvRect, view.anim, usePacked);
@@ -7627,7 +7852,7 @@ export class WebGLGrassEngine {
 
       if (sliceIdx < slices.length) {
         // Composite live progress cleanly (skipped during off-screen baking so partial frames never flash!)
-        if (!suppressCanvasComposite) {
+        if (!suppressCanvasComposite && !interactive) {
           const shouldComposite =
             this.currentWorkRes >= 6144
               ? style === 'painterly' || style === 'stylized'
@@ -7637,7 +7862,7 @@ export class WebGLGrassEngine {
                 ? frameTick % 3 === 1
                 : true;
           if (shouldComposite) {
-            this.compositeToCanvas(style, p, resolution, seed, tile, view);
+            this.compositeToCanvas(style, job.params, resolution, seed, tile, job.view);
           }
         }
         gl.flush();
@@ -7650,29 +7875,70 @@ export class WebGLGrassEngine {
           renderedBlades,
           totalBlades,
         });
-        rafId = requestAnimationFrame(stepFrame);
+        cancelFrame = scheduleFrame(stepFrame);
       } else {
         this.hasGrass = true;
-        if (needClover) {
-          this.renderCloverPass(p, seed, tile, style, fullUvRect, view.anim);
+        if (job.needClover) {
+          this.renderCloverPass(job.params, seed, tile, style, fullUvRect, view.anim);
         }
+        this.activeCancel = null;
+        this.activeJob = null;
         if (!suppressCanvasComposite) {
-          this.compositeToCanvas(style, p, resolution, seed, tile, view);
+          this.compositeToCanvas(style, job.params, resolution, seed, tile, job.view);
         }
         gl.flush();
-        if (this.activeCancel === cancel) this.activeCancel = null;
         onProgress?.({
           label: '100%',
           pct: 100,
           renderedBlades: totalBlades,
           totalBlades,
         });
-        onComplete?.(performance.now() - tStart, totalBlades);
+        for (const notify of job.onComplete) notify(performance.now() - tStart, totalBlades);
       }
     };
 
     stepFrame();
     return { cancel };
+  }
+
+  /**
+   * Fold a light edit (color grading, weather, soil, plants) into the grass render that is already
+   * running. Cancelling it instead used to leave the half-drawn grass on screen as if it were done.
+   */
+  private mergeIntoActiveJob(options: IncrementalRenderOptions): RenderHandle | null {
+    const job = this.activeJob;
+    const { scope, params: p, view, workResolution, resolution } = options;
+    if (!job || job.suppressed || options.suppressCanvasComposite) return null;
+    if (scope !== 'composite' && scope !== 'ground' && scope !== 'clover') return null;
+    if (
+      workResolution === undefined ||
+      Math.max(256, Math.min(workResolution, this.maxTextureSize)) !== job.workRes ||
+      resolution !== job.resolution ||
+      options.style !== job.style ||
+      options.seed !== job.seed ||
+      options.tile !== job.tile ||
+      grassPoseKey(p, view.anim) !== this.grassPose ||
+      plantPoseKey(p, view.anim) !== this.plantPose
+    ) {
+      return null;
+    }
+    const dirty = this.collectDirtyLayerScopes(p);
+    dirty.add(scope);
+    if (dirty.has('terrain') || dirty.has('grass') || dirty.has('all-lit')) return null;
+
+    this.ensureTargets(job.workRes, job.tile, hasPlants(p));
+    this.layerParams = { ...p };
+    job.params = p;
+    job.view = view;
+    if (dirty.has('ground')) {
+      this.renderGroundPass(p, job.seed, job.tile, job.style);
+    }
+    if (dirty.has('clover') || !this.hasClover) {
+      this.hasClover = false;
+      job.needClover = true;
+    }
+    if (options.onComplete) job.onComplete.push(options.onComplete);
+    return { cancel: job.cancel };
   }
 
   // -----------------------------------------------------------------------
@@ -7743,6 +8009,7 @@ export class WebGLGrassEngine {
     this.bakedTiled8kDecodingQuads = false;
     this.bakedMode = 'none';
     this.bakedResolution = 0;
+    this.bakedOnScreen = false;
   }
 
   public hasBakedAnimation(): boolean {
@@ -8137,7 +8404,7 @@ export class WebGLGrassEngine {
         this.bakedStreamCurrentIdx = idx;
 
         // Only present exact full-res texture if this is still the displayed frame
-        if (this.bakedLastPresentedIdx === idx && this.isStreamFullResNeeded(this.bakedLastView.tileGrid)) {
+        if (this.bakedOnScreen && this.bakedLastPresentedIdx === idx && this.isStreamFullResNeeded(this.bakedLastView.tileGrid)) {
           this.drawPlaybackTexture(this.bakedStreamTex, this.bakedLastView, this.bakedResolution);
         }
 
@@ -8290,7 +8557,7 @@ export class WebGLGrassEngine {
           }
         }
 
-        if (this.bakedTiled8kOverviewIdx === idx) {
+        if (this.bakedOnScreen && this.bakedTiled8kOverviewIdx === idx) {
           this.presentTiledAtlas(this.lastTiledView);
         }
 
@@ -8480,7 +8747,7 @@ export class WebGLGrassEngine {
               return false;
             }
             quadBlobs.push(qb);
-            await new Promise<void>((r) => requestAnimationFrame(() => r()));
+            await nextFrame();
           }
 
           let splitQuadBlobs: [Blob, Blob, Blob, Blob] | undefined;
@@ -8517,7 +8784,7 @@ export class WebGLGrassEngine {
             totalFrames,
             pct: Math.round(((f + 1) / totalFrames) * 100),
           });
-          await new Promise<void>((r) => requestAnimationFrame(() => r()));
+          await nextFrame();
         }
 
         if (this.disposed || gl.isContextLost() || isCancelled?.()) {
@@ -8710,20 +8977,20 @@ export class WebGLGrassEngine {
             break;
           }
 
+          newFrames.push(tex);
+
           const ok = await renderSingleFrameIntoTex(f, tex, 1.0);
           if (!ok) {
-            gl.deleteTexture(tex);
             for (const t of newFrames) gl.deleteTexture(t);
             return false;
           }
 
-          newFrames.push(tex);
           onProgress?.({
             frame: f + 1,
             totalFrames,
             pct: Math.round(((f + 1) / totalFrames) * 100),
           });
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          await nextFrame();
         }
 
         if (!hitOom) {
@@ -8828,7 +9095,7 @@ export class WebGLGrassEngine {
           totalFrames,
           pct: Math.round(((f + 1) / totalFrames) * 100),
         });
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await nextFrame();
       }
 
       if (this.disposed || gl.isContextLost() || isCancelled?.()) {
@@ -8994,7 +9261,7 @@ export class WebGLGrassEngine {
         });
 
         // Yield 1 RAF so UI progress & cancel stay silky responsive
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await nextFrame();
       }
 
       if (this.disposed || gl.isContextLost() || isCancelled?.()) {
@@ -9027,6 +9294,7 @@ export class WebGLGrassEngine {
     if (this.disposed || this.gl.isContextLost() || !this.hasBakedAnimation()) return false;
     const count = this.getBakedFrameCount();
     const idx = ((Math.floor(frameIndex) % count) + count) % count;
+    this.bakedOnScreen = true;
 
     if (this.bakedMode === 'gpu') {
       const tex = this.bakedFrames[idx];
@@ -9400,6 +9668,8 @@ export class WebGLGrassEngine {
     previewSize: number = resolution
   ): PbrSnapshotSet | null {
     if (this.disposed || this.gl.isContextLost()) return null;
+    // Layers are mid-render; the caller refreshes again as soon as the render completes
+    if (this.activeJob || this.tiledJobActive) return null;
 
     // Cap 3D preview map size to avoid 5×8K 2D canvas + 5×8K mipmapped WebGL texture (~3 GB crash!)
     const max3dDim =
@@ -9509,7 +9779,9 @@ export class WebGLGrassEngine {
       };
     }
     if (exportKey === 'height') {
-      const useRg16 = fmtOpts.format === 'png16' && resolution >= 512;
+      const useRg16 =
+        fmtOpts.format === 'png16' &&
+        (resolution >= 512 || this.gl.getExtension('EXT_color_buffer_float') !== null);
       return {
         internalChannel: useRg16 ? 'height16' : 'height',
         transformMode: 'none',
@@ -9885,12 +10157,12 @@ export class WebGLGrassEngine {
     const workResForExport = Math.max(512, Math.min(resolution, this.maxTextureSize));
 
     onExportProgress?.(4);
-    await new Promise<void>((resolve) => {
+    const rendered = await new Promise<boolean>((resolve) => {
       let settled = false;
-      const done = () => {
+      const done = (ok: boolean) => {
         if (!settled) {
           settled = true;
-          resolve();
+          resolve(ok);
         }
       };
       const handle = this.renderDirty({
@@ -9911,17 +10183,17 @@ export class WebGLGrassEngine {
         onProgress: (prog) => {
           if (isCancelled?.()) {
             handle.cancel();
-            done();
+            done(false);
             return;
           }
           onExportProgress?.(Math.min(75, Math.max(4, Math.round(prog.pct * 0.74))));
         },
-        onComplete: () => done(),
-        onCancel: () => done(),
+        onComplete: () => done(true),
+        onCancel: () => done(false),
       });
     });
 
-    if (this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
+    if (!rendered || this.disposed || this.gl.isContextLost() || isCancelled?.()) return {};
 
     const singleSize = Math.max(16, Math.min(resolution, this.maxTextureSize));
     const out: Partial<Record<ExportMapKey, Blob>> = {};
@@ -10168,11 +10440,22 @@ export class WebGLGrassEngine {
     return out;
   }
 
-  public dispose(): void {
+  /**
+   * @param releaseContext Pass true when the canvas itself is being discarded. Browsers cap live
+   * WebGL contexts (~16) and otherwise keep the old one, with its VRAM, until garbage collection.
+   */
+  public dispose(releaseContext = false): void {
+    if (this.disposed) return;
     this.activeCancel?.();
     this.activeCancel = null;
     this.disposed = true;
+    this.releaseGpuResources();
+    if (releaseContext) {
+      this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
 
+  private releaseGpuResources(): void {
     const gl = this.gl;
     if (gl.isContextLost()) {
       this.bakedSessionId++;

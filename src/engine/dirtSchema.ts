@@ -104,8 +104,8 @@ export type DirtParamKey =
  * Minimal GPU layer invalidation scopes for the procedural Dirt engine:
  * - 'composite': fullscreen post/weather/grading/painterly/stylized + PBR output
  * - 'debris':    twigs, fallen leaves & sparse sprouts FBO + composite
- * - 'stones':    pebbles, gravel & rocks FBO + composite
- * - 'ground':    soil base, clods, strata, moss & cracks FBO + composite
+ * - 'stones':    pebbles, gravel & rocks FBO (and debris: both share one contact-AO buffer)
+ * - 'ground':    soil base, clods, strata, moss & cracks FBO + stones & debris (they sample the soil)
  * - 'all-lit':   ground + stones + debris (reuses cached terrain heightmap)
  * - 'terrain':   terrain heightmap + erosion/ruts/cracks + ground + stones + debris
  */
@@ -344,7 +344,7 @@ export const DIRT_SLIDER_SECTIONS: DirtSliderSection[] = [
         max: 100,
         step: 1,
         def: 54,
-        scope: 'all-lit',
+        scope: 'terrain',
         fmt: (v) => `${v}%`,
       },
     ],
@@ -467,7 +467,7 @@ export const DIRT_SLIDER_SECTIONS: DirtSliderSection[] = [
     title: 'Weather & Surface',
     defaultOpen: false,
     sliders: [
-      { key: 'wetness', label: 'Surface Wetness', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
+      { key: 'wetness', label: 'Surface Wetness', min: 0, max: 100, step: 1, def: 0, scope: 'stones', fmt: (v) => `${v}%` },
       { key: 'rainPuddles', label: 'Rain Puddles', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'puddleRipples', label: 'Rain Ripples', min: 0, max: 100, step: 1, def: 35, scope: 'composite', fmt: (v) => `${v}%` },
       { key: 'dewDrops', label: 'Morning Dew', min: 0, max: 100, step: 1, def: 0, scope: 'composite', fmt: (v) => `${v}%` },

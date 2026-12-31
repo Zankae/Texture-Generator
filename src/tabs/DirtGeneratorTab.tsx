@@ -48,41 +48,44 @@ import {
   TIME_OF_DAY_CONTROLLED_KEYS,
 } from '../engine/timeOfDay';
 import { WebGLDirtEngine } from '../engine/webglDirtEngine';
+import { isConstrainedGpuDevice } from '../engine/webglGrassEngine';
 import type {
   AnimationRenderState,
   ExportMapKey,
   PbrSnapshotSet,
   RenderHandle,
   RenderProgress,
+  RenderViewOptions,
   ViewportCameraState,
 } from '../engine/webglGrassEngine';
 import { DIRT_BUILT_IN_PRESETS } from '../presets/dirtBuiltInPresets';
 import {
-  captureCanvasThumbnail,
   exportPresetsToJson,
   loadUserPresets,
   parseImportedPresetsJson,
+  PRESET_STORAGE_FULL_MESSAGE,
   saveAllUserPresetsForTab,
   sortUserPresets,
   type UserPreset,
 } from '../presets/presetStore';
 import {
-  computeFlipbookGrid,
-  FlipbookSheetAssembler,
   formatExportFolderName,
-  formatFlipbookPath,
   formatFrameIndex,
-  formatSequenceFramePath,
+  phaseToFrameIndex,
   type AnimationExportOptions,
 } from '../utils/animationExport';
+import { downloadBlob } from '../utils/downloadBlob';
+import { CHANNEL_PACK_BY_ID, type ExportFormatOptions } from '../utils/exportFormats';
 import {
-  CHANNEL_PACK_BY_ID,
-  getExportExtension,
-  type ExportFormatOptions,
-} from '../utils/exportFormats';
+  exportFlipbookSheet,
+  exportZipPack,
+  getExportKeyExtension,
+  getExportKeyTag,
+  type ExportedMaps,
+  type ExportFrameRenderer,
+} from '../utils/exportPipeline';
 import { randomizeParams } from '../utils/randomizer';
-import { createZipBlob, type ZipEntryInput } from '../utils/zipBuilder';
-import { APP_VERSION } from '../version';
+import { shouldIgnoreShortcut } from '../utils/shortcuts';
 import type { GrassToolbarState } from './GrassGeneratorTab';
 
 const Material3DPreview = lazy(() =>
@@ -143,6 +146,7 @@ interface DirtHistoryEntry {
   style: TextureStyle;
 }
 
+const MAX_3D_SNAPSHOT_SIZE = isConstrainedGpuDevice() ? 1024 : 2048;
 const MAX_HISTORY_ENTRIES = 60;
 const HISTORY_COALESCE_MS = 450;
 
@@ -217,7 +221,7 @@ interface DirtGeneratorTabProps {
 }
 
 export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolbar }) => {
-  const { publishMaterialSnapshot } = useMaterialLibrary();
+  const { publishMaterialSnapshot, invalidateMaterial } = useMaterialLibrary();
   const initialSaved = useRef<SavedDirtWorkspace | null>(loadSavedDirt());
 
   const [params, setParams] = useState<DirtParams>(
@@ -302,16 +306,19 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   const engineRef = useRef<WebGLDirtEngine | null>(null);
   const renderHandleRef = useRef<RenderHandle | null>(null);
   const pbrSnapshotsRef = useRef<PbrSnapshotSet | null>(null);
-  const baked2DFramesRef = useRef<HTMLCanvasElement[] | null>(null);
   const pbrAnimFramesRef = useRef<PbrSnapshotSet[] | null>(null);
-  const bakeCancelRef = useRef<boolean>(false);
+  /** Identifies the running bake; bumping it cancels that bake */
+  const bakeIdRef = useRef<number>(0);
   const exportCancelRef = useRef<boolean>(false);
   const animPhaseRef = useRef<number>(0);
   const splitDragCleanupRef = useRef<(() => void) | null>(null);
   const undoStackRef = useRef<DirtHistoryEntry[]>([]);
   const redoStackRef = useRef<DirtHistoryEntry[]>([]);
   const lastHistoryTagRef = useRef<{ tag: string; ts: number }>({ tag: '', ts: 0 });
-  const publishTimerRef = useRef<number | null>(null);
+  const snapshotTimerRef = useRef<number | null>(null);
+  const exportErrorTimerRef = useRef<number | null>(null);
+  const viewportCameraRef = useRef<ViewportCameraState | null>(null);
+  const contextLossTimesRef = useRef<number[]>([]);
 
   const latestRef = useRef({
     params,
@@ -390,77 +397,92 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
     setPbrAnimFrames(next);
   }, []);
 
-  // Persist workspace to localStorage
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        const payload: SavedDirtWorkspace = {
-          params,
-          seed,
-          tile,
-          resolution,
-          style: textureStyle,
-          activePresetId,
-          lockedParams: Array.from(lockedParams),
-          enabledMaps,
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      } catch {
-        // Ignore storage quota errors
-      }
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [params, seed, tile, resolution, textureStyle, activePresetId, lockedParams, enabledMaps]);
+  const showExportError = useCallback((message: string) => {
+    setExportError(message);
+    if (exportErrorTimerRef.current !== null) window.clearTimeout(exportErrorTimerRef.current);
+    exportErrorTimerRef.current = window.setTimeout(() => {
+      exportErrorTimerRef.current = null;
+      setExportError(null);
+    }, 6500);
+  }, []);
 
-  const captureAndPublishSnapshots = useCallback(
+  const saveWorkspace = useCallback(() => {
+    try {
+      const cur = latestRef.current;
+      const payload: SavedDirtWorkspace = {
+        params: cur.params,
+        seed: cur.seed,
+        tile: cur.tile,
+        resolution: cur.resolution,
+        style: cur.textureStyle,
+        activePresetId: cur.activePresetId,
+        lockedParams: Array.from(cur.lockedParams),
+        enabledMaps: cur.enabledMaps,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  // Debounced workspace persistence
+  useEffect(() => {
+    const timer = window.setTimeout(saveWorkspace, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    params,
+    seed,
+    tile,
+    resolution,
+    textureStyle,
+    activePresetId,
+    lockedParams,
+    enabledMaps,
+    saveWorkspace,
+  ]);
+
+  // Flush edits made inside the debounce window when the page closes or the material tab changes
+  useEffect(() => {
+    window.addEventListener('pagehide', saveWorkspace);
+    return () => {
+      window.removeEventListener('pagehide', saveWorkspace);
+      saveWorkspace();
+    };
+  }, [saveWorkspace]);
+
+  /** Refresh the 5-map set shown in the 3D and Blend previews (no-op while neither is open) */
+  const refresh3DSnapshots = useCallback(
     (immediate = false) => {
-      const doCapture = () => {
+      const capture = () => {
         const engine = engineRef.current;
-        if (!engine) return;
         const st = latestRef.current;
+        if (!engine || st.animBaking || st.isExporting || (!st.view3D && !st.viewBlend)) return;
         const snaps = engine.capturePbrMapsFor3D(
           st.textureStyle,
           st.params,
           st.resolution,
           st.seed,
           st.tile,
-          {
-            tileGrid: st.tileGrid,
-            showSeams: st.showSeams,
-            mapChannel: st.mapChannel,
-            splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
-            splitPos: st.splitPos,
-            anim: { active: st.animActive, phase: animPhaseRef.current },
-          },
-          st.view3D ? Math.min(1024, Math.max(256, st.resolution)) : 512
+          { active: st.animActive, phase: animPhaseRef.current },
+          st.view3D ? Math.min(MAX_3D_SNAPSHOT_SIZE, st.resolution) : 512
         );
-        if (snaps) {
-          replacePbrSnapshots(snaps);
-          publishMaterialSnapshot({
-            id: 'dirt',
-            maps: snaps,
-            style: st.textureStyle,
-            resolution: st.resolution,
-            tile: st.tile,
-            seed: st.seed,
-          });
-        }
+        if (snaps) replacePbrSnapshots(snaps);
       };
 
-      if (publishTimerRef.current !== null) {
-        window.clearTimeout(publishTimerRef.current);
-        publishTimerRef.current = null;
+      if (snapshotTimerRef.current !== null) {
+        window.clearTimeout(snapshotTimerRef.current);
+        snapshotTimerRef.current = null;
       }
       if (immediate) {
-        doCapture();
+        capture();
       } else {
-        publishTimerRef.current = window.setTimeout(() => {
-          publishTimerRef.current = null;
-          doCapture();
-        }, 120);
+        snapshotTimerRef.current = window.setTimeout(() => {
+          snapshotTimerRef.current = null;
+          capture();
+        }, 65);
       }
     },
-    [publishMaterialSnapshot, replacePbrSnapshots]
+    [replacePbrSnapshots]
   );
 
   const executeRender = useCallback(
@@ -474,23 +496,17 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       anim?: AnimationRenderState;
     }) => {
       const engine = engineRef.current;
-      if (!engine) return;
       const st = latestRef.current;
-      const effStyle = opts.style ?? st.textureStyle;
-      const effParams = opts.params ?? st.params;
-      const effRes = opts.resolution ?? st.resolution;
-      const effSeed = opts.seed ?? st.seed;
-      const effTile = opts.tile ?? st.tile;
+      // An export owns the GPU layers. Edits made meanwhile render as soon as it ends.
+      if (!engine || st.isExporting) return;
 
-      renderHandleRef.current?.cancel();
-      setIsGenerating(true);
       renderHandleRef.current = engine.renderDirty({
         scope: opts.scope,
-        style: effStyle,
-        params: effParams,
-        resolution: effRes,
-        seed: effSeed,
-        tile: effTile,
+        style: opts.style ?? st.textureStyle,
+        params: opts.params ?? st.params,
+        resolution: opts.resolution ?? st.resolution,
+        seed: opts.seed ?? st.seed,
+        tile: opts.tile ?? st.tile,
         view: {
           tileGrid: st.tileGrid,
           showSeams: st.showSeams,
@@ -502,13 +518,14 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
         onProgress: (p) => setProgress(p),
         onComplete: () => {
           setIsGenerating(false);
-          const cur = latestRef.current;
-          captureAndPublishSnapshots(cur.view3D || cur.viewBlend);
+          refresh3DSnapshots(false);
         },
         onCancel: () => setIsGenerating(false),
       });
+      // After renderDirty, which reports the superseded render as cancelled
+      setIsGenerating(true);
     },
-    [captureAndPublishSnapshots]
+    [refresh3DSnapshots]
   );
 
   useEffect(() => {
@@ -525,98 +542,209 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let engine: WebGLDirtEngine | null = null;
-    try {
-      engine = new WebGLDirtEngine(canvas);
-      engineRef.current = engine;
-      setWebglError(null);
-      executeRender({ scope: 'all' });
-    } catch (err) {
-      setWebglError(err instanceof Error ? err.message : 'Failed to initialize WebGL2 Dirt Engine.');
-      return;
-    }
+    let restoreTimer: number | null = null;
+
+    const initEngine = () => {
+      try {
+        engineRef.current?.dispose();
+        engineRef.current = null;
+        const engine = new WebGLDirtEngine(canvas);
+        engine.setViewportCamera(viewportCameraRef.current);
+        engineRef.current = engine;
+        setWebglError(null);
+        executeRender({ scope: 'all' });
+      } catch (err) {
+        setWebglError(
+          err instanceof Error ? err.message : 'Failed to initialize WebGL2 Dirt Engine.'
+        );
+      }
+    };
 
     const onContextLost = (ev: Event) => {
       ev.preventDefault();
-      setWebglError('WebGL graphics context was lost. Click Retry Graphics to restore.');
+      bakeIdRef.current++;
+      exportCancelRef.current = true;
+      renderHandleRef.current?.cancel();
+      setAnimPlaying(false);
+      setAnimBaking(false);
+      setAnimBakeProgress(null);
+      setAnimBakedReady(false);
+      setAnimBakeStale(false);
+      const now = Date.now();
+      contextLossTimesRef.current = contextLossTimesRef.current.filter((t) => now - t < 15000);
+      contextLossTimesRef.current.push(now);
+      setWebglError(
+        contextLossTimesRef.current.length >= 2
+          ? 'Graphics paused due to device memory pressure. Tap Retry Graphics or select a lower resolution to continue.'
+          : 'Graphics context was paused by the browser. Recovering…'
+      );
+    };
+    const onContextRestored = () => {
+      // Don't auto-restart into a crash loop; let the user retry or lower the resolution
+      if (contextLossTimesRef.current.length >= 2) return;
+      restoreTimer = window.setTimeout(initEngine, 350);
     };
     canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', onContextRestored);
+    initEngine();
 
     return () => {
       canvas.removeEventListener('webglcontextlost', onContextLost);
-      if (publishTimerRef.current !== null) window.clearTimeout(publishTimerRef.current);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+      if (snapshotTimerRef.current !== null) window.clearTimeout(snapshotTimerRef.current);
+      bakeIdRef.current++;
+      exportCancelRef.current = true;
       renderHandleRef.current?.cancel();
       splitDragCleanupRef.current?.();
-      disposePbrSnapshotSet(pbrSnapshotsRef.current);
-      disposePbrSnapshotList(pbrAnimFramesRef.current);
-      engine?.dispose();
+
+      // Hand the current look to the Blend studio of the other material tab
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      const maps = st.isExporting
+        ? null
+        : (engine?.capturePbrMapsFor3D(
+            st.textureStyle,
+            st.params,
+            st.resolution,
+            st.seed,
+            st.tile,
+            { active: st.animActive, phase: animPhaseRef.current },
+            512
+          ) ?? null);
+      if (maps) {
+        publishMaterialSnapshot({
+          id: 'dirt',
+          maps,
+          style: st.textureStyle,
+          resolution: st.resolution,
+          tile: st.tile,
+          seed: st.seed,
+        });
+        disposePbrSnapshotSet(maps);
+      } else {
+        invalidateMaterial('dirt');
+      }
+      engine?.dispose(true);
       engineRef.current = null;
     };
-  }, [executeRender, canvasKey]);
+  }, [executeRender, canvasKey, publishMaterialSnapshot, invalidateMaterial]);
+
+  // Release offscreen 3D PBR canvases when the tab closes
+  useEffect(() => {
+    return () => {
+      if (exportErrorTimerRef.current !== null) window.clearTimeout(exportErrorTimerRef.current);
+      disposePbrSnapshotSet(pbrSnapshotsRef.current);
+      disposePbrSnapshotList(pbrAnimFramesRef.current);
+      pbrSnapshotsRef.current = null;
+      pbrAnimFramesRef.current = null;
+    };
+  }, []);
 
   const handleViewportCameraChange = useCallback((cam: ViewportCameraState) => {
+    viewportCameraRef.current = cam;
     engineRef.current?.setViewportCamera(cam);
   }, []);
+
+  /** Cancel a running bake, stop playback and mark finished loops as outdated. */
+  const invalidateBakedAnim = useCallback(() => {
+    bakeIdRef.current++;
+    setAnimBaking(false);
+    setAnimBakeProgress(null);
+    setAnimPlaying(false);
+    setAnimBakeStale(true);
+    setAnimBaked3DStale(true);
+    latestRef.current.animBaking = false;
+    latestRef.current.animPlaying = false;
+    latestRef.current.animBakeStale = true;
+    latestRef.current.animBaked3DStale = true;
+    // A stale loop is never played again, so return its VRAM right away
+    engineRef.current?.clearBakedAnimation();
+  }, []);
+
+  const prevBakedLookRef = useRef<string>('albedo|none');
 
   // Re-composite when view-only flags change (channel, grid, seams, split compare)
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine) return;
     const st = latestRef.current;
-    if (animPlaying && animBakedReady && !animBakeStale && baked2DFramesRef.current) {
-      const frames = baked2DFramesRef.current;
-      const idx = Math.floor(animPhaseRef.current * frames.length) % frames.length;
-      engine.presentBakedFrame(frames[idx], st.resolution, tileGrid, showSeams);
-      return;
+    if (!engine || st.animBaking || st.isExporting) return;
+
+    const splitChannel = compareMode === 'pbr' ? compareChannel : null;
+    const bakedLook = `${mapChannel}|${splitChannel ? `${splitChannel}@${splitPos}` : 'none'}`;
+    const bakedLookChanged = prevBakedLookRef.current !== bakedLook;
+    prevBakedLookRef.current = bakedLook;
+
+    if (animActive && st.animBakedReady && !st.animBakeStale) {
+      if (!bakedLookChanged) {
+        const idx = phaseToFrameIndex(animPhaseRef.current, engine.getBakedFrameCount());
+        engine.presentBakedFrame(idx, { tileGrid, showSeams });
+        return;
+      }
+      // Baked frames hold the previously selected map/split: pause and show the live one instead
+      invalidateBakedAnim();
     }
-    engine.compositeToCanvas({
+
+    const shown = engine.compositeToCanvas({
       tileGrid,
       showSeams,
       mapChannel,
-      splitChannel: compareMode === 'pbr' ? compareChannel : null,
+      splitChannel,
       splitPos,
       anim: { active: animActive, phase: animPhaseRef.current },
     });
-  }, [tileGrid, showSeams, mapChannel, compareMode, compareChannel, splitPos, animActive, animPlaying, animBakedReady, animBakeStale]);
+    if (!shown) executeRender({ scope: 'composite' });
+  }, [
+    tileGrid,
+    showSeams,
+    mapChannel,
+    compareMode,
+    compareChannel,
+    splitPos,
+    animActive,
+    isExporting,
+    executeRender,
+    invalidateBakedAnim,
+  ]);
 
   // Capture fresh 5-map PBR set when entering 3D or Blend mode
   useEffect(() => {
-    if (view3D || viewBlend) {
-      captureAndPublishSnapshots(true);
-    }
-  }, [view3D, viewBlend, captureAndPublishSnapshots]);
+    if (view3D || viewBlend) refresh3DSnapshots(true);
+  }, [view3D, viewBlend, refresh3DSnapshots]);
 
-  // Animation playback loop
+  // Animation playback loop (2D GPU frames & 3D 5-map frames)
   useEffect(() => {
-    if (!animPlaying) return;
+    if (!animPlaying || viewBlend || isExporting) return;
     let raf = 0;
     let lastTs = performance.now();
-    const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000);
-      lastTs = now;
-      const st = latestRef.current;
-      const cyclesPerSec = (st.animPlaybackFps / Math.max(1, st.animFrameCount)) * st.params.animSpeed;
-      const nextPhase = (animPhaseRef.current + dt * cyclesPerSec) % 1;
-      animPhaseRef.current = nextPhase;
-      setAnimPhase(nextPhase);
+    let shownIdx = -1;
 
-      if (!st.view3D && !st.viewBlend && baked2DFramesRef.current && baked2DFramesRef.current.length > 0) {
-        const frames = baked2DFramesRef.current;
-        const idx = Math.floor(nextPhase * frames.length) % frames.length;
-        engineRef.current?.presentBakedFrame(frames[idx], st.resolution, st.tileGrid, st.showSeams);
+    const tick = (now: number) => {
+      const st = latestRef.current;
+      const engine = engineRef.current;
+      const count = view3D
+        ? (pbrAnimFramesRef.current?.length ?? 0)
+        : (engine?.getBakedFrameCount() ?? 0);
+      if (count === 0) return;
+
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      const fps = Math.max(1, st.animPlaybackFps * Math.max(0.25, st.params.animSpeed));
+      animPhaseRef.current = (animPhaseRef.current + (dt * fps) / count) % 1;
+
+      const idx = phaseToFrameIndex(animPhaseRef.current, count);
+      if (idx !== shownIdx) {
+        shownIdx = idx;
+        if (!view3D) {
+          engine?.presentBakedFrame(idx, { tileGrid: st.tileGrid, showSeams: st.showSeams });
+        }
+        setAnimPhase(idx / count);
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [animPlaying]);
-
-  const invalidateBakedAnim = useCallback((markStale = true) => {
-    if (markStale) {
-      setAnimBakeStale(true);
-      setAnimBaked3DStale(true);
-    }
-  }, []);
+  }, [animPlaying, view3D, viewBlend, isExporting]);
 
   // History helpers
   const captureHistoryEntry = useCallback((): DirtHistoryEntry => {
@@ -650,7 +778,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
 
   const applyHistoryEntry = useCallback(
     (entry: DirtHistoryEntry) => {
-      invalidateBakedAnim(true);
+      invalidateBakedAnim();
       const nextParams = { ...DEFAULT_DIRT_PARAMS, ...entry.params };
       latestRef.current.params = nextParams;
       latestRef.current.textureStyle = entry.style;
@@ -677,6 +805,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   );
 
   const handleUndo = useCallback(() => {
+    if (latestRef.current.isExporting) return;
     const prev = undoStackRef.current.pop();
     if (!prev) return;
     redoStackRef.current.push(captureHistoryEntry());
@@ -686,6 +815,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   }, [applyHistoryEntry, captureHistoryEntry]);
 
   const handleRedo = useCallback(() => {
+    if (latestRef.current.isExporting) return;
     const next = redoStackRef.current.pop();
     if (!next) return;
     undoStackRef.current.push(captureHistoryEntry());
@@ -697,7 +827,8 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   const handleChangeParam = useCallback(
     (key: DirtParamKey, value: number) => {
       pushHistory(`param:${key}`);
-      invalidateBakedAnim(true);
+      // Playback speed only affects playback: baked frames stay valid
+      if (key !== 'animSpeed') invalidateBakedAnim();
       const st = latestRef.current;
       let nextParams: DirtParams;
       let scope: DirtDirtyScope = DIRT_SLIDER_BY_KEY[key]?.scope ?? 'terrain';
@@ -719,7 +850,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       setParams(nextParams);
       setActivePresetId(null);
 
-      if (st.liveUpdate) {
+      if (st.liveUpdate && key !== 'animSpeed') {
         executeRender({ scope, params: nextParams });
       }
     },
@@ -735,7 +866,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
 
   const handleResetAll = useCallback(() => {
     pushHistory('resetAll');
-    invalidateBakedAnim(true);
+    invalidateBakedAnim();
     const next = { ...DEFAULT_DIRT_PARAMS };
     latestRef.current.params = next;
     setParams(next);
@@ -762,7 +893,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   const handleRandomizeParams = useCallback(() => {
     if (latestRef.current.isExporting) return;
     pushHistory('randomize');
-    invalidateBakedAnim(true);
+    invalidateBakedAnim();
     const st = latestRef.current;
     const next = randomizeParams(st.params, DIRT_SLIDER_SECTIONS, st.textureStyle, st.lockedParams) as DirtParams;
     latestRef.current.params = next;
@@ -773,9 +904,18 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
 
   const handleInit = useCallback(() => {
     pushHistory('init');
-    invalidateBakedAnim(true);
-    setAnimPlaying(false);
+    invalidateBakedAnim();
     setAnimActive(false);
+    latestRef.current.animActive = false;
+    animPhaseRef.current = 0;
+    setAnimPhase(0);
+    setMapChannel('albedo');
+    latestRef.current.mapChannel = 'albedo';
+    setTileGrid(1);
+    latestRef.current.tileGrid = 1;
+    const resetMaps = { ...DEFAULT_ENABLED_MAPS };
+    latestRef.current.enabledMaps = resetMaps;
+    setEnabledMaps(resetMaps);
     setCompareMode('off');
     setView3D(false);
     setViewBlend(false);
@@ -808,67 +948,94 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
 
   // Animation bake & playback handlers
   const handleCancelBake = useCallback(() => {
-    bakeCancelRef.current = true;
+    bakeIdRef.current++;
+    latestRef.current.animBaking = false;
     setAnimBaking(false);
     setAnimBakeProgress(null);
-  }, []);
+    // The bake reused the preview layers and discarded the previous loop
+    if (engineRef.current?.getBakedFrameCount() === 0) {
+      latestRef.current.animBakedReady = false;
+      setAnimBakedReady(false);
+      setAnimBakeStale(false);
+    }
+    executeRender({ scope: 'composite' });
+  }, [executeRender]);
 
-  const startBakeLoop = useCallback(async (opts: { autoPlay: boolean; target3D: boolean }) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const st = latestRef.current;
-    bakeCancelRef.current = false;
-    setAnimPlaying(false);
-    setAnimBaking(true);
-    setAnimActive(true);
-    setAnimBakeProgress({ frame: 1, totalFrames: st.animFrameCount, pct: 0 });
+  const startBakeLoop = useCallback(
+    async (opts: { autoPlay: boolean; target3D: boolean; frameCount?: number }) => {
+      const engine = engineRef.current;
+      const st = latestRef.current;
+      if (!engine || st.isExporting) return;
 
-    if (opts.target3D) {
-      const res = await engine.bakePbrAnimationLoop({
+      const bakeId = ++bakeIdRef.current;
+      const isCancelled = () => bakeIdRef.current !== bakeId;
+      const frameCount = opts.frameCount ?? st.animFrameCount;
+      latestRef.current.animActive = true;
+      latestRef.current.animPlaying = false;
+      latestRef.current.animBaking = true;
+      setAnimPlaying(false);
+      setAnimBaking(true);
+      setAnimActive(true);
+      setAnimBakeProgress({ frame: 1, totalFrames: frameCount, pct: 0 });
+
+      const settings = {
         style: st.textureStyle,
         params: st.params,
         resolution: st.resolution,
-        frameCount: st.animFrameCount,
+        frameCount,
         seed: st.seed,
         tile: st.tile,
-        tickScope: 'debris',
-        restoreView: { tileGrid: st.tileGrid, showSeams: st.showSeams, mapChannel: st.mapChannel },
-        onProgress: (p) => setAnimBakeProgress(p),
-        isCancelled: () => bakeCancelRef.current,
-      });
+        onProgress: (p: { frame: number; totalFrames: number; pct: number }) => {
+          if (!isCancelled()) setAnimBakeProgress(p);
+        },
+        isCancelled,
+      };
+      const view: RenderViewOptions = {
+        tileGrid: st.tileGrid,
+        showSeams: st.showSeams,
+        mapChannel: st.mapChannel,
+        splitChannel: st.compareMode === 'pbr' ? st.compareChannel : null,
+        splitPos: st.splitPos,
+      };
+
+      const baked3D = opts.target3D
+        ? await engine.bakePbrAnimationLoop({ ...settings, restoreView: view })
+        : null;
+      const baked2D = opts.target3D ? null : await engine.bakeAnimationLoop({ ...settings, view });
+      if (isCancelled()) {
+        disposePbrSnapshotList(baked3D?.frames);
+        return;
+      }
+
+      latestRef.current.animBaking = false;
       setAnimBaking(false);
       setAnimBakeProgress(null);
-      if (res && !bakeCancelRef.current) {
-        replacePbrAnimFrames(res.frames);
+
+      if (baked3D) {
+        replacePbrAnimFrames(baked3D.frames);
+        latestRef.current.animBaked3DReady = true;
+        latestRef.current.animBaked3DStale = false;
         setAnimBaked3DReady(true);
         setAnimBaked3DStale(false);
-        setAnimBaked3DResolution(res.resolution);
-        if (opts.autoPlay) setAnimPlaying(true);
-      }
-    } else {
-      const res = await engine.bakeAnimationLoop({
-        style: st.textureStyle,
-        params: st.params,
-        resolution: st.resolution,
-        frameCount: st.animFrameCount,
-        seed: st.seed,
-        tile: st.tile,
-        tickScope: 'debris',
-        view: { tileGrid: st.tileGrid, showSeams: st.showSeams, mapChannel: st.mapChannel },
-        onProgress: (p) => setAnimBakeProgress(p),
-        isCancelled: () => bakeCancelRef.current,
-      });
-      setAnimBaking(false);
-      setAnimBakeProgress(null);
-      if (res && !bakeCancelRef.current) {
-        baked2DFramesRef.current = res.frames;
+        setAnimBaked3DResolution(baked3D.resolution);
+      } else if (baked2D) {
+        latestRef.current.animBakedReady = true;
+        latestRef.current.animBakeStale = false;
         setAnimBakedReady(true);
         setAnimBakeStale(false);
-        setAnimBakedResolution(res.resolution);
-        if (opts.autoPlay) setAnimPlaying(true);
+        setAnimBakedResolution(baked2D.resolution);
+        engine.presentBakedFrame(phaseToFrameIndex(animPhaseRef.current, frameCount), view);
+      } else {
+        // Out of memory or lost context: go back to the live pose
+        setAnimBakedReady(false);
+        setAnimBakeStale(false);
+        executeRender({ scope: 'composite' });
+        return;
       }
-    }
-  }, [replacePbrAnimFrames]);
+      if (opts.autoPlay) setAnimPlaying(true);
+    },
+    [executeRender, replacePbrAnimFrames]
+  );
 
   const handleToggleAnimPlay = useCallback(() => {
     const st = latestRef.current;
@@ -877,6 +1044,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       return;
     }
     if (st.viewBlend) {
+      latestRef.current.viewBlend = false;
       setViewBlend(false);
     }
     if (st.animPlaying) {
@@ -893,39 +1061,72 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
     }
   }, [handleCancelBake, startBakeLoop]);
 
-  const handleStepAnimFrame = useCallback(
-    (delta: number) => {
+  /** Pause on a loop phase, using a baked frame when a current one exists */
+  const showAnimPhase = useCallback(
+    (phase: number) => {
       const st = latestRef.current;
-      if (st.animBaking) return;
+      const engine = engineRef.current;
+      if (st.animBaking || !engine) return;
+      latestRef.current.animActive = true;
+      latestRef.current.animPlaying = false;
       setAnimPlaying(false);
       setAnimActive(true);
-      const count = Math.max(1, st.animFrameCount);
-      const curIdx = Math.round(animPhaseRef.current * count) % count;
-      const nextIdx = (curIdx + delta + count) % count;
-      const nextPhase = nextIdx / count;
-      animPhaseRef.current = nextPhase;
-      setAnimPhase(nextPhase);
-      if (!st.view3D && baked2DFramesRef.current && baked2DFramesRef.current[nextIdx]) {
-        engineRef.current?.presentBakedFrame(
-          baked2DFramesRef.current[nextIdx],
-          st.resolution,
-          st.tileGrid,
-          st.showSeams
-        );
-      } else {
-        executeRender({ scope: 'debris', anim: { active: true, phase: nextPhase } });
+      animPhaseRef.current = phase;
+      setAnimPhase(phase);
+
+      if (st.view3D) {
+        if (st.animBaked3DReady && !st.animBaked3DStale) return;
+      } else if (st.animBakedReady && !st.animBakeStale) {
+        const idx = phaseToFrameIndex(phase, engine.getBakedFrameCount());
+        engine.presentBakedFrame(idx, { tileGrid: st.tileGrid, showSeams: st.showSeams });
+        return;
       }
+      executeRender({ scope: 'composite', anim: { active: true, phase } });
     },
     [executeRender]
   );
 
+  const handleStepAnimFrame = useCallback(
+    (delta: number) => {
+      const count = Math.max(1, latestRef.current.animFrameCount);
+      const curIdx = phaseToFrameIndex(animPhaseRef.current, count);
+      showAnimPhase(((curIdx + delta + count) % count) / count);
+    },
+    [showAnimPhase]
+  );
+
+  const handleChangeFrameCount = useCallback(
+    (count: number) => {
+      const st = latestRef.current;
+      if (count === st.animFrameCount) return;
+      const wasPlaying = st.animPlaying;
+      invalidateBakedAnim();
+      latestRef.current.animFrameCount = count;
+      setAnimFrameCount(count);
+      if (wasPlaying) {
+        void startBakeLoop({ autoPlay: true, target3D: st.view3D, frameCount: count });
+      } else if (st.animActive) {
+        executeRender({ scope: 'composite' });
+      }
+    },
+    [executeRender, invalidateBakedAnim, startBakeLoop]
+  );
+
   const handleResetAnimPose = useCallback(() => {
-    setAnimPlaying(false);
+    invalidateBakedAnim();
+    replacePbrAnimFrames(null);
+    latestRef.current.animActive = false;
+    latestRef.current.animBakedReady = false;
+    latestRef.current.animBaked3DReady = false;
     setAnimActive(false);
+    setAnimBakedReady(false);
+    setAnimBakeStale(false);
+    setAnimBaked3DReady(false);
+    setAnimBaked3DStale(false);
     animPhaseRef.current = 0;
     setAnimPhase(0);
-    executeRender({ scope: 'debris', anim: { active: false, phase: 0 } });
-  }, [executeRender]);
+    executeRender({ scope: 'composite', anim: { active: false, phase: 0 } });
+  }, [executeRender, invalidateBakedAnim, replacePbrAnimFrames]);
 
   // Mode toggles (3D | Compare | Blend | Anim)
   const handleToggle3D = useCallback(() => {
@@ -959,31 +1160,15 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   }, []);
 
   const pinCurrentAsSnapshotA = useCallback(() => {
-    const canvas = canvasRef.current;
-    const engine = engineRef.current;
-    if (!canvas) return;
     const st = latestRef.current;
-    // Composite clean unsplit frame before capturing Snapshot A so PBR split doesn't bisect A
-    if (engine && st.resolution <= 4096 && st.compareMode === 'pbr') {
-      engine.compositeToCanvas({
-        tileGrid: st.tileGrid,
-        showSeams: st.showSeams,
-        mapChannel: st.mapChannel,
-        splitChannel: null,
-        splitPos: 0.5,
-        anim: { active: st.animActive, phase: animPhaseRef.current },
-      });
-    }
+    const dataUrl = engineRef.current?.captureSnapshotDataUrl(1024);
+    if (!dataUrl) return;
     const styleInfo = TEXTURE_STYLE_BY_KEY[st.textureStyle];
     const chInfo = PBR_MAP_CHANNEL_BY_ID[st.mapChannel];
-    try {
-      setSnapshotA({
-        dataUrl: canvas.toDataURL('image/png'),
-        label: `${styleInfo.shortLabel} · ${formatResolutionLabel(st.resolution)} · ${chInfo.shortLabel}`,
-      });
-    } catch {
-      // Ignore readback errors
-    }
+    setSnapshotA({
+      dataUrl,
+      label: `${styleInfo.shortLabel} · ${formatResolutionLabel(st.resolution)} · ${chInfo.shortLabel}`,
+    });
   }, []);
 
   const handleSelectCompareMode = useCallback(
@@ -1033,10 +1218,21 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   }, []);
 
   // Preset handlers
+  const updatePresets = useCallback(
+    (update: (prev: UserPreset<DirtParams>[]) => UserPreset<DirtParams>[]) => {
+      setPresets((prev) => {
+        const next = update(prev);
+        if (!saveAllUserPresetsForTab('dirt', next)) showExportError(PRESET_STORAGE_FULL_MESSAGE);
+        return next;
+      });
+    },
+    [showExportError]
+  );
+
   const handleSelectPreset = useCallback(
     (preset: UserPreset<DirtParams>) => {
       pushHistory('preset');
-      invalidateBakedAnim(true);
+      invalidateBakedAnim();
       const nextParams = { ...DEFAULT_DIRT_PARAMS, ...preset.params };
       const nextStyle = migrateLegacyStyle(preset.style);
       const nextRes = clampResolution(preset.resolution);
@@ -1079,13 +1275,9 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       style: st.textureStyle,
       createdAt: Date.now(),
     };
-    setPresets((prev) => {
-      const next = sortUserPresets([created, ...prev]);
-      saveAllUserPresetsForTab('dirt', next);
-      return next;
-    });
+    updatePresets((prev) => sortUserPresets([created, ...prev]));
     setActivePresetId(created.id);
-  }, []);
+  }, [updatePresets]);
 
   const handleImportPresetsJson = useCallback((jsonText: string) => {
     try {
@@ -1099,11 +1291,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       if (imported.length === 0) {
         return { importedCount: 0, error: 'No valid dirt presets found in file.' };
       }
-      setPresets((prev) => {
-        const next = sortUserPresets([...imported, ...prev]);
-        saveAllUserPresetsForTab('dirt', next);
-        return next;
-      });
+      updatePresets((prev) => sortUserPresets([...imported, ...prev]));
       return { importedCount: imported.length };
     } catch (err) {
       return {
@@ -1111,341 +1299,206 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
         error: err instanceof Error ? err.message : 'Failed to parse JSON.',
       };
     }
-  }, [presets]);
+  }, [presets, updatePresets]);
 
   // Export handlers (Single map, Packed ORM, Flipbook, Multi-Res ZIP)
-  const triggerBlobDownload = (blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  };
+  const reportExportProgress = useCallback((label: string, pct: number) => {
+    setExportStatus({ label, pct });
+  }, []);
 
-  const handleDownloadActive = useCallback(async (formatOptions: ExportFormatOptions) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const st = latestRef.current;
-    exportCancelRef.current = false;
-    setIsExporting(true);
-    setExportStatus({ label: `Exporting Dirt ${PBR_MAP_CHANNEL_BY_ID[st.mapChannel].label}…`, pct: 5 });
-    try {
-      const blob = await engine.exportMapBlob(st.mapChannel, st.resolution, {
-        style: st.textureStyle,
-        params: st.params,
-        seed: st.seed,
-        tile: st.tile,
-        formatOptions,
-        onProgress: (pct) => setExportStatus({ label: `Exporting Dirt ${PBR_MAP_CHANNEL_BY_ID[st.mapChannel].label}…`, pct }),
-        isCancelled: () => exportCancelRef.current,
-      });
-      if (blob && !exportCancelRef.current) {
-        const ext = getExportExtension(formatOptions.format, false);
-        triggerBlobDownload(
-          blob,
-          `dirt-${st.textureStyle}-${formatResolutionLabel(st.resolution)}-${PBR_MAP_CHANNEL_BY_ID[st.mapChannel].fileSuffix}.${ext}`
-        );
-      }
-    } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'Export failed.');
-    } finally {
-      setIsExporting(false);
-      setExportStatus(null);
-      executeRender({ scope: 'all' });
-    }
-  }, [executeRender]);
-
-  const handleDownloadPacked = useCallback(async (formatOptions: ExportFormatOptions) => {
-    const engine = engineRef.current;
-    if (!engine || formatOptions.channelPack === 'none') return;
-    const st = latestRef.current;
-    exportCancelRef.current = false;
-    setIsExporting(true);
-    const packInfo = CHANNEL_PACK_BY_ID[formatOptions.channelPack];
-    setExportStatus({ label: `Exporting Dirt ${packInfo.label}…`, pct: 5 });
-    try {
-      const blob = await engine.exportMapBlob('packed', st.resolution, {
-        style: st.textureStyle,
-        params: st.params,
-        seed: st.seed,
-        tile: st.tile,
-        formatOptions,
-        onProgress: (pct) => setExportStatus({ label: `Exporting Dirt ${packInfo.label}…`, pct }),
-        isCancelled: () => exportCancelRef.current,
-      });
-      if (blob && !exportCancelRef.current) {
-        const ext = getExportExtension(formatOptions.format, packInfo.needsAlpha);
-        triggerBlobDownload(
-          blob,
-          `dirt-${st.textureStyle}-${formatResolutionLabel(st.resolution)}-${packInfo.fileSuffix}.${ext}`
-        );
-      }
-    } catch (err) {
-      setExportError(err instanceof Error ? err.message : 'Packed export failed.');
-    } finally {
-      setIsExporting(false);
-      setExportStatus(null);
-      executeRender({ scope: 'all' });
-    }
-  }, [executeRender]);
-
-  const handleDownloadFlipbook = useCallback(
-    async (frameCount: number, _fps: number, formatOptions: ExportFormatOptions) => {
-      const engine = engineRef.current;
-      if (!engine) return;
-      const st = latestRef.current;
+  /** Run an export with exclusive use of the engine, then bring the preview back up to date. */
+  const runExport = useCallback(
+    async (task: () => Promise<void>) => {
+      if (!engineRef.current || latestRef.current.isExporting) return;
+      invalidateBakedAnim();
+      renderHandleRef.current?.cancel();
       exportCancelRef.current = false;
+      latestRef.current.isExporting = true;
       setIsExporting(true);
-      setExportStatus({ label: 'Baking Dirt Flipbook…', pct: 5 });
+      setExportError(null);
       try {
-        const flipRes = Math.min(1024, st.resolution) as TextureResolution;
-        const baked = await engine.bakeAnimationLoop({
-          style: st.textureStyle,
-          params: st.params,
-          resolution: flipRes,
-          frameCount,
-          seed: st.seed,
-          tile: st.tile,
-          tickScope: 'debris',
-          view: { tileGrid: 1, showSeams: false, mapChannel: st.mapChannel },
-          onProgress: (p) => setExportStatus({ label: `Baking frame ${p.frame}/${p.totalFrames}…`, pct: p.pct }),
-          isCancelled: () => exportCancelRef.current,
-        });
-        if (baked && !exportCancelRef.current) {
-          const grid = computeFlipbookGrid(frameCount);
-          const assembler = new FlipbookSheetAssembler(
-            baked.resolution,
-            frameCount,
-            st.resolution <= 256
-          );
-          for (let idx = 0; idx < baked.frames.length; idx++) {
-            const col = idx % assembler.layout.cols;
-            const row = Math.floor(idx / assembler.layout.cols);
-            assembler.ctx.drawImage(
-              baked.frames[idx],
-              col * assembler.layout.frameSize,
-              row * assembler.layout.frameSize,
-              assembler.layout.frameSize,
-              assembler.layout.frameSize
-            );
-            baked.frames[idx].width = 0;
-            baked.frames[idx].height = 0;
-          }
-          const mime =
-            formatOptions.format === 'webp'
-              ? 'image/webp'
-              : formatOptions.format === 'jpeg'
-                ? 'image/jpeg'
-                : 'image/png';
-          const ext =
-            formatOptions.format === 'webp'
-              ? 'webp'
-              : formatOptions.format === 'jpeg'
-                ? 'jpg'
-                : 'png';
-          const blob =
-            mime === 'image/png'
-              ? await assembler.toPngBlob()
-              : await new Promise<Blob | null>((resolve) =>
-                  assembler.canvas.toBlob((b) => resolve(b), mime, formatOptions.quality)
-                );
-          if (blob) {
-            triggerBlobDownload(
-              blob,
-              `dirt-${st.textureStyle}-flipbook-${grid.cols}x${grid.rows}-${st.mapChannel}.${ext}`
-            );
-          }
-          assembler.dispose();
-        }
+        await task();
       } catch (err) {
-        setExportError(err instanceof Error ? err.message : 'Flipbook export failed.');
+        if (!exportCancelRef.current) {
+          showExportError(err instanceof Error ? err.message : 'Export failed.');
+        }
       } finally {
+        latestRef.current.isExporting = false;
         setIsExporting(false);
         setExportStatus(null);
-        executeRender({ scope: 'all' });
+        executeRender({ scope: 'composite' });
       }
     },
-    [executeRender]
+    [executeRender, invalidateBakedAnim, showExportError]
+  );
+
+  /** Freeze the current settings and expose them to the shared export pipeline */
+  const createExportJob = useCallback(
+    (formatOptions: ExportFormatOptions) => {
+      const engine = engineRef.current!;
+      const st = latestRef.current;
+      const settings = {
+        style: st.textureStyle,
+        params: { ...st.params },
+        seed: st.seed,
+        tile: st.tile,
+      };
+      const isCancelled = () => exportCancelRef.current;
+      const renderFrame: ExportFrameRenderer = async (req) => {
+        const maps: ExportedMaps = {};
+        for (let i = 0; i < req.keys.length; i++) {
+          const key = req.keys[i];
+          const blob = await engine.exportMapBlob(key, req.resolution, {
+            ...settings,
+            anim: req.anim,
+            formatOptions: req.formatOptions,
+            isCancelled,
+            onProgress: (pct) => req.onProgress?.(((i + pct / 100) / req.keys.length) * 100),
+          });
+          if (isCancelled()) break;
+          if (blob) maps[key] = blob;
+        }
+        return maps;
+      };
+      return {
+        assetPrefix: 'dirt',
+        style: settings.style,
+        seed: settings.seed,
+        tile: settings.tile,
+        formatOptions,
+        renderFrame,
+        isCancelled,
+        onProgress: reportExportProgress,
+        params: settings.params,
+      };
+    },
+    [reportExportProgress]
+  );
+
+  const exportSingleMap = useCallback(
+    (key: ExportMapKey, formatOptions: ExportFormatOptions) => {
+      void runExport(async () => {
+        const job = createExportJob(formatOptions);
+        const st = latestRef.current;
+        const res = st.resolution;
+        const label =
+          key === 'packed'
+            ? CHANNEL_PACK_BY_ID[formatOptions.channelPack].label
+            : PBR_MAP_CHANNEL_BY_ID[key].label;
+        const onProgress = (pct: number) =>
+          reportExportProgress(`Exporting Dirt ${label}…`, Math.round(pct));
+        onProgress(2);
+        const maps = await job.renderFrame({
+          resolution: res,
+          keys: [key],
+          formatOptions,
+          anim: { active: st.animActive, phase: animPhaseRef.current },
+          onProgress,
+        });
+        if (job.isCancelled()) return;
+        const blob = maps[key];
+        const resTag = formatResolutionLabel(res);
+        if (!blob) {
+          throw new Error(
+            `Export failed at ${resTag}. Try PNG/TGA or a lower resolution if device memory is constrained.`
+          );
+        }
+        downloadBlob(
+          blob,
+          `dirt-${job.style}-${resTag}-${getExportKeyTag(key, formatOptions)}.${getExportKeyExtension(key, formatOptions)}`
+        );
+      });
+    },
+    [createExportJob, reportExportProgress, runExport]
+  );
+
+  const handleDownloadActive = useCallback(
+    (formatOptions: ExportFormatOptions) =>
+      exportSingleMap(latestRef.current.mapChannel, formatOptions),
+    [exportSingleMap]
+  );
+
+  const handleDownloadPacked = useCallback(
+    (formatOptions: ExportFormatOptions) => {
+      if (formatOptions.channelPack !== 'none') exportSingleMap('packed', formatOptions);
+    },
+    [exportSingleMap]
+  );
+
+  const handleDownloadFlipbook = useCallback(
+    (frameCount: number, _fps: number, formatOptions: ExportFormatOptions) => {
+      void runExport(async () => {
+        const job = createExportJob(formatOptions);
+        const { resolution: res, mapChannel: channel } = latestRef.current;
+        const sheet = await exportFlipbookSheet({ ...job, resolution: res, channel, frameCount });
+        if (!sheet) return;
+        downloadBlob(
+          sheet.blob,
+          `dirt-${job.style}-${formatResolutionLabel(res)}-flipbook-${sheet.cols}x${sheet.rows}-${getExportKeyTag(channel, formatOptions)}.${sheet.ext}`
+        );
+      });
+    },
+    [createExportJob, runExport]
   );
 
   const handleDownloadZip = useCallback(
-    async (
+    (
       targets: BatchExportTarget[],
       channels: PbrMapChannel[],
       animation: AnimationExportOptions,
       formatOptions: ExportFormatOptions
     ) => {
-      const engine = engineRef.current;
-      if (!engine) return;
-      const st = latestRef.current;
-      exportCancelRef.current = false;
-      setIsExporting(true);
-      setExportStatus({ label: 'Building Dirt ZIP…', pct: 2 });
-
-      const entries: ZipEntryInput[] = [];
-      const packInfo = CHANNEL_PACK_BY_ID[formatOptions.channelPack];
-      const includePacked = formatOptions.channelPack !== 'none';
-      const totalSteps =
-        targets.length * (channels.length + (includePacked ? 1 : 0)) +
-        (animation.enabled ? 1 : 0);
-      let doneSteps = 0;
-
-      try {
-        for (let tIdx = 0; tIdx < targets.length; tIdx++) {
-          const target = targets[tIdx];
-          const folder = formatExportFolderName(tIdx, st.textureStyle, target.resolution);
-          const mapKeys: ExportMapKey[] = [...channels, ...(includePacked ? (['packed'] as const) : [])];
-          for (const key of mapKeys) {
-            if (exportCancelRef.current) return;
-            const suffix =
-              key === 'packed' ? packInfo.fileSuffix : PBR_MAP_CHANNEL_BY_ID[key].fileSuffix;
-            const ext = getExportExtension(
-              formatOptions.format,
-              key === 'packed' ? packInfo.needsAlpha : false
-            );
-            setExportStatus({
-              label: `Rendering ${folder}/${suffix}…`,
-              pct: Math.round((doneSteps / Math.max(1, totalSteps)) * 95),
-            });
-            const blob = await engine.exportMapBlob(key, target.resolution, {
-              style: st.textureStyle,
-              params: st.params,
-              seed: st.seed,
-              tile: st.tile,
-              formatOptions,
-              isCancelled: () => exportCancelRef.current,
-            });
-            if (blob) {
-              entries.push({
-                name: `${folder}/dirt_${suffix}.${ext}`,
-                data: new Uint8Array(await blob.arrayBuffer()),
-              });
-            }
-            doneSteps++;
-          }
-        }
-
-        if (animation.enabled && !exportCancelRef.current) {
-          const animRes = Math.min(1024, st.resolution) as TextureResolution;
-          const animFolder = formatExportFolderName(0, st.textureStyle, animRes);
-          const baked = await engine.bakeAnimationLoop({
-            style: st.textureStyle,
-            params: st.params,
-            resolution: animRes,
-            frameCount: animation.frameCount,
-            seed: st.seed,
-            tile: st.tile,
-            tickScope: 'debris',
-            view: { tileGrid: 1, showSeams: false, mapChannel: 'albedo' },
-            isCancelled: () => exportCancelRef.current,
-          });
-          if (baked) {
-            if (animation.format === 'flipbook' || animation.format === 'both') {
-              const grid = computeFlipbookGrid(animation.frameCount);
-              const assembler = new FlipbookSheetAssembler(
-                baked.resolution,
-                animation.frameCount,
-                st.resolution <= 256
-              );
-              for (let idx = 0; idx < baked.frames.length; idx++) {
-                const col = idx % assembler.layout.cols;
-                const row = Math.floor(idx / assembler.layout.cols);
-                assembler.ctx.drawImage(
-                  baked.frames[idx],
-                  col * assembler.layout.frameSize,
-                  row * assembler.layout.frameSize,
-                  assembler.layout.frameSize,
-                  assembler.layout.frameSize
-                );
-              }
-              const fbBlob = await assembler.toPngBlob();
-              if (fbBlob) {
-                entries.push({
-                  name: formatFlipbookPath({
-                    tierFolder: animFolder,
-                    assetPrefix: 'dirt',
-                    channel: 'albedo',
-                    includeChannelSuffix: false,
-                    cols: grid.cols,
-                    rows: grid.rows,
-                    ext: 'png',
-                  }),
-                  data: new Uint8Array(await fbBlob.arrayBuffer()),
-                });
-              }
-              assembler.dispose();
-            }
-            if (animation.format === 'sequence' || animation.format === 'both') {
-              for (let i = 0; i < baked.frames.length; i++) {
-                const frameBlob = await new Promise<Blob | null>((r) =>
-                  baked.frames[i].toBlob((b) => r(b), 'image/png')
-                );
-                if (frameBlob) {
-                  entries.push({
-                    name: formatSequenceFramePath({
-                      tierFolder: animFolder,
-                      assetPrefix: 'dirt',
-                      channel: 'albedo',
-                      includeChannelSubfolder: false,
-                      frameIndex: i,
-                      totalFrames: baked.frames.length,
-                      ext: 'png',
-                    }),
-                    data: new Uint8Array(await frameBlob.arrayBuffer()),
-                  });
-                }
-              }
-            }
-            for (const f of baked.frames) {
-              f.width = 0;
-              f.height = 0;
-            }
-          }
-        }
-
-        if (entries.length > 0 && !exportCancelRef.current) {
-          entries.push({
-            name: 'manifest.json',
-            data: new TextEncoder().encode(
-              JSON.stringify(
-                {
-                  generator: 'Texture Generator',
-                  material: 'dirt',
-                  version: APP_VERSION,
-                  seed: st.seed,
-                  tileable: st.tile,
-                  params: st.params,
-                },
-                null,
-                2
-              )
-            ),
-          });
-          const zipBlob = createZipBlob(entries);
-          triggerBlobDownload(zipBlob, `dirt-pbr-pack-seed${st.seed}.zip`);
-        }
-      } catch (err) {
-        setExportError(err instanceof Error ? err.message : 'ZIP export failed.');
-      } finally {
-        setIsExporting(false);
-        setExportStatus(null);
-        executeRender({ scope: 'all' });
-      }
+      if (targets.length === 0) return;
+      void runExport(async () => {
+        const { params: jobParams, ...job } = createExportJob(formatOptions);
+        const pack = await exportZipPack({
+          ...job,
+          resolutions: targets.map((t) => t.resolution),
+          channels,
+          animation,
+          includeStillManifest: true,
+          manifestExtras: { params: jobParams },
+          formatStillPath: ({ tierIndex, resolution: res, tag }) =>
+            `${formatExportFolderName(tierIndex, job.style, res)}/dirt_${tag}`,
+        });
+        if (!pack) return;
+        downloadBlob(
+          pack.blob,
+          animation.enabled
+            ? `dirt-${job.style}-anim-${animation.frameCount}f-seed${job.seed}.zip`
+            : `dirt-pbr-pack-seed${job.seed}.zip`
+        );
+      });
     },
-    [executeRender]
+    [createExportJob, runExport]
+  );
+
+  const handleToggleTile = useCallback(() => {
+    pushHistory('tile');
+    invalidateBakedAnim();
+    const next = !latestRef.current.tile;
+    latestRef.current.tile = next;
+    setTile(next);
+    executeRender({ scope: 'all', tile: next });
+  }, [executeRender, invalidateBakedAnim, pushHistory]);
+
+  const applySeed = useCallback(
+    (nextSeed: number) => {
+      setSeedInput(String(nextSeed));
+      if (nextSeed === latestRef.current.seed) return;
+      pushHistory('seed');
+      invalidateBakedAnim();
+      latestRef.current.seed = nextSeed;
+      setSeed(nextSeed);
+      executeRender({ scope: 'all', seed: nextSeed });
+    },
+    [executeRender, invalidateBakedAnim, pushHistory]
   );
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target) {
-        const tag = target.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
-          return;
-        }
-      }
+      if (shouldIgnoreShortcut(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       const lower = e.key.toLowerCase();
       if (mod && !e.altKey) {
@@ -1492,6 +1545,9 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
           setView3D(false);
           setViewBlend(false);
           setMapChannel(ch.id);
+          if (latestRef.current.compareMode === 'pbr' && ch.id === latestRef.current.compareChannel) {
+            setCompareChannel(ch.id === 'albedo' ? 'normal' : 'albedo');
+          }
         }
         return;
       }
@@ -1512,11 +1568,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
         handleToggleBlend();
       } else if (lower === 't') {
         e.preventDefault();
-        pushHistory('tile');
-        const nextTile = !latestRef.current.tile;
-        latestRef.current.tile = nextTile;
-        setTile(nextTile);
-        executeRender({ scope: 'all', tile: nextTile });
+        handleToggleTile();
       } else if (lower === 'g') {
         e.preventDefault();
         setTileGrid((g) => (g === 4 ? 1 : ((g + 1) as TileGridSize)));
@@ -1525,12 +1577,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
         handleRandomizeParams();
       } else if (lower === 's') {
         e.preventDefault();
-        pushHistory('seed');
-        const nextSeed = Math.floor(1 + Math.random() * 9999998);
-        latestRef.current.seed = nextSeed;
-        setSeed(nextSeed);
-        setSeedInput(String(nextSeed));
-        executeRender({ scope: 'all', seed: nextSeed });
+        applySeed(Math.floor(1 + Math.random() * 9999998));
       } else if (lower === 'b') {
         e.preventDefault();
         setSidebarOpen((v) => !v);
@@ -1539,7 +1586,8 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    executeRender,
+    applySeed,
+    handleToggleTile,
     handleRandomizeParams,
     handleRedo,
     handleStepAnimFrame,
@@ -1548,7 +1596,6 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
     handleToggleBlend,
     handleToggleCompare,
     handleUndo,
-    pushHistory,
   ]);
 
   const toolbarState: GrassToolbarState = {
@@ -1577,50 +1624,28 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
     onRandomizeParams: handleRandomizeParams,
     onOpenShortcuts: () => setShortcutsOpen(true),
     onSelectStyle: (st) => {
+      if (st === latestRef.current.textureStyle) return;
       pushHistory('style');
-      invalidateBakedAnim(true);
+      invalidateBakedAnim();
       latestRef.current.textureStyle = st;
       setTextureStyle(st);
       executeRender({ scope: 'all', style: st });
     },
     onSelectResolution: (res) => {
       pushHistory('resolution');
-      invalidateBakedAnim(true);
+      invalidateBakedAnim();
       latestRef.current.resolution = res;
       setResolution(res);
       executeRender({ scope: 'all', resolution: res });
     },
-    onToggleTile: () => {
-      pushHistory('tile');
-      invalidateBakedAnim(true);
-      const next = !latestRef.current.tile;
-      latestRef.current.tile = next;
-      setTile(next);
-      executeRender({ scope: 'all', tile: next });
-    },
+    onToggleTile: handleToggleTile,
     onCycleTileGrid: () => setTileGrid((g) => (g === 4 ? 1 : ((g + 1) as TileGridSize))),
     onToggleSeams: (v) => setShowSeams(v),
     onChangeSeedInput: (v) => setSeedInput(v),
     onCommitSeed: () => {
-      const n = Math.max(1, Math.min(9999999, Math.round(Number(seedInput) || INIT_DIRT_SEED)));
-      if (n !== latestRef.current.seed) {
-        pushHistory('seed');
-        invalidateBakedAnim(true);
-        latestRef.current.seed = n;
-        setSeed(n);
-        setSeedInput(String(n));
-        executeRender({ scope: 'all', seed: n });
-      }
+      applySeed(Math.max(1, Math.min(9999999, Math.round(Number(seedInput) || INIT_DIRT_SEED))));
     },
-    onNewSeed: () => {
-      pushHistory('seed');
-      invalidateBakedAnim(true);
-      const n = Math.floor(1 + Math.random() * 9999998);
-      latestRef.current.seed = n;
-      setSeed(n);
-      setSeedInput(String(n));
-      executeRender({ scope: 'all', seed: n });
-    },
+    onNewSeed: () => applySeed(Math.floor(1 + Math.random() * 9999998)),
     onInit: handleInit,
     onGenerate: () => executeRender({ scope: 'all' }),
     onStop: () => {
@@ -1640,8 +1665,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
   const activeBakeStale = view3D ? animBaked3DStale : animBakeStale;
   const activeBakedResolution = view3D ? animBaked3DResolution : animBakedResolution;
   const active3DAnimCount = pbrAnimFrames?.length ?? animFrameCount;
-  const active3DAnimFrameIdx =
-    Math.floor((((animPhase % 1) + 1) % 1) * active3DAnimCount) % Math.max(1, active3DAnimCount);
+  const active3DAnimFrameIdx = phaseToFrameIndex(animPhase, active3DAnimCount);
 
   const sidebarAnimControls = useMemo(
     () => ({
@@ -1659,23 +1683,9 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       onTogglePlay: handleToggleAnimPlay,
       onBakeLoop: () => void startBakeLoop({ autoPlay: false, target3D: view3D }),
       onCancelBake: handleCancelBake,
-      onScrubPhase: (p: number) => {
-        setAnimPlaying(false);
-        setAnimActive(true);
-        animPhaseRef.current = p;
-        setAnimPhase(p);
-        if (!view3D && baked2DFramesRef.current && baked2DFramesRef.current.length > 0) {
-          const idx = Math.floor(p * baked2DFramesRef.current.length) % baked2DFramesRef.current.length;
-          engineRef.current?.presentBakedFrame(baked2DFramesRef.current[idx], resolution, tileGrid, showSeams);
-        } else {
-          executeRender({ scope: 'debris', anim: { active: true, phase: p } });
-        }
-      },
+      onScrubPhase: showAnimPhase,
       onStepFrame: handleStepAnimFrame,
-      onChangeFrameCount: (cnt: number) => {
-        invalidateBakedAnim(true);
-        setAnimFrameCount(cnt);
-      },
+      onChangeFrameCount: handleChangeFrameCount,
       onChangePlaybackFps: (fps: number) => setAnimPlaybackFps(fps),
       onResetPose: handleResetAnimPose,
     }),
@@ -1695,11 +1705,9 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
       startBakeLoop,
       view3D,
       handleCancelBake,
-      tileGrid,
-      showSeams,
-      executeRender,
+      showAnimPhase,
       handleStepAnimFrame,
-      invalidateBakedAnim,
+      handleChangeFrameCount,
       handleResetAnimPose,
     ]
   );
@@ -1751,7 +1759,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
           </button>
           <span className="font-mono text-[10.5px] tabular-nums text-[#82d474]">
             {formatFrameIndex(
-              Math.floor((((animPhase % 1) + 1) % 1) * animFrameCount),
+              phaseToFrameIndex(animPhase, animFrameCount),
               animFrameCount
             )}
             /{animFrameCount}
@@ -1766,7 +1774,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
           {activeBakeStale && (
             <button
               type="button"
-              onClick={() => void startBakeLoop({ autoPlay: animPlaying, target3D: view3D })}
+              onClick={() => void startBakeLoop({ autoPlay: true, target3D: view3D })}
               className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] border border-[#d8b765]/45 bg-[#d8b765]/12 px-1.5 text-[10.5px] text-[#e6c97a]"
             >
               <RefreshCw className="h-3 w-3" />
@@ -1811,37 +1819,27 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
           onUnlockAllParams={handleUnlockAllParams}
           onSelectPreset={handleSelectPreset}
           onToggleFavoritePreset={(id) => {
-            setPresets((prev) => {
-              const next = sortUserPresets(
-                prev.map((p) => (p.id === id ? { ...p, favorite: !p.favorite } : p))
-              );
-              saveAllUserPresetsForTab('dirt', next);
-              return next;
-            });
+            updatePresets((prev) =>
+              sortUserPresets(prev.map((p) => (p.id === id ? { ...p, favorite: !p.favorite } : p)))
+            );
           }}
           onDeletePreset={(id) => {
-            setPresets((prev) => {
-              const next = prev.filter((p) => p.id !== id);
-              saveAllUserPresetsForTab('dirt', next);
-              return next;
-            });
+            updatePresets((prev) => prev.filter((p) => p.id !== id));
             if (activePresetId === id) setActivePresetId(null);
           }}
           onRenamePreset={(id, nextName) => {
-            setPresets((prev) => {
-              const next = prev.map((p) => (p.id === id ? { ...p, name: nextName } : p));
-              saveAllUserPresetsForTab('dirt', next);
-              return next;
-            });
+            updatePresets((prev) =>
+              prev.map((p) => (p.id === id ? { ...p, name: nextName } : p))
+            );
           }}
           onOverwritePreset={(id, thumbnail) => {
             const st = latestRef.current;
-            setPresets((prev) => {
-              const next = prev.map((p) =>
+            updatePresets((prev) =>
+              prev.map((p) =>
                 p.id === id
                   ? {
                       ...p,
-                      thumbnail,
+                      thumbnail: thumbnail || p.thumbnail,
                       params: { ...st.params },
                       seed: st.seed,
                       tile: st.tile,
@@ -1849,10 +1847,9 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
                       style: st.textureStyle,
                     }
                   : p
-              );
-              saveAllUserPresetsForTab('dirt', next);
-              return next;
-            });
+              )
+            );
+            setActivePresetId(id);
           }}
           onDuplicatePreset={(preset) => {
             const copy: UserPreset<DirtParams> = {
@@ -1860,26 +1857,17 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
               id: `dirt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               name: `${preset.name} Copy`.slice(0, 36),
               builtIn: false,
-              swatchColors: undefined,
               createdAt: Date.now(),
             };
-            setPresets((prev) => {
-              const next = sortUserPresets([copy, ...prev]);
-              saveAllUserPresetsForTab('dirt', next);
-              return next;
-            });
-            setActivePresetId(copy.id);
+            updatePresets((prev) => sortUserPresets([copy, ...prev]));
           }}
           onExportPresetsJson={() => {
             const json = exportPresetsToJson(presets);
-            triggerBlobDownload(
-              new Blob([json], { type: 'application/json' }),
-              'dirt-presets.json'
-            );
+            downloadBlob(new Blob([json], { type: 'application/json' }), 'dirt-presets.json');
           }}
           onImportPresetsJson={handleImportPresetsJson}
           onRequestThumbnail={() =>
-            captureCanvasThumbnail(canvasRef.current, 128, resolution <= 256)
+            engineRef.current?.captureColorThumbnail(128)?.toDataURL('image/jpeg', 0.82) ?? ''
           }
           onSavePreset={handleSavePreset}
           onChangeParam={handleChangeParam}
@@ -2010,6 +1998,7 @@ export const DirtGeneratorTab: React.FC<DirtGeneratorTabProps> = ({ renderToolba
                   <button
                     type="button"
                     onClick={() => {
+                      contextLossTimesRef.current = [];
                       setWebglError(null);
                       setCanvasKey((k) => k + 1);
                     }}

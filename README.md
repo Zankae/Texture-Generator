@@ -34,6 +34,8 @@ GPU-accelerated procedural PBR texture generator Progressive Web App built for *
 - `src/engine/timeOfDay.ts` — 24-hour keyframe lighting and atmospheric color-grading curve.
 - `src/components/Material3DPreview.tsx` — Standalone WebGL2 3D PBR viewer with GGX lighting, seamless triplanar spherified-cube projection, continuous Relief & Smooth/Voxel DDA POM sliders, water & ice Fresnel reflections, live snow crystal glitter, baked 5-map 3D animation playback, and an orbiting sun indicator.
 - `src/components/ZoomableCanvasViewport.tsx` — Deterministic square stage with pointer pinch/wheel zoom, pan, `1:1` pixel inspection, and frame-locked hardware camera sync for 8K.
+- `src/utils/exportPipeline.ts` — Shared flipbook & ZIP export pipeline used by both the Grass and Dirt tabs.
+- `src/engine/chunkHalo.ts` — Chunk padding that keeps 8K painterly/stylized output free of seams.
 - `src/components/DownloadMenu.tsx`, `src/utils/animationExport.ts`, `src/utils/streamingPngEncoder.ts` & `src/utils/zipBuilder.ts` — Single PNG, low-memory streaming 24-bit RGB PNG encoder for true 8K, Flipbook Sprite Sheet assembler, and zero-dependency PKZIP (STORE) Multi-Resolution PBR & Animation archive builder.
 - `src/components/StudioSidebar.tsx`, `src/components/PresetDropdown.tsx` & `src/presets/presetStore.ts` — Collapsible parameter studio, inline baked animation transport controls, and persistent per-tab custom preset storage.
 - `src/components/PWAInstallButton.tsx`, `src/components/OfflineIndicator.tsx`, `src/hooks/usePWAInstall.ts` & `src/hooks/useOnlineStatus.ts` — Install prompt (Chromium & iOS/iPadOS guide) and offline status indicator.

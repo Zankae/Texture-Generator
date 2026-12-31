@@ -25,6 +25,7 @@ import {
   TEXTURE_TAB_BY_ID,
   type TextureTabId,
 } from '../tabs/registry';
+import { downloadBlob } from '../utils/downloadBlob';
 import { Material3DPreview } from './Material3DPreview';
 import { StudioSlider } from './StudioSlider';
 
@@ -285,7 +286,8 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const paintCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const isPaintingRef = useRef<boolean>(false);
+  /** Last brush position in mask pixels while a stroke is active */
+  const lastBrushPosRef = useRef<{ x: number; y: number } | null>(null);
 
   // WebGL resources ref
   const glStateRef = useRef<{
@@ -293,7 +295,19 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
     prog: WebGLProgram;
     vao: WebGLVertexArrayObject;
     textures: Record<string, WebGLTexture>;
+    loc: (name: string) => WebGLUniformLocation | null;
   } | null>(null);
+
+  // The 3D view ends above the dock, which would otherwise cover its mesh and lighting controls
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const [dockHeight, setDockHeight] = useState<number>(150);
+  useEffect(() => {
+    const dock = dockRef.current;
+    if (!dock) return;
+    const ro = new ResizeObserver(() => setDockHeight(dock.offsetHeight));
+    ro.observe(dock);
+    return () => ro.disconnect();
+  }, []);
 
   // Resolve PBR maps for A and B (prefer live activeTabMaps for active tab)
   const mapsA = useMemo(
@@ -393,11 +407,22 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
     }
     gl.bindTexture(gl.TEXTURE_2D, null);
 
-    glStateRef.current = { gl, prog, vao, textures };
+    const locations = new Map<string, WebGLUniformLocation | null>();
+    const loc = (name: string) => {
+      let l = locations.get(name);
+      if (l === undefined) {
+        l = gl.getUniformLocation(prog, name);
+        locations.set(name, l);
+      }
+      return l;
+    };
+
+    glStateRef.current = { gl, prog, vao, textures, loc };
     return () => {
       for (const t of Object.values(textures)) gl.deleteTexture(t);
       gl.deleteProgram(prog);
       gl.deleteVertexArray(vao);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
       glStateRef.current = null;
     };
   }, []);
@@ -416,6 +441,7 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
     ];
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
     for (const [key, src] of entries) {
+      if (src.width === 0 || src.height === 0) continue;
       gl.bindTexture(gl.TEXTURE_2D, textures[key]);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
     }
@@ -447,7 +473,7 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
       const st = glStateRef.current;
       const canvas = canvasRef.current;
       if (!st || !canvas || !mapsA || !mapsB) return;
-      const { gl, prog, vao, textures } = st;
+      const { gl, prog, vao, textures, loc } = st;
 
       const size = 1024;
       if (canvas.width !== size || canvas.height !== size) {
@@ -476,24 +502,24 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
       for (const [unit, uName, texKey] of bindings) {
         gl.activeTexture(gl.TEXTURE0 + unit);
         gl.bindTexture(gl.TEXTURE_2D, textures[texKey]);
-        gl.uniform1i(gl.getUniformLocation(prog, uName), unit);
+        gl.uniform1i(loc(uName), unit);
       }
 
       const modeIdx = MASK_MODES.findIndex((m) => m.id === maskMode);
-      gl.uniform1i(gl.getUniformLocation(prog, 'uMaskMode'), Math.max(0, modeIdx));
-      gl.uniform1i(gl.getUniformLocation(prog, 'uChannel'), channelIdx);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uTileGrid'), gridOverride ?? tileGrid);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uBalance'), balance / 100);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uHeightContrast'), heightContrast / 100);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uSoftness'), 0.02 + (softness / 100) * 0.55);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uNoiseScale'), noiseScale);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uMaskSeed'), maskSeed);
-      gl.uniform1f(gl.getUniformLocation(prog, 'uHeightBias'), heightBias / 100);
+      gl.uniform1i(loc('uMaskMode'), Math.max(0, modeIdx));
+      gl.uniform1i(loc('uChannel'), channelIdx);
+      gl.uniform1f(loc('uTileGrid'), gridOverride ?? tileGrid);
+      gl.uniform1f(loc('uBalance'), balance / 100);
+      gl.uniform1f(loc('uHeightContrast'), heightContrast / 100);
+      gl.uniform1f(loc('uSoftness'), 0.02 + (softness / 100) * 0.55);
+      gl.uniform1f(loc('uNoiseScale'), noiseScale);
+      gl.uniform1f(loc('uMaskSeed'), maskSeed);
+      gl.uniform1f(loc('uHeightBias'), heightBias / 100);
       gl.uniform1i(
-        gl.getUniformLocation(prog, 'uShowSeams'),
+        loc('uShowSeams'),
         (seamsOverride ?? showSeams) ? 1 : 0
       );
-      gl.uniform1f(gl.getUniformLocation(prog, 'uCanvasRes'), size);
+      gl.uniform1f(loc('uCanvasRes'), size);
 
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
@@ -585,13 +611,21 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
 
       const ctx = pc.getContext('2d')!;
       const col = paintTarget === 'B' ? '255,255,255' : '0,0,0';
-      const grad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, r);
-      grad.addColorStop(0, `rgba(${col},0.92)`);
-      grad.addColorStop(1, `rgba(${col},0)`);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fill();
+      // Fast strokes only report a few positions: fill the gaps so they stay continuous
+      const from = lastBrushPosRef.current ?? { x: cx, y: cy };
+      const dabs = Math.max(1, Math.ceil(Math.hypot(cx - from.x, cy - from.y) / (r * 0.35)));
+      for (let i = 1; i <= dabs; i++) {
+        const x = from.x + ((cx - from.x) * i) / dabs;
+        const y = from.y + ((cy - from.y) * i) / dabs;
+        const grad = ctx.createRadialGradient(x, y, innerR, x, y, r);
+        grad.addColorStop(0, `rgba(${col},0.92)`);
+        grad.addColorStop(1, `rgba(${col},0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      lastBrushPosRef.current = { x: cx, y: cy };
 
       setPaintVersion((v) => v + 1);
     },
@@ -602,17 +636,17 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
     if (maskMode !== 'paint' || blend3D) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
-    isPaintingRef.current = true;
+    lastBrushPosRef.current = null;
     applyBrushAtClientPos(e.clientX, e.clientY);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isPaintingRef.current || maskMode !== 'paint' || blend3D) return;
+    if (!lastBrushPosRef.current || maskMode !== 'paint' || blend3D) return;
     applyBrushAtClientPos(e.clientX, e.clientY);
   };
 
   const handlePointerUp = () => {
-    isPaintingRef.current = false;
+    lastBrushPosRef.current = null;
   };
 
   const handleClearPaint = (fillB: boolean) => {
@@ -634,12 +668,7 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
     if (!canvas) return;
     canvas.toBlob((blob) => {
       if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `blend-${matA}-${matB}-${displayChannel}.png`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadBlob(blob, `blend-${matA}-${matB}-${displayChannel}.png`);
     }, 'image/png');
   };
 
@@ -647,7 +676,10 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
   const defB = TEXTURE_TAB_BY_ID[matB];
 
   return (
-    <div className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#070a09] select-none">
+    <div
+      data-no-pan="true"
+      className="absolute inset-0 z-10 flex items-center justify-center overflow-hidden bg-[#070a09] select-none"
+    >
       {/* 2D WebGL2 Height-Blend Canvas (always mounted to bake 3D maps seamlessly) */}
       <div
         className={[
@@ -690,7 +722,7 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
 
       {/* 3D Interactive PBR Preview of the Height-Blended Surface */}
       {blend3D && (
-        <div className="h-full w-full">
+        <div className="absolute inset-x-0 top-0" style={{ bottom: dockHeight + 12 }}>
           <Material3DPreview
             maps={blended3DMaps}
             tile={activeTabTile}
@@ -703,7 +735,7 @@ export const MaterialBlendPreview: React.FC<MaterialBlendPreviewProps> = ({
 
       {/* Floating Bottom Multi-Material Blend Studio Dock */}
       <div
-        data-no-pan="true"
+        ref={dockRef}
         className="pointer-events-auto absolute bottom-3 left-1/2 z-30 w-[min(780px,calc(100%-16px))] -translate-x-1/2 rounded-xl border border-[#25352c] bg-[#0d1210]/94 shadow-[0_14px_38px_rgba(0,0,0,0.72)] backdrop-blur-md"
       >
         {/* Top Row: Material A <-> Material B, Mask Mode, 2D/3D, Tile Grid, Export, Collapse */}

@@ -23,7 +23,7 @@ import { getTimeOfDayPhase } from '../engine/timeOfDay';
 import type { UserPreset } from '../presets/presetStore';
 import {
   ANIM_PLAYBACK_FPS_OPTIONS,
-  formatFrameIndex,
+  formatFrameIndex, phaseToFrameIndex,
 } from '../utils/animationExport';
 import { PresetDropdown } from './PresetDropdown';
 import { StudioSlider } from './StudioSlider';
@@ -430,12 +430,7 @@ function StudioSidebarInner<TKey extends string = ParamKey>({
 
           const isAnimSec = sec.id === 'animation';
           const curFrameIdx = animationControls
-            ? Math.min(
-                animationControls.frameCount - 1,
-                Math.floor(
-                  (((animationControls.phase % 1) + 1) % 1) * animationControls.frameCount
-                )
-              )
+            ? phaseToFrameIndex(animationControls.phase, animationControls.frameCount)
             : 0;
 
           return (

@@ -1,32 +1,69 @@
 /**
  * Lightweight, zero-dependency PKZIP (STORE method 0) archive builder.
- * PNG files are already DEFLATE-compressed, so STORE avoids redundant CPU overhead
- * and streams directly into a Blob without copying large 4K/8K buffers into one giant array.
+ * PNG/WebP/JPEG files are already compressed, so STORE avoids redundant CPU overhead.
+ * Entries stay as Blobs (which browsers can page to disk) instead of living in the JS heap,
+ * so large multi-resolution 4K/8K packs no longer need every texture in RAM at once.
  */
 
-export interface ZipEntryInput {
+export interface ZipEntry {
   name: string;
-  data: Uint8Array;
+  data: Blob;
+  size: number;
+  crc: number;
 }
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
+/** Classic (non-ZIP64) archive limits. Beyond these the 32-bit header fields silently wrap. */
+const MAX_ZIP32_BYTES = 0xffffffff;
+const MAX_ZIP32_ENTRIES = 0xffff;
+
+const CRC_READ_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** Slice-by-4 CRC tables (~3x faster than the byte-at-a-time loop on 100 MB+ textures) */
+const CRC32_TABLES = (() => {
+  const tables = [0, 1, 2, 3].map(() => new Uint32Array(256));
   for (let i = 0; i < 256; i++) {
     let c = i;
     for (let k = 0; k < 8; k++) {
       c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    table[i] = c >>> 0;
+    tables[0][i] = c >>> 0;
   }
-  return table;
+  for (let i = 0; i < 256; i++) {
+    for (let t = 1; t < 4; t++) {
+      const prev = tables[t - 1][i];
+      tables[t][i] = (tables[0][prev & 0xff] ^ (prev >>> 8)) >>> 0;
+    }
+  }
+  return tables;
 })();
 
-function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
-    crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+function crc32Update(crc: number, data: Uint8Array): number {
+  const [t0, t1, t2, t3] = CRC32_TABLES;
+  let c = crc;
+  let i = 0;
+  const wordEnd = data.length - (data.length % 4);
+  for (; i < wordEnd; i += 4) {
+    c ^= data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24);
+    c = t3[c & 0xff] ^ t2[(c >>> 8) & 0xff] ^ t1[(c >>> 16) & 0xff] ^ t0[c >>> 24];
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  for (; i < data.length; i++) {
+    c = t0[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  }
+  return c;
+}
+
+/** Checksum a Blob in small slices and wrap it as an archive entry without retaining its bytes. */
+export async function createZipEntry(name: string, data: Blob): Promise<ZipEntry> {
+  let crc = 0xffffffff;
+  for (let offset = 0; offset < data.size; offset += CRC_READ_CHUNK_BYTES) {
+    const slice = data.slice(offset, offset + CRC_READ_CHUNK_BYTES);
+    crc = crc32Update(crc, new Uint8Array(await slice.arrayBuffer()));
+  }
+  return { name, data, size: data.size, crc: (crc ^ 0xffffffff) >>> 0 };
+}
+
+export function createZipTextEntry(name: string, text: string): Promise<ZipEntry> {
+  return createZipEntry(name, new Blob([text], { type: 'application/json' }));
 }
 
 function getDosDateTime(now: Date): { dosTime: number; dosDate: number } {
@@ -42,19 +79,21 @@ function getDosDateTime(now: Date): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate };
 }
 
-export function createZipBlob(entries: ZipEntryInput[]): Blob {
+export function createZipBlob(entries: ZipEntry[]): Blob {
   const encoder = new TextEncoder();
   const { dosTime, dosDate } = getDosDateTime(new Date());
 
   const parts: BlobPart[] = [];
-  const centralDirHeaders: Uint8Array[] = [];
+  const centralDirHeaders: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
+
+  if (entries.length > MAX_ZIP32_ENTRIES) {
+    throw new Error('Too many files for one ZIP. Export fewer resolutions, maps or frames at once.');
+  }
 
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.name);
-    const data = entry.data;
-    const size = data.byteLength;
-    const checksum = crc32(data);
+    const { size, crc: checksum } = entry;
 
     // Local File Header (30 bytes + filename)
     const localHeader = new Uint8Array(30 + nameBytes.length);
@@ -72,7 +111,7 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
     lv.setUint16(28, 0, true); // Extra field length
     localHeader.set(nameBytes, 30);
 
-    parts.push(localHeader, data as Uint8Array<ArrayBuffer>);
+    parts.push(localHeader, entry.data);
 
     // Central Directory Header (46 bytes + filename)
     const cdHeader = new Uint8Array(46 + nameBytes.length);
@@ -102,8 +141,12 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
 
   let cdSize = 0;
   for (const h of centralDirHeaders) {
-    parts.push(h as Uint8Array<ArrayBuffer>);
+    parts.push(h);
     cdSize += h.byteLength;
+  }
+
+  if (offset + cdSize > MAX_ZIP32_BYTES) {
+    throw new Error('ZIP would exceed 4 GB. Export fewer resolutions, maps or frames at once.');
   }
 
   // End of Central Directory Record (22 bytes)

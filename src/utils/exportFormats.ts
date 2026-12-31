@@ -4,6 +4,7 @@ import {
   type PngBitDepth,
   type PngColorType,
 } from './streamingPngEncoder';
+import { nextFrame } from './frameScheduler';
 
 export type ExportImageFormat = 'png8' | 'png16' | 'webp' | 'jpeg' | 'tga';
 export type NormalConvention = 'opengl' | 'directx';
@@ -63,8 +64,8 @@ export const EXPORT_FORMAT_LIST: ExportFormatInfo[] = [
     ext: 'webp',
     mime: 'image/webp',
     hasQuality: true,
-    supportsAlpha: true,
-    description: 'Compact WebP with alpha support',
+    supportsAlpha: false,
+    description: 'Compact WebP (Unity MaskMap auto-saves as PNG)',
   },
   {
     id: 'jpeg',
@@ -147,13 +148,29 @@ export const CHANNEL_PACK_BY_ID: Record<ChannelPackMode, ChannelPackInfo> = {
   godot_orm: CHANNEL_PACK_LIST[3],
 };
 
-/** Resolve effective file extension (Unity MaskMap overrides JPEG to PNG to preserve Smoothness alpha) */
+/**
+ * Resolve the effective file format. Unity MaskMap stores smoothness in alpha, which JPEG drops and
+ * canvas-encoded WebP corrupts (premultiplied alpha crushes the AO channel), so both become PNG.
+ */
 export function resolveExportFormatForTarget(
   format: ExportImageFormat,
   needsAlpha: boolean
 ): ExportImageFormat {
-  if (needsAlpha && format === 'jpeg') return 'png8';
+  if (needsAlpha && !EXPORT_FORMAT_BY_ID[format].supportsAlpha) return 'png8';
   return format;
+}
+
+let webpEncodeSupport: boolean | null = null;
+
+/** Safari silently returns PNG bytes for `toBlob('image/webp')`, so feature-detect the encoder. */
+export function canEncodeWebp(): boolean {
+  if (webpEncodeSupport === null) {
+    const probe = document.createElement('canvas');
+    probe.width = 1;
+    probe.height = 1;
+    webpEncodeSupport = probe.toDataURL('image/webp').startsWith('data:image/webp');
+  }
+  return webpEncodeSupport;
 }
 
 export function getExportExtension(format: ExportImageFormat, needsAlpha = false): string {
@@ -322,7 +339,7 @@ export async function encodeStreamingRgbaToFormat(
       stripIdx++;
       onProgress?.(Math.min(0.98, (topY + rows) / height));
       if (stripIdx % 4 === 0) {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await nextFrame();
       }
     }
     onProgress?.(1);
@@ -333,7 +350,7 @@ export async function encodeStreamingRgbaToFormat(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d', { alpha: hasAlpha });
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
     canvas.width = 0;
     canvas.height = 0;
@@ -353,7 +370,7 @@ export async function encodeStreamingRgbaToFormat(
       stripIdx++;
       onProgress?.(Math.min(0.85, ((topY + rows) / height) * 0.85));
       if (stripIdx % 4 === 0) {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await nextFrame();
       }
     }
 

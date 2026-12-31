@@ -65,8 +65,10 @@ if (import.meta.env.DEV) {
   if (isTopLevel) {
     let hasReloadedForSW = false;
     if ('serviceWorker' in navigator) {
+      // On the very first visit the worker takes control of a page that is already up to date
+      const hadController = navigator.serviceWorker.controller !== null;
       navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (hasReloadedForSW) return;
+        if (hasReloadedForSW || !hadController) return;
         hasReloadedForSW = true;
         window.location.reload();
       });

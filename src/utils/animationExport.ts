@@ -4,6 +4,7 @@ import {
   type TextureStyle,
 } from '../engine/schema';
 import { isConstrainedGpuDevice } from '../engine/webglGrassEngine';
+import { encodeStreamingRgbaToFormat, transformRgbaBufferInPlace } from './exportFormats';
 
 export type AnimationExportFormat = 'sequence' | 'flipbook' | 'both';
 
@@ -96,6 +97,17 @@ export function formatExportFolderName(
   return `LOD${tierIndex}_${style}_${resTag}`;
 }
 
+/**
+ * Convert a normalized loop phase into a frame index.
+ * The epsilon absorbs float error: (2 / 24) * 24 evaluates just below 2, and a bare Math.floor
+ * then reported the previous frame, which left frame stepping stuck on 12- and 24-frame loops.
+ */
+export function phaseToFrameIndex(phase: number, frameCount: number): number {
+  const count = Math.max(1, Math.round(frameCount));
+  const wrapped = ((phase % 1) + 1) % 1;
+  return Math.floor(wrapped * count + 1e-6) % count;
+}
+
 export function formatFrameIndex(frameIndexZeroBased: number, totalFrames: number): string {
   const digits = Math.max(2, String(totalFrames).length);
   return String(frameIndexZeroBased + 1).padStart(digits, '0');
@@ -138,70 +150,69 @@ export function formatFlipbookPath(opts: {
 /**
  * Helper for assembling a single flipbook sprite sheet canvas frame-by-frame
  * without holding all full-resolution frame bitmaps in memory at once.
+ *
+ * The sheet canvas is always opaque. A 2D canvas stores premultiplied pixels, so drawing a Unity
+ * MaskMap (smoothness in alpha) through it would crush the AO channel. MaskMap sheets are instead
+ * assembled from opaque ORM frames and remapped losslessly while encoding.
  */
 export class FlipbookSheetAssembler {
-  public readonly canvas: HTMLCanvasElement;
-  public readonly ctx: CanvasRenderingContext2D;
   public readonly layout: FlipbookLayout;
-  private readonly pixelated: boolean;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
 
-  constructor(targetRes: number, frameCount: number, pixelated: boolean, hasAlpha = false) {
+  constructor(
+    targetRes: number,
+    frameCount: number,
+    pixelated: boolean,
+    private readonly remapOrmToUnityMask = false
+  ) {
     this.layout = computeSafeFlipbookLayout(targetRes, frameCount);
-    this.pixelated = pixelated;
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.layout.sheetWidth;
     this.canvas.height = this.layout.sheetHeight;
-    const ctx = this.canvas.getContext('2d', { alpha: hasAlpha });
+    const ctx = this.canvas.getContext('2d', { alpha: false });
     if (!ctx) {
       throw new Error('Could not initialize 2D canvas for flipbook sprite sheet.');
     }
     ctx.imageSmoothingEnabled = !pixelated;
-    if (!hasAlpha) {
-      ctx.fillStyle = '#0a1206';
-      ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-    }
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     this.ctx = ctx;
   }
 
   public async drawFrameBlob(frameIndex: number, blob: Blob): Promise<void> {
-    const col = frameIndex % this.layout.cols;
-    const row = Math.floor(frameIndex / this.layout.cols);
-    const dx = col * this.layout.frameSize;
-    const dy = row * this.layout.frameSize;
-
-    this.ctx.imageSmoothingEnabled = !this.pixelated;
-
-    if (typeof createImageBitmap === 'function') {
-      const bmp = await createImageBitmap(blob);
-      try {
-        this.ctx.drawImage(bmp, dx, dy, this.layout.frameSize, this.layout.frameSize);
-      } finally {
-        bmp.close();
-      }
-      return;
-    }
-
-    const url = URL.createObjectURL(blob);
+    const { cols, frameSize } = this.layout;
+    const dx = (frameIndex % cols) * frameSize;
+    const dy = Math.floor(frameIndex / cols) * frameSize;
+    const bitmap = await createImageBitmap(blob);
     try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('Failed to decode frame PNG'));
-        el.src = url;
-      });
-      this.ctx.drawImage(img, dx, dy, this.layout.frameSize, this.layout.frameSize);
+      this.ctx.drawImage(bitmap, dx, dy, frameSize, frameSize);
     } finally {
-      URL.revokeObjectURL(url);
+      bitmap.close();
     }
   }
 
-  public async toPngBlob(): Promise<Blob | null> {
+  public async toBlob(mime = 'image/png', quality?: number): Promise<Blob | null> {
+    if (this.remapOrmToUnityMask) {
+      const { width, height } = this.canvas;
+      return encodeStreamingRgbaToFormat({
+        width,
+        height,
+        format: 'png8',
+        quality: 1,
+        hasAlpha: true,
+        isGrayscale: false,
+        produceTopDownRgbaStrip: (topRowY, rows) => {
+          const { data } = this.ctx.getImageData(0, topRowY, width, rows);
+          const rgba = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          transformRgbaBufferInPlace(rgba, 'orm_to_unity_mask');
+          return rgba;
+        },
+      });
+    }
     return new Promise<Blob | null>((resolve) => {
-      if (this.canvas.toBlob) {
-        this.canvas.toBlob((b) => resolve(b), 'image/png');
-      } else {
-        resolve(null);
-      }
+      this.canvas.toBlob((b) => resolve(b), mime, quality);
     });
   }
 

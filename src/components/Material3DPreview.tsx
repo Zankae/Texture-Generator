@@ -2252,6 +2252,15 @@ export const Material3DPreview: React.FC<Material3DPreviewProps> = ({
     };
   }, [contextVersion]);
 
+  // Free the GPU context on unmount instead of waiting for garbage collection. Browsers cap live
+  // contexts, and going over the cap kills the oldest one: the generator's own canvas.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      canvas?.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+    };
+  }, []);
+
   // Upload updated static PBR texture maps whenever the generator updates
   useEffect(() => {
     const st = glStateRef.current;

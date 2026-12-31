@@ -36,6 +36,7 @@ import {
   DEFAULT_EXPORT_FORMAT_OPTIONS,
   EXPORT_FORMAT_BY_ID,
   EXPORT_FORMAT_LIST,
+  canEncodeWebp,
   getExportExtension,
   type ChannelPackMode,
   type ExportFormatOptions,
@@ -279,6 +280,10 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
   const activeExt = getExportExtension(exportFormat, false).toUpperCase();
   const packedExt = getExportExtension(exportFormat, packInfo.needsAlpha).toUpperCase();
 
+  const firstSelectedMap = enabledMapIds.find((id) => selectedMaps.has(id));
+  const previewMapTag = firstSelectedMap
+    ? PBR_MAP_CHANNEL_BY_ID[firstSelectedMap].fileSuffix
+    : packInfo.fileSuffix;
   const activeFlipbookLayout = computeSafeFlipbookLayout(activeResolution, zipFrames);
   const zipGrid = computeFlipbookGrid(zipFrames);
   const firstTarget = orderedTargets[0];
@@ -363,14 +368,16 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
               <div className="grid grid-cols-5 gap-1">
                 {EXPORT_FORMAT_LIST.map((fmt) => {
                   const active = exportFormat === fmt.id;
+                  const unsupported = fmt.id === 'webp' && !canEncodeWebp();
                   return (
                     <button
                       key={fmt.id}
                       type="button"
+                      disabled={unsupported}
                       onClick={() => setExportFormat(fmt.id)}
-                      title={fmt.description}
+                      title={unsupported ? 'This browser cannot write WebP files' : fmt.description}
                       className={[
-                        'cursor-pointer rounded-[5px] border px-1.5 py-1 text-center font-mono text-[10.5px] font-medium transition whitespace-nowrap',
+                        'cursor-pointer disabled:cursor-not-allowed disabled:opacity-35 rounded-[5px] border px-1.5 py-1 text-center font-mono text-[10.5px] font-medium transition whitespace-nowrap',
                         active
                           ? 'border-[#66b858]/55 bg-[#66b858]/18 text-[#93e285]'
                           : 'border-[#202d25] bg-[#121815] text-[#83958a] hover:border-[#2f4237] hover:text-[#dce6df]',
@@ -474,9 +481,9 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                   );
                 })}
               </div>
-              {channelPack === 'unity_mask' && exportFormat === 'jpeg' && (
+              {channelPack === 'unity_mask' && (exportFormat === 'jpeg' || exportFormat === 'webp') && (
                 <div className="mt-1 text-[10px] text-[#d8b765]">
-                  MaskMap requires alpha and will automatically save as PNG.
+                  MaskMap stores data in alpha, so it is saved as lossless PNG.
                 </div>
               )}
             </div>
@@ -724,13 +731,13 @@ export const DownloadMenu: React.FC<DownloadMenuProps> = React.memo(({
                     {(zipAnimFormat === 'sequence' || zipAnimFormat === 'both') && (
                       <div className="truncate pl-2.5">
                         {mapCount > 1
-                          ? `albedo/${assetPrefix}_albedo_frame_01..${String(zipFrames).padStart(2, '0')}.${activeExt.toLowerCase()}`
+                          ? `${previewMapTag}/${assetPrefix}_${previewMapTag}_frame_01..${String(zipFrames).padStart(2, '0')}.${activeExt.toLowerCase()}`
                           : `${assetPrefix}_frame_01..${String(zipFrames).padStart(2, '0')}.${activeExt.toLowerCase()}`}
                       </div>
                     )}
                     {(zipAnimFormat === 'flipbook' || zipAnimFormat === 'both') && (
                       <div className="truncate pl-2.5">
-                        {`${assetPrefix}_flipbook_${zipGrid.cols}x${zipGrid.rows}${mapCount > 1 ? '_albedo' : ''}.png`}
+                        {`${assetPrefix}_flipbook_${zipGrid.cols}x${zipGrid.rows}${mapCount > 1 ? `_${previewMapTag}` : ''}.png`}
                       </div>
                     )}
                     <div className="truncate text-[#6e8075]">

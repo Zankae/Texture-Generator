@@ -8,6 +8,8 @@
  * (`CompressionStream('deflate')`) directly into valid PNG IDAT chunks.
  */
 
+import { nextFrame } from './frameScheduler';
+
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const IEND_CHUNK = new Uint8Array([
   0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
@@ -108,70 +110,6 @@ export function packRgbaStripToSubFilteredRgb(
       const r = rgba[srcIdx];
       const g = rgba[srcIdx + 1];
       const b = rgba[srcIdx + 2];
-      srcIdx += 4;
-
-      dst[dstIdx++] = (r - prevR) & 0xff;
-      dst[dstIdx++] = (g - prevG) & 0xff;
-      dst[dstIdx++] = (b - prevB) & 0xff;
-
-      prevR = r;
-      prevG = g;
-      prevB = b;
-    }
-  }
-  return dst;
-}
-
-/**
- * Pack two horizontal RGBA halves (left & right quadrants, each `halfW × stripHeight`,
- * bottom-up from WebGL `readPixels`) directly into full-width Sub-filtered RGB PNG scanlines.
- */
-export function packSplitRgbaStripToSubFilteredRgb(
-  leftRgba: Uint8Array,
-  rightRgba: Uint8Array,
-  halfWidth: number,
-  stripHeight: number,
-  outBuf: Uint8Array
-): Uint8Array {
-  const width = halfWidth * 2;
-  const rowStrideRgb = 1 + width * 3;
-  const halfStrideRgba = halfWidth * 4;
-  const totalBytes = stripHeight * rowStrideRgb;
-  const dst =
-    outBuf.byteLength >= totalBytes ? outBuf.subarray(0, totalBytes) : new Uint8Array(totalBytes);
-
-  for (let y = 0; y < stripHeight; y++) {
-    const srcRow = stripHeight - 1 - y; // WebGL readPixels is bottom-up
-    const rowBase = srcRow * halfStrideRgba;
-    let dstIdx = y * rowStrideRgb;
-
-    dst[dstIdx++] = 1; // PNG Sub filter
-
-    let prevR = 0;
-    let prevG = 0;
-    let prevB = 0;
-
-    let srcIdx = rowBase;
-    for (let x = 0; x < halfWidth; x++) {
-      const r = leftRgba[srcIdx];
-      const g = leftRgba[srcIdx + 1];
-      const b = leftRgba[srcIdx + 2];
-      srcIdx += 4;
-
-      dst[dstIdx++] = (r - prevR) & 0xff;
-      dst[dstIdx++] = (g - prevG) & 0xff;
-      dst[dstIdx++] = (b - prevB) & 0xff;
-
-      prevR = r;
-      prevG = g;
-      prevB = b;
-    }
-
-    srcIdx = rowBase;
-    for (let x = 0; x < halfWidth; x++) {
-      const r = rightRgba[srcIdx];
-      const g = rightRgba[srcIdx + 1];
-      const b = rightRgba[srcIdx + 2];
       srcIdx += 4;
 
       dst[dstIdx++] = (r - prevR) & 0xff;
@@ -380,7 +318,7 @@ export async function encodeStreamingPng(options: StreamingPngOptions): Promise<
         stripIndex++;
         onProgress?.(Math.min(0.98, (topY + rows) / height));
         if (stripIndex % 4 === 0) {
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          await nextFrame();
         }
       }
 
@@ -398,11 +336,6 @@ export async function encodeStreamingPng(options: StreamingPngOptions): Promise<
   }
 
   return encodeUncompressedZlibPng(options, bitDepth, colorType);
-}
-
-/** Backwards-compatible alias for 8-bit RGB streaming PNG encoding */
-export function encodeStreamingRgbPng(options: StreamingPngOptions): Promise<Blob | null> {
-  return encodeStreamingPng({ ...options, bitDepth: 8, colorType: 2 });
 }
 
 /**
@@ -433,9 +366,15 @@ async function encodeUncompressedZlibPng(
     if (!stripBytes) return null;
 
     // Update Adler-32 checksum
-    for (let i = 0; i < stripBytes.byteLength; i++) {
-      adlerA = (adlerA + stripBytes[i]) % MOD_ADLER;
-      adlerB = (adlerB + adlerA) % MOD_ADLER;
+    // (5552 is the longest run that cannot overflow 32 bits before the modulo)
+    for (let i = 0; i < stripBytes.byteLength; ) {
+      const runEnd = Math.min(i + 5552, stripBytes.byteLength);
+      for (; i < runEnd; i++) {
+        adlerA += stripBytes[i];
+        adlerB += adlerA;
+      }
+      adlerA %= MOD_ADLER;
+      adlerB %= MOD_ADLER;
     }
 
     // Emit 65535-byte stored DEFLATE blocks
@@ -455,7 +394,7 @@ async function encodeUncompressedZlibPng(
     }
 
     onProgress?.(Math.min(0.98, (topY + rows) / height));
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await nextFrame();
   }
 
   const adlerBuf = new Uint8Array(4);

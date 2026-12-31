@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import type { DirtParams } from '../engine/dirtSchema';
 import {
+  clampResolution,
   DEFAULT_PARAMS,
+  DEFAULT_RESOLUTION,
   migrateLegacyStyle,
   type GrassParams,
   type TextureResolution,
@@ -23,6 +25,8 @@ export interface MaterialSnapshotEntry {
 interface MaterialLibraryContextValue {
   materials: Partial<Record<TextureTabId, MaterialSnapshotEntry>>;
   publishMaterialSnapshot: (entry: Omit<MaterialSnapshotEntry, 'updatedAt'>) => void;
+  /** Forget a snapshot so the next request re-synthesizes it from the saved workspace */
+  invalidateMaterial: (id: TextureTabId) => void;
   ensureMaterialAvailable: (id: TextureTabId) => Promise<MaterialSnapshotEntry | null>;
 }
 
@@ -77,7 +81,7 @@ function readSavedDirtWorkspace(defaultParams: DirtParams): {
         style: migrateLegacyStyle(parsed.style),
         seed: typeof parsed.seed === 'number' && Number.isFinite(parsed.seed) ? parsed.seed : 318421,
         tile: parsed.tile ?? true,
-        resolution: parsed.resolution ?? 1024,
+        resolution: clampResolution(Number(parsed.resolution) || DEFAULT_RESOLUTION),
       };
     }
   } catch {
@@ -115,7 +119,7 @@ function readSavedGrassWorkspace(): {
         style: migrateLegacyStyle(parsed.style, parsed.detailLevel),
         seed: typeof parsed.seed === 'number' && Number.isFinite(parsed.seed) ? parsed.seed : 719341,
         tile: parsed.tile ?? true,
-        resolution: parsed.resolution ?? 1024,
+        resolution: clampResolution(Number(parsed.resolution) || DEFAULT_RESOLUTION),
       };
     }
   } catch {
@@ -176,7 +180,7 @@ async function synthesizeGrassSnapshotAsync(): Promise<MaterialSnapshotEntry | n
   } catch {
     return null;
   } finally {
-    engine?.dispose();
+    engine?.dispose(true);
   }
 }
 
@@ -200,6 +204,15 @@ export const MaterialLibraryProvider: React.FC<{ children: React.ReactNode }> = 
     },
     []
   );
+
+  const invalidateMaterial = useCallback((id: TextureTabId) => {
+    setMaterials((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   const ensureMaterialAvailable = useCallback(
     async (id: TextureTabId): Promise<MaterialSnapshotEntry | null> => {
@@ -261,9 +274,10 @@ export const MaterialLibraryProvider: React.FC<{ children: React.ReactNode }> = 
     () => ({
       materials,
       publishMaterialSnapshot,
+      invalidateMaterial,
       ensureMaterialAvailable,
     }),
-    [materials, publishMaterialSnapshot, ensureMaterialAvailable]
+    [materials, publishMaterialSnapshot, invalidateMaterial, ensureMaterialAvailable]
   );
 
   return (
